@@ -241,7 +241,8 @@ class RibGeneratorGUI_Batch(BaseRibGeneratorGUI):
         # Add Export Buttons to Export3D tab
         if 'Export3D' in self.pm.obj.tabs_frames:
             ttk.Button(self.pm.obj.tabs_frames['Export3D'], text="Export 3D Models (GLB)", command=self.export_obj).pack(fill=tk.X, padx=10, pady=5)
-            ttk.Button(self.pm.obj.tabs_frames['Export3D'], text="Export Weight Report", command=self.open_weight_window).pack(fill=tk.X, padx=10, pady=5)
+            ttk.Button(self.pm.obj.tabs_frames['Export3D'], text="Export Weight Report (Tkinter)", command=self.open_weight_window).pack(fill=tk.X, padx=10, pady=5)
+            ttk.Button(self.pm.obj.tabs_frames['Export3D'], text="Export Weight Report (PySide6 実験版)", command=self.open_weight_window_pyside).pack(fill=tk.X, padx=10, pady=5)
             
         # Add Load/Save config to top of left_frame
         f_top = ttk.Frame(left_frame)
@@ -1379,6 +1380,30 @@ class RibGeneratorGUI_Batch(BaseRibGeneratorGUI):
             params = {}
         from ui.weight_window import WeightWindow
         WeightWindow(self.root, self.engine, params)
+
+    def open_weight_window_pyside(self):
+        """PySide6版の重量計算ウインドウをスタンドアロンプロセスとして起動"""
+        import subprocess, sys, tempfile, json
+        try:
+            import PySide6
+        except ImportError:
+            messagebox.showinfo(
+                "PySide6 未インストール",
+                "PySide6 がインストールされていません。\nターミナルで以下を実行してください:\n\n"
+                "  sudo apt update && sudo apt install -y python3-pyside6.qtwidgets",
+                parent=self.root
+            )
+            return
+
+        try:
+            params = self._get_builder_params()
+            tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8')
+            json.dump(params, tmp, ensure_ascii=False)
+            tmp.close()
+
+            subprocess.Popen([sys.executable, "-m", "ui.pyside_weight_window", tmp.name])
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to launch PySide6 Weight Window:\n{e}", parent=self.root)
 
     def export_obj(self):
         f1, f2 = self.file1_path.get(), self.file2_path.get()

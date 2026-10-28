@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""
+PySide6 (Qt6) による重量計算ウィンドウ (Weight Calculator)
+スタンドアロンデスクトップ実行対応
+"""
+
+import sys
+import os
+import json
+import csv
+from typing import Dict, Any, List
+
+try:
+    from PySide6.QtCore import Qt, QThread, Signal
+    from PySide6.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+        QFormLayout, QLabel, QLineEdit, QDoubleSpinBox, QComboBox,
+        QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
+        QTabWidget, QGroupBox, QScrollArea, QProgressBar, QFileDialog,
+        QMessageBox, QSplitter, QFrame
+    )
+    from PySide6.QtGui import QFont, QColor
+    PYSIDE6_AVAILABLE = True
+except ImportError:
+    PYSIDE6_AVAILABLE = False
+
+from core.weight_engine import DEFAULT_MATERIAL_PROPS, WeightCalculator
+from core.export_3d import Wing3DBuilder
+from core.engine import RibGeneratorEngine
+
+
+class WeightCalcThread(QThread):
+    """幾何形状生成および重量計算をバックグラウンドで実行するスレッド"""
+    finished_signal = Signal(list, float)  # results, total_weight
+    error_signal = Signal(str)
+    status_signal = Signal(str)
+
+    def __init__(self, engine, params: Dict[str, Any], mat_props: Dict[str, Any]):
+        super().__init__()
+        self.engine = engine
+        self.params = params
+        self.mat_props = mat_props
+
+    def run(self):
+        try:
+            self.status_signal.emit("3D幾何メッシュを生成中... (Wing3DBuilder)")
+            calc_params = self.params.copy()
+            for k in [
+                'export_ribs', 'export_te', 'export_film', 'export_stringers',
+                'export_te_caps', 'export_connectors', 'export_diag_spars',
+                'export_xbrace_wires', 'export_joint_sleeves', 'export_te_balsa'
+            ]:
+                calc_params[k] = True
+
+            builder = Wing3DBuilder(self.engine, calc_params)
+            geoms, analytics = builder.build_geometry()
+
+            self.status_signal.emit("各パーツの体積・面積・長さを計算中...")
+            calc = WeightCalculator()
+            results = calc.calculate_weights(geoms, self.mat_props, analytics, self.params)
+            total_weight = sum(r.get('weight_g', 0.0) for r in results)
+
+            self.finished_signal.emit(results, total_weight)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.error_signal.emit(str(e))
+
+
+class PySideWeightWindow(QMainWindow):
+    """PySide6版 重量計算ウィンドウ"""
+
+    MATERIAL_LABELS = {
+        'foam_volume_density': 'フォーム材 体積密度 (g/cm³)',
+        'foam_skin_area_density': 'フォーム材 溶融スキン密度 (g/m²)',
+        'main_spar_mode': '主桁計算モード',
+        'main_spar_weight_g': '主桁 固定重量 (g)',
+        'main_spar_linear_density': '主桁 線密度 (g/m)',
+        'carbon_tube_volume_density': 'C-パイプ 体積密度 (g/cm³)',
+        'stringer_volume_density': 'ストリンガー 体積密度 (g/cm³)',
+        'xbrace_linear_density': 'Xブレース 線密度 (g/m)',
+        'carbon_rib_area_density': 'C-リブ 面密度 (g/m²)',
+        'carbon_rib_adhesive_density': 'C-リブ 接着剤面密度 (g/m²)',
+        'carbon_cap_area_density': 'C-キャップ 面密度 (g/m²)',
+        'carbon_cap_adhesive_density': 'C-キャップ 接着剤面密度 (g/m²)',
+        'film_area_density': 'フィルム 面密度 (g/m²)',
+        'te_balsa_volume_density': '後縁バルサ 体積密度 (g/cm³)',
+        'tape_linear_density': '両面テープ 線密度 (g/m)',
+    }
+
+    def __init__(self, engine=None, params=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("WingGenerator - Weight Calculator (PySide6)")
+        self.resize(1320, 850)
+        self.setMinimumSize(1100, 700)
+
+        self.engine = engine if engine is not None else RibGeneratorEngine()
+        self.params = params if params is not None else {}
+        self.mat_widgets = {}
+        self.current_results = []
+        self.calc_thread = None
+
+        self._setup_ui()
+
+    def _setup_ui(self):
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QHBoxLayout(central_widget)
+        main_layout.setContentsMargins(12, 12, 12, 12)
+        main_layout.setSpacing(12)
+
+        splitter = QSplitter(Qt.Horizontal)
+        main_layout.addWidget(splitter)
+
+        # ==========================================
+        # 左パネル: 物性値設定 & 計算ボタン
+        # ==========================================
+        left_widget = QWidget()
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(10)
+
+        # スクロールエリア
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.StyledPanel)
+        scroll_content = QWidget()
+        scroll_layout = QVBoxLayout(scroll_content)
+        scroll_layout.setSpacing(12)
+
+        # グループ1: フォーム材
+        gb_foam = QGroupBox("フォーム材 (Foam Materials)")
+        fl_foam = QFormLayout(gb_foam)
+        self._add_spin(fl_foam, 'foam_volume_density', 0.001, 1.0, 3, 0.005)
+        self._add_spin(fl_foam, 'foam_skin_area_density', 0.0, 500.0, 1, 5.0)
+        scroll_layout.addWidget(gb_foam)
+
+        # グループ2: 主桁
+        gb_spar = QGroupBox("主桁 (Main Spar)")
+        fl_spar = QFormLayout(gb_spar)
+        cb_mode = QComboBox()
+        cb_mode.addItems(['固定重量', '計算'])
+        cb_mode.setCurrentText(DEFAULT_MATERIAL_PROPS.get('main_spar_mode', '固定重量'))
+        cb_mode.currentTextChanged.connect(self._on_spar_mode_changed)
+        self.mat_widgets['main_spar_mode'] = cb_mode
+        fl_spar.addRow(self.MATERIAL_LABELS['main_spar_mode'], cb_mode)
+
+        self._add_spin(fl_spar, 'main_spar_weight_g', 0.0, 10000.0, 1, 10.0)
+        self._add_spin(fl_spar, 'main_spar_linear_density', 0.0, 1000.0, 1, 5.0)
+        scroll_layout.addWidget(gb_spar)
+
+        # グループ3: カーボンパイプ & ストリンガー & Xブレース
+        gb_struct = QGroupBox("桁・ストリンガー・Xブレース")
+        fl_struct = QFormLayout(gb_struct)
+        self._add_spin(fl_struct, 'carbon_tube_volume_density', 0.1, 5.0, 2, 0.1)
+        self._add_spin(fl_struct, 'stringer_volume_density', 0.05, 3.0, 2, 0.05)
+        self._add_spin(fl_struct, 'xbrace_linear_density', 0.1, 50.0, 1, 0.5)
+        scroll_layout.addWidget(gb_struct)
+
+        # グループ4: カーボンリブ & キャップ
+        gb_carbon = QGroupBox("カーボンリブ・キャップ材")
+        fl_carbon = QFormLayout(gb_carbon)
+        self._add_spin(fl_carbon, 'carbon_rib_area_density', 10.0, 2000.0, 1, 10.0)
+        self._add_spin(fl_carbon, 'carbon_rib_adhesive_density', 0.0, 500.0, 1, 5.0)
+        self._add_spin(fl_carbon, 'carbon_cap_area_density', 10.0, 2000.0, 1, 10.0)
+        self._add_spin(fl_carbon, 'carbon_cap_adhesive_density', 0.0, 500.0, 1, 5.0)
+        scroll_layout.addWidget(gb_carbon)
+
+        # グループ5: フィルム・後縁バルサ・テープ
+        gb_film = QGroupBox("フィルム・後縁・接着テープ")
+        fl_film = QFormLayout(gb_film)
+        self._add_spin(fl_film, 'film_area_density', 1.0, 200.0, 1, 1.0)
+        self._add_spin(fl_film, 'te_balsa_volume_density', 0.01, 2.0, 2, 0.01)
+        self._add_spin(fl_film, 'tape_linear_density', 0.1, 50.0, 1, 0.5)
+        scroll_layout.addWidget(gb_film)
+
+        scroll_layout.addStretch()
+        scroll.setWidget(scroll_content)
+        left_layout.addWidget(scroll)
+
+        # プリセットボタン
+        btn_preset_layout = QHBoxLayout()
+        btn_load = QPushButton("プリセット読込")
+        btn_load.clicked.connect(self.load_preset)
+        btn_save = QPushButton("プリセット保存")
+        btn_save.clicked.connect(self.save_preset)
+        btn_preset_layout.addWidget(btn_load)
+        btn_preset_layout.addWidget(btn_save)
+        left_layout.addLayout(btn_preset_layout)
+
+        # 計算実行ボタン
+        self.btn_calc = QPushButton("重量を計算 (Calculate Weight)")
+        self.btn_calc.setFixedHeight(40)
+        self.btn_calc.setStyleSheet(
+            "QPushButton { background-color: #2b78e4; color: white; font-weight: bold; font-size: 14px; border-radius: 5px; }"
+            "QPushButton:hover { background-color: #1a62cb; }"
+            "QPushButton:disabled { background-color: #a0c1f2; }"
+        )
+        self.btn_calc.clicked.connect(self.start_calculation)
+        left_layout.addWidget(self.btn_calc)
+
+        # プログレスバー & ステータス
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)  # インジケーター表示用
+        self.progress_bar.setVisible(False)
+        left_layout.addWidget(self.progress_bar)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color: #4a5568; font-size: 11px;")
+        left_layout.addWidget(self.lbl_status)
+
+        left_widget.setMinimumWidth(380)
+        splitter.addWidget(left_widget)
+
+        # ==========================================
+        # 右パネル: サマリーカード & レポートタブ
+        # ==========================================
+        right_widget = QWidget()
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(10)
+
+        # サマリーカード
+        summary_card = QFrame()
+        summary_card.setFrameShape(QFrame.StyledPanel)
+        summary_card.setStyleSheet("QFrame { background-color: #f7fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; }")
+        sc_layout = QHBoxLayout(summary_card)
+
+        v_tot = QVBoxLayout()
+        lbl_tot_title = QLabel("総推定重量 (Total Estimated Weight)")
+        lbl_tot_title.setStyleSheet("color: #718096; font-size: 12px; font-weight: bold;")
+        self.lbl_total_weight = QLabel("0.00 g")
+        self.lbl_total_weight.setStyleSheet("color: #2b6cb0; font-size: 26px; font-weight: bold;")
+        v_tot.addWidget(lbl_tot_title)
+        v_tot.addWidget(self.lbl_total_weight)
+        sc_layout.addLayout(v_tot)
+
+        sc_layout.addStretch()
+
+        v_cnt = QVBoxLayout()
+        lbl_cnt_title = QLabel("集計パーツ数")
+        lbl_cnt_title.setStyleSheet("color: #718096; font-size: 12px; font-weight: bold;")
+        self.lbl_part_count = QLabel("0 点")
+        self.lbl_part_count.setStyleSheet("color: #2d3748; font-size: 20px; font-weight: bold;")
+        v_cnt.addWidget(lbl_cnt_title)
+        v_cnt.addWidget(self.lbl_part_count)
+        sc_layout.addLayout(v_cnt)
+
+        right_layout.addWidget(summary_card)
+
+        # タブウィジェット
+        self.tabs = QTabWidget()
+
+        # タブ1: 部品一覧詳細
+        tab_detail = QWidget()
+        td_layout = QVBoxLayout(tab_detail)
+
+        # 検索フィルター & CSVエクスポート
+        tb_bar = QHBoxLayout()
+        tb_bar.addWidget(QLabel("フィルター:"))
+        self.txt_filter = QLineEdit()
+        self.txt_filter.setPlaceholderText("部品名やカテゴリで絞り込み...")
+        self.txt_filter.textChanged.connect(self._filter_table)
+        tb_bar.addWidget(self.txt_filter)
+
+        btn_csv = QPushButton("CSVエクスポート")
+        btn_csv.clicked.connect(self.export_csv)
+        tb_bar.addWidget(btn_csv)
+        td_layout.addLayout(tb_bar)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["カテゴリ", "部品名", "数量・計算式", "重量 (g)", "備考"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        td_layout.addWidget(self.table)
+
+        self.tabs.addTab(tab_detail, "部品別詳細 (Detail)")
+
+        # タブ2: カテゴリ別サマリー
+        tab_cat = QWidget()
+        tc_layout = QVBoxLayout(tab_cat)
+        self.cat_table = QTableWidget(0, 4)
+        self.cat_table.setHorizontalHeaderLabels(["カテゴリ名", "部品点数", "合計重量 (g)", "構成比率 (%)"])
+        self.cat_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.cat_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.cat_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.cat_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.cat_table.setAlternatingRowColors(True)
+        tc_layout.addWidget(self.cat_table)
+
+        self.tabs.addTab(tab_cat, "カテゴリ別集計 (Category Breakdown)")
+
+        right_layout.addWidget(self.tabs)
+        splitter.addWidget(right_widget)
+
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 7)
+
+        self._on_spar_mode_changed(cb_mode.currentText())
+
+    def _add_spin(self, layout: QFormLayout, key: str, min_val: float, max_val: float, decimals: int, step: float):
+        sb = QDoubleSpinBox()
+        sb.setRange(min_val, max_val)
+        sb.setDecimals(decimals)
+        sb.setSingleStep(step)
+        sb.setValue(float(DEFAULT_MATERIAL_PROPS.get(key, 0.0)))
+        layout.addRow(self.MATERIAL_LABELS.get(key, key), sb)
+        self.mat_widgets[key] = sb
+
+    def _on_spar_mode_changed(self, mode: str):
+        is_fixed = (mode == '固定重量')
+        if 'main_spar_weight_g' in self.mat_widgets:
+            self.mat_widgets['main_spar_weight_g'].setEnabled(is_fixed)
+        if 'main_spar_linear_density' in self.mat_widgets:
+            self.mat_widgets['main_spar_linear_density'].setEnabled(not is_fixed)
+
+    def get_material_props(self) -> Dict[str, Any]:
+        props = {}
+        for key, w in self.mat_widgets.items():
+            if isinstance(w, QComboBox):
+                props[key] = w.currentText()
+            elif isinstance(w, QDoubleSpinBox):
+                props[key] = w.value()
+            elif isinstance(w, QLineEdit):
+                props[key] = w.text()
+        return props
+
+    def start_calculation(self):
+        self.btn_calc.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.lbl_status.setText("計算中...")
+
+        mat_props = self.get_material_props()
+        self.calc_thread = WeightCalcThread(self.engine, self.params, mat_props)
+        self.calc_thread.status_signal.connect(self.lbl_status.setText)
+        self.calc_thread.finished_signal.connect(self._on_calculation_finished)
+        self.calc_thread.error_signal.connect(self._on_calculation_error)
+        self.calc_thread.start()
+
+    def _on_calculation_finished(self, results: List[Dict[str, Any]], total_weight: float):
+        self.current_results = results
+        self.btn_calc.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.lbl_status.setText("計算完了")
+
+        # サマリー更新
+        if total_weight >= 1000.0:
+            self.lbl_total_weight.setText(f"{total_weight:.2f} g ({total_weight/1000.0:.3f} kg)")
+        else:
+            self.lbl_total_weight.setText(f"{total_weight:.2f} g")
+        self.lbl_part_count.setText(f"{len(results)} 点")
+
+        # 詳細テーブル更新
+        self._populate_detail_table(results)
+
+        # カテゴリ集計更新
+        self._populate_category_table(results, total_weight)
+
+    def _populate_detail_table(self, results: List[Dict[str, Any]]):
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(results))
+        for row, r in enumerate(results):
+            it_cat = QTableWidgetItem(r.get('category', ''))
+            it_name = QTableWidgetItem(r.get('display_name', ''))
+            it_qty = QTableWidgetItem(r.get('quantity_str', ''))
+
+            # 数値ソート用カスタムアイテム
+            w_val = r.get('weight_g', 0.0)
+            it_w = QTableWidgetItem(f"{w_val:.2f}")
+            it_w.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            it_w.setData(Qt.UserRole, w_val)
+
+            it_note = QTableWidgetItem(r.get('note', ''))
+
+            self.table.setItem(row, 0, it_cat)
+            self.table.setItem(row, 1, it_name)
+            self.table.setItem(row, 2, it_qty)
+            self.table.setItem(row, 3, it_w)
+            self.table.setItem(row, 4, it_note)
+
+        self.table.setSortingEnabled(True)
+
+    def _populate_category_table(self, results: List[Dict[str, Any]], total_weight: float):
+        cat_map: Dict[str, Dict[str, Any]] = {}
+        for r in results:
+            cat = r.get('category', 'その他')
+            w = r.get('weight_g', 0.0)
+            if cat not in cat_map:
+                cat_map[cat] = {'count': 0, 'weight': 0.0}
+            cat_map[cat]['count'] += 1
+            cat_map[cat]['weight'] += w
+
+        # 重量降順ソート
+        sorted_cats = sorted(cat_map.items(), key=lambda x: x[1]['weight'], reverse=True)
+
+        self.cat_table.setRowCount(len(sorted_cats))
+        for row, (cat_name, data) in enumerate(sorted_cats):
+            it_name = QTableWidgetItem(cat_name)
+            it_cnt = QTableWidgetItem(f"{data['count']} 点")
+            it_cnt.setTextAlignment(Qt.AlignCenter)
+
+            it_w = QTableWidgetItem(f"{data['weight']:.2f}")
+            it_w.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+            ratio = (data['weight'] / total_weight * 100.0) if total_weight > 0 else 0.0
+            it_ratio = QTableWidgetItem(f"{ratio:.1f} %")
+            it_ratio.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+            self.cat_table.setItem(row, 0, it_name)
+            self.cat_table.setItem(row, 1, it_cnt)
+            self.cat_table.setItem(row, 2, it_w)
+            self.cat_table.setItem(row, 3, it_ratio)
+
+    def _filter_table(self, query: str):
+        query = query.strip().lower()
+        for r in range(self.table.rowCount()):
+            cat_txt = self.table.item(r, 0).text().lower() if self.table.item(r, 0) else ""
+            name_txt = self.table.item(r, 1).text().lower() if self.table.item(r, 1) else ""
+            match = (query in cat_txt) or (query in name_txt)
+            self.table.setRowHidden(r, not match)
+
+    def _on_calculation_error(self, err_msg: str):
+        self.btn_calc.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.lbl_status.setText("エラーが発生しました")
+        QMessageBox.critical(self, "計算エラー", f"重量計算に失敗しました:\n{err_msg}")
+
+    def save_preset(self):
+        path, _ = QFileDialog.getSaveFileName(self, "プリセットを保存", "", "JSON Files (*.json)")
+        if not path:
+            return
+        if not path.endswith('.json'):
+            path += '.json'
+        try:
+            props = self.get_material_props()
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(props, f, indent=4, ensure_ascii=False)
+            QMessageBox.information(self, "保存完了", f"プリセットを保存しました:\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "保存エラー", f"保存に失敗しました:\n{e}")
+
+    def load_preset(self):
+        path, _ = QFileDialog.getOpenFileName(self, "プリセットを読込", "", "JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            for k, val in data.items():
+                if k in self.mat_widgets:
+                    w = self.mat_widgets[k]
+                    if isinstance(w, QComboBox):
+                        w.setCurrentText(str(val))
+                    elif isinstance(w, QDoubleSpinBox):
+                        w.setValue(float(val))
+                    elif isinstance(w, QLineEdit):
+                        w.setText(str(val))
+            QMessageBox.information(self, "読込完了", f"プリセットを読み込みました:\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "読込エラー", f"読込に失敗しました:\n{e}")
+
+    def export_csv(self):
+        if not self.current_results:
+            QMessageBox.warning(self, "警告", "エクスポートする計算結果がありません。")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "CSVにエクスポート", "weight_report.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        if not path.endswith('.csv'):
+            path += '.csv'
+        try:
+            with open(path, 'w', newline='', encoding='utf-8-sig') as f:
+                writer = csv.writer(f)
+                writer.writerow(["カテゴリ", "部品名", "数量・計算式", "重量 (g)", "備考"])
+                for r in self.current_results:
+                    writer.writerow([
+                        r.get('category', ''),
+                        r.get('display_name', ''),
+                        r.get('quantity_str', ''),
+                        f"{r.get('weight_g', 0.0):.2f}",
+                        r.get('note', '')
+                    ])
+            QMessageBox.information(self, "エクスポート完了", f"CSVを保存しました:\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "エラー", f"CSV保存に失敗しました:\n{e}")
+
+
+def load_preset_params(preset_path: str) -> Dict[str, Any]:
+    """プリセットJSONからパラメータ辞書を展開・構築するヘルパー"""
+    if not os.path.exists(preset_path):
+        return {}
+    with open(preset_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    params: Dict[str, Any] = {}
+    for tab, groups in data.items():
+        if isinstance(groups, dict):
+            for grp, p in groups.items():
+                if isinstance(p, dict):
+                    params.update(p)
+
+    # 必須パス等の整形
+    if 'file1_path' in params: params['file1'] = params['file1_path']
+    if 'file2_path' in params: params['file2'] = params['file2_path']
+    return params
+
+
+def main():
+    if not PYSIDE6_AVAILABLE:
+        print("エラー: PySide6 がインストールされていません。")
+        print("以下のコマンドでインストールしてください:")
+        print("  sudo apt update && sudo apt install -y python3-pyside6.qtwidgets")
+        sys.exit(1)
+
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")  # モダンで統一感のあるFusionスタイル
+
+    # コマンドライン引数でプリセット指定可能
+    preset_file = sys.argv[1] if len(sys.argv) > 1 else 'preset/27_tespi.json'
+    if not os.path.exists(preset_file):
+        preset_file = 'preset/Ribgenerator.json'
+
+    params = load_preset_params(preset_file) if os.path.exists(preset_file) else {}
+
+    engine = RibGeneratorEngine()
+    window = PySideWeightWindow(engine=engine, params=params)
+    window.show()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
