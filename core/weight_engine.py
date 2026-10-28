@@ -266,7 +266,7 @@ class WeightCalculator:
             d = category_data['stringer']
             span_m = d.get('bbox_diag_m', d['bbox_span_m'])
             s_data = wing_params.get('stringers_data', [])
-            total_area_mm2 = sum(s.get('w', 0) * s.get('d', 0) for s in s_data)
+            total_area_mm2 = sum(s.get('w', 0) * s.get('d', 0) for s in s_data if not s.get('plank_int', False))
             area_cm2 = total_area_mm2 / 100.0
             w = (span_m * 100.0) * area_cm2 * rho_str
             results.append(_row('Stringers', 'stringer', 'ストリンガー',

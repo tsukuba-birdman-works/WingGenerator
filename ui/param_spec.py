@@ -54,6 +54,7 @@ BATCH_PARAMS = [
     {'id': 'plank_thick', 'type': 'float', 'default': 3.0, 'tab': 'プランク・後縁', 'group': 'プランク', 'label': '厚さ (mm)', 'widget': 'entry'},
     {'id': 'te_cap_thick', 'type': 'float', 'default': 0.25, 'tab': 'プランク・後縁', 'group': '後縁', 'label': 'カーボンキャップ厚み (mm)', 'widget': 'entry'},
     {'id': 'te_cut', 'type': 'str', 'default': '40', 'tab': 'プランク・後縁', 'group': '後縁', 'label': '後縁カット長 (mm)', 'widget': 'entry'},
+    {'id': 'te_overlap', 'type': 'str', 'default': '10', 'tab': 'プランク・後縁', 'group': '後縁', 'label': '後縁材オーバーラップ長 (mm)', 'widget': 'entry'},
     {'id': 'te_balsa_act', 'type': 'bool', 'default': False, 'tab': 'プランク・後縁', 'group': '後縁バルサ', 'label': 'Active', 'widget': 'checkbutton'},
     {'id': 'te_balsa_end', 'type': 'float', 'default': '90.0', 'tab': 'プランク・後縁', 'group': '後縁バルサ', 'label': '終了位置 (%)', 'widget': 'hidden'},
     {'id': 'te_balsa_start', 'type': 'str', 'default': '-90.0', 'tab': 'プランク・後縁', 'group': '後縁バルサ', 'label': '範囲 (%)', 'widget': 'range_pair', 'linked_id': 'te_balsa_end'},
@@ -142,6 +143,8 @@ BATCH_PARAMS = [
     {'id': 'foam_entry_y', 'type': 'float', 'default': 0.0, 'tab': 'Foam', 'group': 'フォームカッター', 'label': 'Entry Y (mm)', 'widget': 'entry'},
     {'id': 'foam_feedrate', 'type': 'float', 'default': 100.0, 'tab': 'Foam', 'group': 'フォームカッター', 'label': '贈り速度 (Feedrate, mm/m)', 'widget': 'entry'},
     {'id': 'foam_target', 'type': 'str', 'default': 'Plank', 'tab': 'Foam', 'group': 'フォームカッター', 'label': '切り出し対象', 'widget': 'combobox', 'values': ['Plank', 'TE Part']},
+    {'id': 'foam_custom_plank_path', 'type': 'bool', 'default': True, 'tab': 'Foam', 'group': 'フォームカッター', 'label': 'カスタムプランクパス', 'widget': 'checkbutton'},
+    {'id': 'foam_simplify_te', 'type': 'bool', 'default': True, 'tab': 'Foam', 'group': 'フォームカッター', 'label': '後縁材を簡略化 (2自由度/中心翼型)', 'widget': 'checkbutton'},
     {'id': 'export_carbon_ribs', 'type': 'bool', 'default': True, 'tab': 'Export3D', 'group': '出力部品', 'label': 'カーボンリブ', 'widget': 'checkbutton'},
     {'id': 'export_connectors', 'type': 'bool', 'default': True, 'tab': 'Export3D', 'group': '出力部品', 'label': 'コネクタ', 'widget': 'checkbutton'},
     {'id': 'export_diag_spars', 'type': 'bool', 'default': True, 'tab': 'Export3D', 'group': '出力部品', 'label': '斜めコネクタ', 'widget': 'checkbutton'},
@@ -227,6 +230,7 @@ SINGLE_PARAMS = [
     {'id': 'plank_end', 'type': 'float', 'default': '10.0', 'tab': 'Plank TE', 'group': 'プランク', 'label': 'Actual End (%)', 'widget': 'hidden'},
     {'id': 'plank_thick', 'type': 'float', 'default': '1.5', 'tab': 'Plank TE', 'group': 'プランク', 'label': 'Thickness (mm)', 'widget': 'entry'},
     {'id': 'te_cut', 'type': 'float', 'default': '5.0', 'tab': 'Plank TE', 'group': 'TE Cut', 'label': 'Cut from TE Edge (mm)', 'widget': 'entry'},
+    {'id': 'te_overlap', 'type': 'float', 'default': '10.0', 'tab': 'Plank TE', 'group': 'TE Cut', 'label': 'Overlap with TE (mm)', 'widget': 'entry'},
 
     # --- Rib Tab ---
     {'id': 'base_truss_angle', 'type': 'float', 'default': 0.0, 'tab': 'リブ', 'group': 'Truss & Margins', 'label': 'Base Truss Angle', 'widget': 'entry'},

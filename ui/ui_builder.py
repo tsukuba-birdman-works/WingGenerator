@@ -161,6 +161,8 @@ class UIBuilder:
 
     def browse_file(self, var, is_dxf=False):
         ftypes = [("DXF Files", "*.dxf")] if is_dxf else [("DAT Files", "*.dat")]
-        path = filedialog.askopenfilename(filetypes=ftypes)
+        p = getattr(getattr(self, 'pm', None), 'obj', None)
+        root = getattr(p, 'root', None)
+        path = filedialog.askopenfilename(parent=root, filetypes=ftypes) if root else filedialog.askopenfilename(filetypes=ftypes)
         if path:
             var.set(path)

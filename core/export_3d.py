@@ -87,7 +87,10 @@ class Wing3DBuilder:
 
             # Stringers
             if not stringer_curves: stringer_curves = [[] for _ in res[21]]
+            s_data = self.p.get('stringers_data', [])
             for idx, st_pts in enumerate(res[21]):
+                if idx < len(s_data) and s_data[idx].get('plank_int', False):
+                    continue
                 if idx < len(stringer_curves): stringer_curves[idx].append(np.insert(self._to_rel(st_pts, c_m), 1, y_ext, axis=1))
 
             # TE Caps
@@ -304,25 +307,16 @@ class Wing3DBuilder:
                 
                 # --- Upper Pipe ---
                 p_rear_center_up = get_rear_pt(y_up)
-                p_main_center_up = np.array([0.0, y_up, 0.0])
-                
-                vec_up = p_main_center_up - p_rear_center_up
-                u_up = vec_up / np.linalg.norm(vec_up) if np.linalg.norm(vec_up) > 1e-5 else np.array([1,0,0])
-                p_start_up = p_rear_center_up + u_up * r_conn
                 p_end_upper = np.array([0.0, y_up, R_main - r_conn])
                 
                 # --- Lower Pipe ---
                 p_rear_center_down = get_rear_pt(y_down)
-                p_main_center_down = np.array([0.0, y_down, 0.0])
-                
-                vec_down = p_main_center_down - p_rear_center_down
-                u_down = vec_down / np.linalg.norm(vec_down) if np.linalg.norm(vec_down) > 1e-5 else np.array([1,0,0])
-                p_start_down = p_rear_center_down + u_down * r_conn
                 p_end_lower = np.array([0.0, y_down, -R_main + r_conn])
                 
                 inner = self.p.get('rear_spar_inner_dia', r_conn*2 - 2.0) / 2.0
-                conn_lower = Wing3DExporter.generate_pipe_mesh([p_start_down, p_end_lower], r_conn, inner)
-                conn_upper = Wing3DExporter.generate_pipe_mesh([p_start_up, p_end_upper], r_conn, inner)
+                # リアスパー中心軸から主桁内部までパイプを生成し、ブーリアン差分で両スパーとの重複を除去
+                conn_lower = Wing3DExporter.generate_pipe_mesh([p_rear_center_down, p_end_lower], r_conn, inner)
+                conn_upper = Wing3DExporter.generate_pipe_mesh([p_rear_center_up, p_end_upper], r_conn, inner)
                 
                 if conn_lower and sub_meshes:
                     conn_lower = Wing3DExporter.blender_difference(conn_lower, sub_meshes)
@@ -334,24 +328,14 @@ class Wing3DBuilder:
                 
             else:  # Y-Shape
                 p_rear_center = get_rear_pt(y_c)
-                
-                p_main_center = np.array([0.0, y_c, 0.0])
-                
-                vec_to_main = p_main_center - p_rear_center
-                u_to_main = vec_to_main / np.linalg.norm(vec_to_main) if np.linalg.norm(vec_to_main) > 1e-5 else np.array([1,0,0])
-
-                # 始点：後縁スパーの中心から、コネクタ半径分だけ主桁側にオフセット
-                p_start = p_rear_center + u_to_main * r_conn
-
-                # 終点：主桁の中心から、コネクタ半径分だけ後縁スパー側にオフセット
                 p_end_lower = np.array([0.0, y_c, -R_main + r_conn])
                 p_end_upper = np.array([0.0, y_c, R_main - r_conn])
                 
-                # 1. リアスパーから主桁下面へのパイプ
+                # 1. リアスパー中心軸から主桁下面へのパイプ（主桁・リアスパーとブーリアンで交差除去）
                 inner = self.p.get('rear_spar_inner_dia', r_conn*2 - 2.0) / 2.0
-                conn_lower = Wing3DExporter.generate_pipe_mesh([p_start, p_end_lower], r_conn, inner)
+                conn_lower = Wing3DExporter.generate_pipe_mesh([p_rear_center, p_end_lower], r_conn, inner)
                 # 2. その中間点から主桁上面へのパイプ
-                p_mid = (p_start + p_end_lower) / 2.0
+                p_mid = (p_rear_center + p_end_lower) / 2.0
                 conn_upper = Wing3DExporter.generate_pipe_mesh([p_mid, p_end_upper], r_conn, inner)
                 
                 if conn_lower and sub_meshes:
@@ -608,6 +592,9 @@ class Wing3DExporter:
         meshes = []
         last_err = ""
 
+        min_y = min(d[0] for d in rib_data_list) if rib_data_list else 0.0
+        max_y = max(d[0] for d in rib_data_list) if rib_data_list else 0.0
+
         for data in rib_data_list:
             if len(data) == 4:
                 y_global, thickness, ext_pts, holes = data
@@ -644,22 +631,45 @@ class Wing3DExporter:
                         mesh.apply_translation([0, y_global, 0])
                         meshes.append((mesh, mat_key))
 
-                        if mat_key in ['Ribs', 'CarbonRibs']:
-                            try:
-                                from shapely.geometry import box
-                                inflated_p = p_simp.simplify(0.1, preserve_topology=True).buffer(1.0, resolution=2).simplify(0.1, preserve_topology=True)
-                                minx, miny, maxx, maxy = p_simp.bounds
-                                # 前縁側(minx)と後縁側(maxx)を伸ばして後縁ブロックとCoplanarになるのを防ぐ
-                                bbox = box(minx - 2.0, -9999, maxx + 2.0, 9999)
-                                inflated_p = inflated_p.intersection(bbox)
-                                cutter_mesh = trimesh.creation.extrude_polygon(inflated_p, height=thickness)
-                                cutter_mesh.apply_transform(swap_yz)
-                                cutter_mesh.apply_translation([0, y_global, 0])
-                                meshes.append((cutter_mesh, mat_key + "_Cutter"))
-                            except Exception as e:
-                                print("Cutter extrude error:", e)
-
                     except Exception as e: last_err = str(e); print("Extrude Error:", e)
+
+                if mat_key in ['Ribs', 'CarbonRibs']:
+                    try:
+                        from shapely.geometry import box
+                        # カッターは後縁材のスロット加工用。穴（トラス穴・肉抜き穴）を含めると
+                        # ブーリアン演算でメッシュ破綻の原因になるため、外郭のみを使用する
+                        p_outer = Polygon(ext_pts).buffer(0)
+                        if getattr(p_outer, 'geom_type', '') == 'MultiPolygon':
+                            p_outer = max(p_outer.geoms, key=lambda a: a.area)
+                        p_outer_simp = p_outer.simplify(0.05, preserve_topology=True).buffer(0)
+                        inflated_p = p_outer_simp.buffer(1.0, resolution=2).simplify(0.1, preserve_topology=True)
+                        minx, miny, maxx, maxy = p_outer_simp.bounds
+                        # 前縁側(minx)と後縁側(maxx)を伸ばして後縁ブロックとCoplanarになるのを防ぐ
+                        bbox = box(minx - 2.0, -9999, maxx + 2.0, 9999)
+                        inflated_p = inflated_p.intersection(bbox)
+
+                        # 端のリブ（ルートまたは翼端）の場合、Y軸方向にカッターを少し（2mm）伸ばしてCoplanarを回避する
+                        cutter_height = thickness
+                        cutter_y = y_global
+                        if abs(y_global - min_y) < 1.0:
+                            cutter_height += 2.0
+                            cutter_y -= 2.0
+                        if abs(y_global + thickness - max_y) < 1.0 or abs(y_global - max_y) < 1.0:
+                            cutter_height += 2.0
+
+                        cutter_mesh = trimesh.creation.extrude_polygon(inflated_p, height=cutter_height)
+                        swap_yz = np.array([
+                            [1, 0, 0, 0],
+                            [0, 0, 1, 0],
+                            [0, 1, 0, 0],
+                            [0, 0, 0, 1]
+                        ])
+                        cutter_mesh.apply_transform(swap_yz)
+                        cutter_mesh.apply_translation([0, cutter_y, 0])
+                        meshes.append((cutter_mesh, mat_key + "_Cutter"))
+                    except Exception as e:
+                        print("Cutter extrude error:", e)
+
             except Exception as e: last_err = str(e); print("Extrude Error:", e)
 
         scene_geoms = {}
@@ -1087,6 +1097,8 @@ class Wing3DExporter:
             try:
                 final_mesh.merge_vertices()
                 final_mesh.remove_unreferenced_vertices()
+                trimesh.repair.fix_winding(final_mesh)
+                trimesh.repair.fix_normals(final_mesh)
             except:
                 pass
             try:
@@ -1154,32 +1166,42 @@ class Wing3DExporter:
                 "import os",
                 "bpy.ops.object.select_all(action='SELECT')",
                 "bpy.ops.object.delete(use_global=True)",
-                f"bpy.ops.wm.stl_import(filepath={repr(base_path)})",
+                f"if hasattr(bpy.ops.wm, 'stl_import'): bpy.ops.wm.stl_import(filepath={repr(base_path)})",
+                f"else: bpy.ops.import_mesh.stl(filepath={repr(base_path)})",
             ]
             for p in sub_paths:
-                script_lines.append(f"bpy.ops.wm.stl_import(filepath={repr(p)})")
+                script_lines.append(f"if hasattr(bpy.ops.wm, 'stl_import'): bpy.ops.wm.stl_import(filepath={repr(p)})")
+                script_lines.append(f"else: bpy.ops.import_mesh.stl(filepath={repr(p)})")
                 
             script_lines.extend([
                 "bpy.ops.object.make_single_user(type='ALL', object=True, obdata=True)",
                 "base_obj = bpy.data.objects[0]",
+                "sub_objs = list(bpy.data.objects)[1:]",
                 "bpy.ops.object.select_all(action='DESELECT')",
                 "base_obj.select_set(True)",
                 "bpy.context.view_layer.objects.active = base_obj",
                 "bpy.ops.object.mode_set(mode='EDIT')",
                 "bpy.ops.mesh.select_all(action='SELECT')",
                 "bpy.ops.mesh.remove_doubles()",
+                "bpy.ops.mesh.normals_make_consistent(inside=False)",
                 "bpy.ops.object.mode_set(mode='OBJECT')",
-                "if len(bpy.data.objects) > 1:",
+                "if len(sub_objs) > 1:",
                 "    bpy.ops.object.select_all(action='DESELECT')",
-                "    for other in bpy.data.objects[1:]:",
+                "    for other in sub_objs:",
                 "        other.select_set(True)",
-                "    bpy.context.view_layer.objects.active = bpy.data.objects[1]",
+                "    bpy.context.view_layer.objects.active = sub_objs[0]",
                 "    bpy.ops.object.join()",
                 "    joined_sub = bpy.context.view_layer.objects.active",
                 "    bpy.ops.object.mode_set(mode='EDIT')",
                 "    bpy.ops.mesh.select_all(action='SELECT')",
                 "    bpy.ops.mesh.remove_doubles()",
+                "    bpy.ops.mesh.normals_make_consistent(inside=False)",
                 "    bpy.ops.object.mode_set(mode='OBJECT')",
+                "elif len(sub_objs) == 1:",
+                "    joined_sub = sub_objs[0]",
+                "else:",
+                "    joined_sub = None",
+                "if joined_sub is not None:",
                 "    bpy.ops.object.select_all(action='DESELECT')",
                 "    base_obj.select_set(True)",
                 "    bpy.context.view_layer.objects.active = base_obj",
@@ -1187,7 +1209,12 @@ class Wing3DExporter:
                 "    mod.object = joined_sub",
                 "    mod.operation = 'DIFFERENCE'",
                 f"    mod.solver = '{solver}'",
-                "    bpy.ops.object.modifier_apply(modifier=mod.name)",
+                "    try:",
+                "        bpy.ops.object.modifier_apply(modifier=mod.name)",
+                "    except Exception:",
+                "        try: mod.solver = 'FAST'",
+                "        except Exception: mod.solver = 'FLOAT'",
+                "        bpy.ops.object.modifier_apply(modifier=mod.name)",
                 "    bpy.ops.object.select_all(action='DESELECT')",
                 "    joined_sub.select_set(True)",
                 "    bpy.ops.object.delete()",
@@ -1198,7 +1225,8 @@ class Wing3DExporter:
                 "bpy.ops.mesh.select_all(action='SELECT')",
                 "bpy.ops.mesh.normals_make_consistent(inside=False)",
                 "bpy.ops.object.mode_set(mode='OBJECT')",
-                f"bpy.ops.export_mesh.stl(filepath={repr(out_path)}, use_selection=True)"
+                f"if hasattr(bpy.ops.wm, 'stl_export'): bpy.ops.wm.stl_export(filepath={repr(out_path)}, export_selected_objects=True)",
+                f"else: bpy.ops.export_mesh.stl(filepath={repr(out_path)}, use_selection=True)"
             ])
             
             script_path = os.path.join(temp_dir, f"run_bool_{id(base_mesh)}.py")
@@ -1206,7 +1234,13 @@ class Wing3DExporter:
                 f.write("\n".join(script_lines))
                 
             # Run blender in background
-            subprocess.run(["blender", "--background", "--python", script_path], capture_output=True, check=True)
+            res_proc = subprocess.run(
+                ["blender", "--background", "--factory-startup", "--python-exit-code", "1", "--python", script_path],
+                capture_output=True,
+                text=True
+            )
+            if res_proc.returncode != 0:
+                print("Blender Boolean Subprocess Error:", res_proc.stderr)
             if os.path.exists(out_path):
                 result = trimesh.load(out_path)
                 if isinstance(result, trimesh.Scene):
@@ -1219,6 +1253,31 @@ class Wing3DExporter:
                     result.remove_unreferenced_vertices()
                 except:
                     pass
+
+                # Filter out boolean difference artifacts:
+                # Any valid piece of (base_mesh - subtract) must lie within base_mesh bounds.
+                # Inverted shells (volume < 0) or detached tool artifacts extending outside
+                # base_mesh must be discarded so extra ribs/tool remnants don't stick to base_mesh.
+                try:
+                    comps = result.split(only_watertight=False)
+                    if len(comps) > 1:
+                        margin = max(float(np.max(base_mesh.extents)) * 0.05, 5.0)
+                        b_min = base_mesh.bounds[0] - margin
+                        b_max = base_mesh.bounds[1] + margin
+                        valid_comps = []
+                        for c in comps:
+                            if len(c.faces) < 4:
+                                continue
+                            if np.any(c.bounds[0] < b_min) or np.any(c.bounds[1] > b_max):
+                                continue
+                            if getattr(c, 'volume', 0.0) < -1e-4:
+                                continue
+                            valid_comps.append(c)
+                        if valid_comps:
+                            result = trimesh.util.concatenate(valid_comps)
+                except Exception as e:
+                    print("Boolean result filter error:", e)
+
                 return result
             else:
                 return base_mesh

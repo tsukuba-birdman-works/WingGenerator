@@ -120,9 +120,11 @@ class WingDXFExporter:
                     if selections and not selections.get(key, True):
                         continue
                         
-                    jig_pts = self.engine.generate_jig_at_y(self.p, jy - joint)
+                    y_local = jy
+                    y_global = y_local + joint
+                    jig_pts = self.engine.generate_jig_at_y(self.p, y_local)
                     if jig_pts:
-                        filename = f"{prefix}Jig_No.{j_idx}_Y{jy:.1f}mm.dxf"
+                        filename = f"{prefix}Jig_No.{j_idx}_Y{y_global:.1f}mm.dxf"
                         filepath = os.path.join(dir_path, filename)
                         
                         if all_in_one:

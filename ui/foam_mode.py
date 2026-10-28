@@ -1,9 +1,18 @@
 import os
+import logging
 import numpy as np
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+
+class _AspectWarningFilter(logging.Filter):
+    def filter(self, record):
+        return "fixed data aspect with adjustable data limits" not in record.getMessage()
+
+_aspect_filter = _AspectWarningFilter()
+logging.getLogger('matplotlib.axes._base').addFilter(_aspect_filter)
+logging.getLogger('matplotlib').addFilter(_aspect_filter)
 
 from core.foam_engine import FoamCutterEngine
 
@@ -14,15 +23,22 @@ from core.foam_engine import FoamCutterEngine
 class FoamCutterGUI:
     def __init__(self, root, root_file=None, tip_file=None, block_width=None, wing_type=None,
                  target_type="Plank", target_thickness=0.0, cut_kerf=1.5, wire_dist=1000.0,
-                 offset_x=0.0, offset_y=0.0, entry_x=0.0, entry_y=0.0, feedrate=100.0):
+                 offset_x=0.0, offset_y=0.0, entry_x=0.0, entry_y=0.0, feedrate=100.0,
+                 custom_plank_path=None, simplify_te=None, center_file=None,
+                 orig_root_file=None, orig_tip_file=None):
         self.root = root
         self.root.title("WingGenerator - Ver.1.0.0 (4-Axis Foam Cutter CAM)")
-        self.root.geometry("950x780")
+        self.root.geometry("1200x880")
+        self.root.minsize(1050, 750)
         
         self.engine = FoamCutterEngine()
         
         self.target_type = target_type
         self.target_thickness = target_thickness
+
+        self.center_profile_path = center_file
+        self.orig_root_profile_path = orig_root_file if orig_root_file else root_file
+        self.orig_tip_profile_path = orig_tip_file if orig_tip_file else tip_file
 
         self.root_profile_path = tk.StringVar(value=root_file if root_file else "")
         self.tip_profile_path = tk.StringVar(value=tip_file if tip_file else "")
@@ -48,12 +64,26 @@ class FoamCutterGUI:
         self.view_axis = tk.StringVar(value="LEFT")
         self.start_shift_pct = tk.DoubleVar(value=0.0)
         self.auto_center = tk.BooleanVar(value=False)
+        if target_type == "TE Part":
+            self.custom_plank_path = tk.BooleanVar(value=False)
+            self.simplify_te = tk.BooleanVar(value=True if simplify_te is None else simplify_te)
+        elif target_type == "Plank":
+            self.custom_plank_path = tk.BooleanVar(value=True if custom_plank_path is None else custom_plank_path)
+            self.simplify_te = tk.BooleanVar(value=False)
+        else:
+            self.custom_plank_path = tk.BooleanVar(value=False if custom_plank_path is None else custom_plank_path)
+            self.simplify_te = tk.BooleanVar(value=False if simplify_te is None else simplify_te)
 
         self.trajectory_xy = None
         self.trajectory_az = None
         self.foam_xy = None
         self.foam_az = None
         self.dragging_entry = False
+        self.user_zoomed = False
+        self.saved_view_limits = None
+        self._pan_start = None
+        self._pan_xlim = None
+        self._pan_ylim = None
 
         self.create_widgets()
 
@@ -129,6 +159,16 @@ class FoamCutterGUI:
         self.smooth_curves = tk.BooleanVar(value=False)
         tk.Checkbutton(pf, text="Smooth Curves", variable=self.smooth_curves, command=self.update_preview).grid(row=9, column=1, sticky="w", pady=2)
 
+        self.chk_custom_plank = tk.Checkbutton(pf, text="Custom Plank Path / プランク専用パス", variable=self.custom_plank_path, command=self.update_preview)
+        self.chk_custom_plank.grid(row=10, column=1, sticky="w", pady=2)
+        if self.target_type == "TE Part":
+            self.chk_custom_plank.config(state="disabled")
+
+        self.chk_simplify_te = tk.Checkbutton(pf, text="Simplify TE (2-DOF) / 後縁材簡略化", variable=self.simplify_te, command=self.on_simplify_te_toggled)
+        self.chk_simplify_te.grid(row=11, column=1, sticky="w", pady=2)
+        if self.target_type == "Plank":
+            self.chk_simplify_te.config(state="disabled")
+
         # --- G-Code Config ---
         gcf = tk.LabelFrame(cf, text="G-Code Output", font=("Helvetica", 10, "bold"))
         gcf.pack(fill="x", pady=5, ipadx=5, ipady=5)
@@ -174,11 +214,18 @@ class FoamCutterGUI:
         tk.Radiobutton(tf, text="Left Tower", variable=self.view_axis, value="LEFT", command=self.draw_plot).pack(side="left")
         tk.Radiobutton(tf, text="Right Tower", variable=self.view_axis, value="RIGHT", command=self.draw_plot).pack(side="left", padx=10)
 
+        tk.Label(tf, text="| Zoom:").pack(side="left", padx=(10, 2))
+        tk.Button(tf, text="＋", width=2, command=self.zoom_in).pack(side="left", padx=1)
+        tk.Button(tf, text="－", width=2, command=self.zoom_out).pack(side="left", padx=1)
+        tk.Button(tf, text="Reset", command=self.reset_view).pack(side="left", padx=2)
+        tk.Label(tf, text="(Wheel: Zoom / Right-drag: Pan)", font=("", 8), fg="gray").pack(side="left", padx=4)
+
         self.fig = Figure(figsize=(5, 5), dpi=100)
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, master=prev_f)
         self.canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
 
+        self.canvas.mpl_connect('scroll_event', self.on_mouse_scroll)
         self.canvas.mpl_connect('button_press_event', self.on_mouse_press)
         self.canvas.mpl_connect('motion_notify_event', self.on_mouse_drag)
         self.canvas.mpl_connect('button_release_event', self.on_mouse_release)
@@ -201,20 +248,115 @@ class FoamCutterGUI:
             print(f"Optimization error: {e}")
 
     def browse_file(self, var):
-        f = filedialog.askopenfilename(filetypes=[("DXF Files", "*.dxf")])
-        if f: var.set(f)
+        f = filedialog.askopenfilename(parent=self.root, filetypes=[("DXF Files", "*.dxf")])
+        if f:
+            var.set(f)
+            basename = os.path.basename(f)
+            if "TEPart" in basename:
+                self.target_type = "TE Part"
+                self.custom_plank_path.set(False)
+                if hasattr(self, 'chk_custom_plank'):
+                    self.chk_custom_plank.config(state="disabled")
+                if hasattr(self, 'chk_simplify_te'):
+                    self.chk_simplify_te.config(state="normal")
+            elif "Plank" in basename:
+                self.target_type = "Plank"
+                self.simplify_te.set(False)
+                if hasattr(self, 'chk_simplify_te'):
+                    self.chk_simplify_te.config(state="disabled")
+                if hasattr(self, 'chk_custom_plank'):
+                    self.chk_custom_plank.config(state="normal")
+            self.update_preview()
+
+    def on_simplify_te_toggled(self):
+        if self.simplify_te.get():
+            self.custom_plank_path.set(False)
+            if getattr(self, 'center_profile_path', None) and os.path.exists(self.center_profile_path):
+                self.root_profile_path.set(self.center_profile_path)
+                self.tip_profile_path.set(self.center_profile_path)
+        else:
+            if getattr(self, 'orig_root_profile_path', None) and self.orig_root_profile_path:
+                self.root_profile_path.set(self.orig_root_profile_path)
+            if getattr(self, 'orig_tip_profile_path', None) and self.orig_tip_profile_path:
+                self.tip_profile_path.set(self.orig_tip_profile_path)
+        self.update_preview()
 
     def on_slider_move(self, val):
         self.lbl_pct.config(text=f"{int(float(val))}%")
         self.update_preview()
 
+    def on_mouse_scroll(self, event):
+        if event.inaxes != self.ax: return
+        if event.xdata is None or event.ydata is None: return
+
+        base_scale = 1.25
+        if event.button == 'up':
+            scale_factor = 1.0 / base_scale
+        elif event.button == 'down':
+            scale_factor = base_scale
+        else:
+            return
+
+        cur_xlim = self.ax.get_xlim()
+        cur_ylim = self.ax.get_ylim()
+
+        xdata, ydata = event.xdata, event.ydata
+        new_width = (cur_xlim[1] - cur_xlim[0]) * scale_factor
+        new_height = (cur_ylim[1] - cur_ylim[0]) * scale_factor
+
+        x_span = cur_xlim[1] - cur_xlim[0]
+        y_span = cur_ylim[1] - cur_ylim[0]
+        rel_x = (cur_xlim[1] - xdata) / x_span if x_span != 0 else 0.5
+        rel_y = (cur_ylim[1] - ydata) / y_span if y_span != 0 else 0.5
+
+        new_xlim = [xdata - new_width * (1.0 - rel_x), xdata + new_width * rel_x]
+        new_ylim = [ydata - new_height * (1.0 - rel_y), ydata + new_height * rel_y]
+
+        self.ax.set_xlim(new_xlim)
+        self.ax.set_ylim(new_ylim)
+        self.saved_view_limits = (new_xlim, new_ylim)
+        self.user_zoomed = True
+        self.canvas.draw_idle()
+
     def on_mouse_press(self, event):
-        if event.inaxes != self.ax or event.xdata is None: return
-        ex_px = self.ax.transData.transform((self.entry_x.get(), self.entry_y.get()))
-        if np.linalg.norm(ex_px - np.array([event.x, event.y])) < 15:
-            self.dragging_entry = True
+        if event.inaxes != self.ax: return
+        if getattr(event, 'dblclick', False):
+            self.reset_view()
+            return
+
+        is_pan = (event.button in (2, 3)) or (event.button == 1 and getattr(event, 'key', None) == 'shift')
+        if is_pan:
+            self._pan_start = (event.x, event.y)
+            self._pan_xlim = self.ax.get_xlim()
+            self._pan_ylim = self.ax.get_ylim()
+            try: self.canvas.get_tk_widget().config(cursor="fleur")
+            except Exception: pass
+            return
+
+        if event.xdata is not None and event.button == 1:
+            ex_px = self.ax.transData.transform((self.entry_x.get(), self.entry_y.get()))
+            if np.linalg.norm(ex_px - np.array([event.x, event.y])) < 15:
+                self.dragging_entry = True
 
     def on_mouse_drag(self, event):
+        if getattr(self, '_pan_start', None) is not None and event.x is not None and event.y is not None:
+            bbox = self.ax.bbox
+            if bbox.width > 0 and bbox.height > 0:
+                dx_px = event.x - self._pan_start[0]
+                dy_px = event.y - self._pan_start[1]
+                x_range = self._pan_xlim[1] - self._pan_xlim[0]
+                y_range = self._pan_ylim[1] - self._pan_ylim[0]
+                dx = dx_px * (x_range / bbox.width)
+                dy = dy_px * (y_range / bbox.height)
+                new_xlim = [self._pan_xlim[0] - dx, self._pan_xlim[1] - dx]
+                new_ylim = [self._pan_ylim[0] - dy, self._pan_ylim[1] - dy]
+                self.ax.set_xlim(new_xlim)
+                self.ax.set_ylim(new_ylim)
+                self.saved_view_limits = (new_xlim, new_ylim)
+                self.user_zoomed = True
+                self.canvas.draw_idle()
+            return
+
         if not self.dragging_entry or event.xdata is None: return
         self.entry_x.set(round(event.xdata, 1))
         self.entry_y.set(round(event.ydata, 1))
@@ -222,19 +364,54 @@ class FoamCutterGUI:
 
     def on_mouse_release(self, event):
         self.dragging_entry = False
+        if getattr(self, '_pan_start', None) is not None:
+            self.saved_view_limits = (self.ax.get_xlim(), self.ax.get_ylim())
+            self.user_zoomed = True
+            self._pan_start = None
+            try: self.canvas.get_tk_widget().config(cursor="")
+            except Exception: pass
+
+    def zoom_in(self):
+        self._zoom_relative(1.0 / 1.3)
+
+    def zoom_out(self):
+        self._zoom_relative(1.3)
+
+    def _zoom_relative(self, scale_factor):
+        cur_xlim = self.ax.get_xlim()
+        cur_ylim = self.ax.get_ylim()
+        cx = (cur_xlim[0] + cur_xlim[1]) / 2.0
+        cy = (cur_ylim[0] + cur_ylim[1]) / 2.0
+        new_w = (cur_xlim[1] - cur_xlim[0]) * scale_factor
+        new_h = (cur_ylim[1] - cur_ylim[0]) * scale_factor
+        new_xlim = [cx - new_w / 2.0, cx + new_w / 2.0]
+        new_ylim = [cy - new_h / 2.0, cy + new_h / 2.0]
+        self.ax.set_xlim(new_xlim)
+        self.ax.set_ylim(new_ylim)
+        self.saved_view_limits = (new_xlim, new_ylim)
+        self.user_zoomed = True
+        self.canvas.draw_idle()
+
+    def reset_view(self):
+        self.user_zoomed = False
+        self.saved_view_limits = None
+        self.draw_plot()
 
     def update_preview(self):
         root_path = self.root_profile_path.get()
         tip_path = self.tip_profile_path.get()
         
         f1, f2 = (tip_path, root_path) if self.wing_type.get() == "Right" else (root_path, tip_path)
+        if self.simplify_te.get():
+            f2 = f1
 
         try:
             self.trajectory_xy, self.trajectory_az, self.foam_xy, self.foam_az = self.engine.compute_trajectory(
                 f1, f2, self.kerf_width.get(),
                 self.wire_dist.get(), self.block_width.get(),
                 self.offset_x.get(), self.offset_y.get(), self.start_shift_pct.get(),
-                auto_center=False, reverse_path=self.reverse_path.get(), smooth_curves=self.smooth_curves.get(), rotation_angle=self.rotation_angle.get()
+                auto_center=False, reverse_path=self.reverse_path.get(), smooth_curves=self.smooth_curves.get(), rotation_angle=self.rotation_angle.get(),
+                custom_plank_path=self.custom_plank_path.get()
             )
             self.draw_plot()
         except Exception as e:
@@ -248,15 +425,17 @@ class FoamCutterGUI:
         
         ex, ey = self.entry_x.get(), self.entry_y.get()
         ax_names = [v.get().upper().strip() for v in [self.axis_lh, self.axis_lv, self.axis_rh, self.axis_rv]]
+        is_simplified = self.simplify_te.get()
+        title_suffix = " [2-DOF]" if is_simplified else ""
 
         if self.view_axis.get() == "LEFT":
             machine_traj, foam_traj = self.trajectory_xy, self.foam_xy
             color_m, color_f = 'b-', 'c--'
-            self.ax.set(title=f"Left Tower ({ax_names[0]}{ax_names[1]})", xlabel=ax_names[0], ylabel=ax_names[1])
+            self.ax.set(title=f"Left Tower ({ax_names[0]}{ax_names[1]}){title_suffix}", xlabel=ax_names[0], ylabel=ax_names[1])
         else:
             machine_traj, foam_traj = self.trajectory_az, self.foam_az
             color_m, color_f = 'g-', 'm--'
-            self.ax.set(title=f"Right Tower ({ax_names[2]}{ax_names[3]})", xlabel=ax_names[2], ylabel=ax_names[3])
+            self.ax.set(title=f"Right Tower ({ax_names[2]}{ax_names[3]}){title_suffix}", xlabel=ax_names[2], ylabel=ax_names[3])
             
         self.ax.plot(machine_traj[:, 0], machine_traj[:, 1], color_m, linewidth=1.5, label="Machine Trajectory")
         self.ax.plot(foam_traj[:, 0], foam_traj[:, 1], color_f, linewidth=1.5, label="Foam Cut Profile")
@@ -273,6 +452,9 @@ class FoamCutterGUI:
         self.ax.plot(machine_traj[0, 0], machine_traj[0, 1], 'ro', markersize=6, label="Cut Start")
         self.ax.plot(ex, ey, 'gX', markersize=10, label="Entry/Exit Point")
         self.ax.legend()
+        if getattr(self, 'user_zoomed', False) and getattr(self, 'saved_view_limits', None):
+            self.ax.set_xlim(self.saved_view_limits[0])
+            self.ax.set_ylim(self.saved_view_limits[1])
         self.canvas.draw()
 
     # --- 新規追加: 3Dプレビュー機能 ---
@@ -280,12 +462,15 @@ class FoamCutterGUI:
         if self.foam_xy is None or self.foam_az is None:
             self.update_preview()
             if self.foam_xy is None:
-                messagebox.showerror("Error", "Could not compute 3D trajectory. Please check your files.")
+                messagebox.showerror("Error", "Could not compute 3D trajectory. Please check your files.", parent=self.root)
                 return
 
         top = tk.Toplevel(self.root)
+        top.transient(self.root)
+        top.lift()
         top.title("3D Ruled Surface Preview")
-        top.geometry("800x600")
+        top.geometry("1000x750")
+        top.minsize(800, 600)
 
         fig = Figure(figsize=(8, 6), dpi=100)
         # projection='3d' で3D描画用の軸を作成
@@ -352,7 +537,7 @@ class FoamCutterGUI:
 
     def generate_gcode(self):
         if self.trajectory_xy is None:
-            messagebox.showerror("Error", "Preview trajectory first.")
+            messagebox.showerror("Error", "Preview trajectory first.", parent=self.root)
             return
             
         axes = [v.get().upper().strip() for v in [self.axis_lh, self.axis_lv, self.axis_rh, self.axis_rv]]
@@ -363,12 +548,13 @@ class FoamCutterGUI:
             self.entry_x.get(), self.entry_y.get(), axes,
             target_f=self.feedrate.get(),
             spindle_mode=self.spindle_mode.get(),
-            s_value=self.s_value.get()
+            s_value=self.s_value.get(),
+            two_axis=self.simplify_te.get()
         )
 
-        save_path = filedialog.asksaveasfilename(defaultextension=".nc", filetypes=[("G-Code", "*.nc *.gcode")])
+        save_path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".nc", filetypes=[("G-Code", "*.nc *.gcode")])
         if save_path:
             if not os.path.splitext(save_path)[1]: save_path += ".nc"
             with open(save_path, 'w') as f:
                 f.write(gcode_str)
-            messagebox.showinfo("Success", f"Saved to:\n{save_path}")
+            messagebox.showinfo("Success", f"Saved to:\n{save_path}", parent=self.root)

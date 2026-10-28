@@ -9,8 +9,11 @@ import threading
 class WeightWindow(tk.Toplevel):
     def __init__(self, parent, engine, params):
         super().__init__(parent)
+        self.transient(parent)
+        self.lift()
         self.title("Weight Calculator")
-        self.geometry("1100x700")
+        self.geometry("1300x820")
+        self.minsize(1150, 700)
         
         self.engine = engine
         self.params = params
@@ -120,7 +123,7 @@ class WeightWindow(tk.Toplevel):
         self.lbl_total.pack(pady=10)
 
     def save_preset(self):
-        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON files", "*.json")])
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".json", filetypes=[("JSON files", "*.json")])
         if not path:
             return
         if not os.path.splitext(path)[1]: path += '.json'
@@ -133,7 +136,7 @@ class WeightWindow(tk.Toplevel):
             messagebox.showerror("Error", f"Failed to save preset:\n{e}", parent=self)
 
     def load_preset(self):
-        path = filedialog.askopenfilename(filetypes=[("JSON files", "*.json")])
+        path = filedialog.askopenfilename(parent=self, filetypes=[("JSON files", "*.json")])
         if not path:
             return
         try:

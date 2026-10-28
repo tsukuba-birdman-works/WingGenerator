@@ -10,8 +10,11 @@ from core.fea_engine import RibFEAEngine
 class FEAWindow(tk.Toplevel):
     def __init__(self, parent, rib_result, rib_params, work_dir="."):
         super().__init__(parent)
+        self.transient(parent)
+        self.lift()
         self.title("CalculiX FEA Analysis")
-        self.geometry("800x600")
+        self.geometry("1050x850")
+        self.minsize(900, 700)
         
         self.rib_result = rib_result
         self.rib_params = rib_params
@@ -97,14 +100,16 @@ class FEAWindow(tk.Toplevel):
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
         
     def _browse_csv(self):
-        path = filedialog.askopenfilename(filetypes=[("CSV files", "*.csv")])
+        self.lift()
+        path = filedialog.askopenfilename(parent=self, filetypes=[("CSV files", "*.csv")])
         if path:
             self.csv_path_var.set(path)
+        self.lift()
             
     def _run_analysis(self):
         csv_path = self.csv_path_var.get()
         if not csv_path or not os.path.exists(csv_path):
-            messagebox.showerror("Error", "Please select a valid CSV file.")
+            messagebox.showerror("Error", "Please select a valid CSV file.", parent=self)
             return
             
         self.run_btn.config(state=tk.DISABLED)
@@ -226,7 +231,7 @@ class FEAWindow(tk.Toplevel):
         except Exception as e:
             import traceback
             traceback.print_exc()
-            self.after(0, lambda: messagebox.showerror("Analysis Error", str(e)))
+            self.after(0, lambda: messagebox.showerror("Analysis Error", str(e), parent=self))
         finally:
             self.after(0, lambda: self.run_btn.config(state=tk.NORMAL))
             

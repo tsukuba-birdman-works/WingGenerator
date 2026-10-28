@@ -186,10 +186,22 @@ class FoamCutterEngine:
         if kerf == 0 or len(points) < 2:
             return points
         offset_points = np.zeros_like(points)
-        offset = kerf / 2.0
         n_pts = len(points)
         
         is_closed = np.linalg.norm(points[0] - points[-1]) < 1e-3
+
+        if is_closed and n_pts >= 4:
+            x = points[:, 0]
+            y = points[:, 1]
+            is_ccw = np.sum(x[:-1] * y[1:] - x[1:] * y[:-1]) > 0
+            # For closed loop exterior cutting, kerf offset must expand outwards into the waste material.
+            # In Cartesian coords:
+            # - For CCW polygon, left normal (+n) points INWARDS. Thus outward expansion requires -n (-kerf).
+            # - For CW polygon, left normal (+n) points OUTWARDS. Thus outward expansion requires +n (+kerf).
+            eff_kerf = -kerf if is_ccw else kerf
+            offset = eff_kerf / 2.0
+        else:
+            offset = kerf / 2.0
 
         for i in range(n_pts):
             if is_closed:
@@ -254,7 +266,87 @@ class FoamCutterEngine:
 
         return float(best_angle)
 
-    def compute_trajectory(self, f1, f2, kerf, wire_l, block_w, ox, oy, shift_pct, auto_center=True, reverse_path=False, smooth_curves=False, rotation_angle=0.0):
+    def split_plank_surfaces(self, pts):
+        """
+        プランクの閉ポリゴンから、(outer_path, inner_path) を抽出する。
+        両パスとも上面後端 -> 前縁 -> 下面後端 の順序に揃える。
+        プランクとして認識できない場合は None を返す。
+        """
+        if len(pts) < 10:
+            return None
+
+        pts_clean = pts[:-1] if np.linalg.norm(pts[0] - pts[-1]) < 1e-4 else pts
+        N = len(pts_clean)
+        if N < 10:
+            return None
+
+        le_idx = np.argmin(pts_clean[:, 0])
+        le_pt = pts_clean[le_idx]
+
+        upper_segs = []
+        lower_segs = []
+        for i in range(N):
+            mid_pt = (pts_clean[i] + pts_clean[(i + 1) % N]) / 2.0
+            if mid_pt[1] >= le_pt[1]:
+                upper_segs.append((i, mid_pt))
+            else:
+                lower_segs.append((i, mid_pt))
+
+        if not upper_segs or not lower_segs:
+            return None
+
+        idx_u = max(upper_segs, key=lambda s: s[1][0])[0]
+        idx_l = max(lower_segs, key=lambda s: s[1][0])[0]
+
+        i1, i2 = min(idx_u, idx_l), max(idx_u, idx_l)
+        path1 = pts_clean[i1 + 1 : i2 + 1]
+        path2 = np.vstack([pts_clean[i2 + 1:], pts_clean[:i1 + 1]])
+
+        if len(path1) < 2 or len(path2) < 2:
+            return None
+
+        min_x_1 = np.min(path1[:, 0])
+        min_x_2 = np.min(path2[:, 0])
+        if min_x_1 < min_x_2:
+            outer_path, inner_path = path1, path2
+        else:
+            outer_path, inner_path = path2, path1
+
+        if outer_path[0, 1] < outer_path[-1, 1]:
+            outer_path = outer_path[::-1]
+        if inner_path[0, 1] < inner_path[-1, 1]:
+            inner_path = inner_path[::-1]
+
+        # Plank validation: verify that the polygon is actually a hollow plank
+        span_out = np.max(outer_path[:, 0]) - np.min(outer_path[:, 0])
+        span_inn = np.max(inner_path[:, 0]) - np.min(inner_path[:, 0])
+        if span_out < 10.0 or span_inn < 10.0:
+            return None
+        if min(span_out, span_inn) / max(span_out, span_inn) < 0.7:
+            return None
+        if abs(np.min(outer_path[:, 0]) - np.min(inner_path[:, 0])) > 15.0:
+            return None
+        gap_upper = np.linalg.norm(outer_path[0] - inner_path[0])
+        gap_lower = np.linalg.norm(outer_path[-1] - inner_path[-1])
+        if gap_upper > 15.0 or gap_lower > 15.0:
+            return None
+
+        return outer_path, inner_path
+
+    def _extend_open_path(self, path, ext_dist=2.0):
+        if len(path) < 2:
+            return path
+        v_start = path[0] - path[1]
+        n_start = np.linalg.norm(v_start)
+        p_start = path[0] + (v_start / n_start) * ext_dist if n_start > 1e-6 else path[0]
+
+        v_end = path[-1] - path[-2]
+        n_end = np.linalg.norm(v_end)
+        p_end = path[-1] + (v_end / n_end) * ext_dist if n_end > 1e-6 else path[-1]
+
+        return np.vstack([[p_start], path, [p_end]])
+
+    def compute_trajectory(self, f1, f2, kerf, wire_l, block_w, ox, oy, shift_pct, auto_center=True, reverse_path=False, smooth_curves=False, rotation_angle=0.0, custom_plank_path=False):
         if not f1 or not f2:
             raise ValueError("Files not specified")
 
@@ -271,6 +363,42 @@ class FoamCutterEngine:
         pts1 = np.copy(self.cached_pts1)
         pts2 = np.copy(self.cached_pts2)
 
+        is_custom_applied = False
+        if custom_plank_path:
+            split1 = self.split_plank_surfaces(pts1)
+            split2 = self.split_plank_surfaces(pts2)
+            if split1 is not None and split2 is not None:
+                out1, in1 = split1
+                out2, in2 = split2
+
+                len_in = max(self._get_path_length(in1), self._get_path_length(in2))
+                max_in = max(len(in1), len(in2), int(len_in / 0.5))
+
+                len_out = max(self._get_path_length(out1), self._get_path_length(out2))
+                max_out = max(len(out1), len(out2), int(len_out / 0.5))
+
+                in1_res = self._resample_points(in1, max_in, smooth=smooth_curves)
+                in2_res = self._resample_points(in2, max_in, smooth=smooth_curves)
+                out1_res = self._resample_points(out1, max_out, smooth=smooth_curves)
+                out2_res = self._resample_points(out2, max_out, smooth=smooth_curves)
+
+                # Kerf offset: inner path towards cavity (+kerf), outer path towards air (-kerf)
+                in1_kerf = self._apply_kerf_offset(in1_res, kerf)
+                in2_kerf = self._apply_kerf_offset(in2_res, kerf)
+                out1_kerf = self._apply_kerf_offset(out1_res, -kerf)
+                out2_kerf = self._apply_kerf_offset(out2_res, -kerf)
+
+                ext_d = max(kerf, 2.0)
+                in1_ext = self._extend_open_path(in1_kerf, ext_dist=ext_d)
+                in2_ext = self._extend_open_path(in2_kerf, ext_dist=ext_d)
+                out1_ext = self._extend_open_path(out1_kerf, ext_dist=ext_d)
+                out2_ext = self._extend_open_path(out2_kerf, ext_dist=ext_d)
+
+                # Sequence: inner (upper->LE->lower) -> straight jump to upper start -> outer (upper->LE->lower)
+                pts1 = np.vstack([in1_ext, [in1_ext[0]], out1_ext])
+                pts2 = np.vstack([in2_ext, [in2_ext[0]], out2_ext])
+                is_custom_applied = True
+
         if reverse_path:
             pts1 = pts1[::-1]
             pts2 = pts2[::-1]
@@ -282,7 +410,6 @@ class FoamCutterEngine:
             pts1 -= np.array([cx, cy])
             pts2 -= np.array([cx, cy])
 
-        
         if rotation_angle != 0.0:
             rad = np.radians(rotation_angle)
             c, s = np.cos(rad), np.sin(rad)
@@ -291,19 +418,21 @@ class FoamCutterEngine:
             pts2 = np.dot(pts2, R.T)
 
         pts1[:, 0] += ox; pts1[:, 1] += oy
-
         pts2[:, 0] += ox; pts2[:, 1] += oy
 
-        len1 = self._get_path_length(pts1)
-        len2 = self._get_path_length(pts2)
-        density_pts = int(max(len1, len2) / 0.5)
-        max_pts = max(len(pts1), len(pts2), density_pts)
-        
-        pts1 = self._shift_path(self._resample_points(pts1, max_pts, smooth=smooth_curves), shift_pct)
-        pts2 = self._shift_path(self._resample_points(pts2, max_pts, smooth=smooth_curves), shift_pct)
+        if not is_custom_applied:
+            len1 = self._get_path_length(pts1)
+            len2 = self._get_path_length(pts2)
+            density_pts = int(max(len1, len2) / 0.5)
+            max_pts = max(len(pts1), len(pts2), density_pts)
 
-        pts1 = self._apply_kerf_offset(pts1, -kerf if reverse_path else kerf)
-        pts2 = self._apply_kerf_offset(pts2, -kerf if reverse_path else kerf)
+            pts1 = self._shift_path(self._resample_points(pts1, max_pts, smooth=smooth_curves), shift_pct)
+            pts2 = self._shift_path(self._resample_points(pts2, max_pts, smooth=smooth_curves), shift_pct)
+
+            pts1 = self._apply_kerf_offset(pts1, kerf)
+            pts2 = self._apply_kerf_offset(pts2, kerf)
+        else:
+            max_pts = len(pts1)
         margin = (wire_l - block_w) / 2.0
         
         xy_traj, az_traj = [], []
@@ -325,10 +454,45 @@ class FoamCutterEngine:
             
         return np.array(xy_traj), np.array(az_traj), np.array(foam_xy), np.array(foam_az)
 
-    def generate_gcode_string(self, traj_xy, traj_az, foam_xy, foam_az, ex, ey, axes, target_f, spindle_mode, s_value):
+    def generate_gcode_string(self, traj_xy, traj_az, foam_xy, foam_az, ex, ey, axes, target_f, spindle_mode, s_value, two_axis=False):
         ax_lh, ax_lv, ax_rh, ax_rv = axes
         cmd_m = "M4" if "M4" in spindle_mode else "M3"
-        
+
+        if two_axis:
+            # 2-DOF Hot Wire Foam Cutter (Horizontal & Vertical, typically X & Y)
+            ax_h = ax_lh if ax_lh else "X"
+            ax_v = ax_lv if ax_lv else "Y"
+
+            gcode = [
+                "; 2-Axis (2-DOF) Hot Wire Foam Cutter G-Code",
+                "G21 ; Set units to millimeters",
+                "G90 ; Absolute positioning",
+                f"G0 {ax_h}{ex:.3f} {ax_v}{ey:.3f} ; Move to Entry Point",
+                f"{cmd_m} S{s_value} ; Wire heat ON ({spindle_mode})"
+            ]
+
+            dlh, dlv = traj_xy[0][0] - ex, traj_xy[0][1] - ey
+            d_ctrl = np.sqrt(dlh**2 + dlv**2)
+            d_foam = np.sqrt((foam_xy[0][0] - ex)**2 + (foam_xy[0][1] - ey)**2)
+            f_cmd = target_f if d_foam <= 1e-5 else min(target_f * (d_ctrl / d_foam), target_f * 5.0)
+
+            gcode.append(f"G1 {ax_h}{traj_xy[0][0]:.3f} {ax_v}{traj_xy[0][1]:.3f} F{f_cmd:.1f} ; Lead-in")
+
+            for i in range(1, len(traj_xy)):
+                val_h, val_v = traj_xy[i]
+                gcode.append(f"G1 {ax_h}{val_h:.3f} {ax_v}{val_v:.3f} F{target_f:.1f}")
+
+            dlh_out, dlv_out = ex - traj_xy[-1][0], ey - traj_xy[-1][1]
+            d_ctrl_out = np.sqrt(dlh_out**2 + dlv_out**2)
+            d_foam_out = np.sqrt((ex - foam_xy[-1][0])**2 + (ey - foam_xy[-1][1])**2)
+            f_cmd_out = target_f if d_foam_out <= 1e-5 else min(target_f * (d_ctrl_out / d_foam_out), target_f * 5.0)
+
+            gcode.append(f"G1 {ax_h}{ex:.3f} {ax_v}{ey:.3f} F{f_cmd_out:.1f} ; Lead-out")
+            gcode.append("M5 ; Wire heat OFF")
+            gcode.append("M30 ; End of program")
+
+            return "\n".join(gcode)
+
         gcode = [
             "G21 ; Set units to millimeters", 
             "G90 ; Absolute positioning", 

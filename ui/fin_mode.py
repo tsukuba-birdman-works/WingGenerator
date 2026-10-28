@@ -15,7 +15,8 @@ class WingtipFinGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("WingGenerator - Ver.1.0.0 (Wingtip Fin Generator)")
-        self.root.geometry("1100x780")
+        self.root.geometry("1280x880")
+        self.root.minsize(1100, 750)
         
         self.engine = WingtipFinEngine()
         
@@ -61,7 +62,7 @@ class WingtipFinGUI:
 
     def create_widgets(self):
         # Main frames
-        self.left_frame = tk.Frame(self.root, width=400, bg="#f5f5f7")
+        self.left_frame = tk.Frame(self.root, width=440, bg="#f5f5f7")
         self.left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=10)
         self.left_frame.pack_propagate(False)
         
@@ -258,6 +259,7 @@ class WingtipFinGUI:
 
     def browse_airfoil(self):
         filepath = filedialog.askopenfilename(
+            parent=self.root,
             title="Select Tip Airfoil DAT file",
             filetypes=[("DAT Files", "*.dat"), ("Text Files", "*.txt"), ("All Files", "*.*")]
         )
@@ -267,6 +269,7 @@ class WingtipFinGUI:
 
     def browse_main_airfoil(self):
         filepath = filedialog.askopenfilename(
+            parent=self.root,
             title="Select Main Airfoil DAT file",
             filetypes=[("DAT Files", "*.dat"), ("Text Files", "*.txt"), ("All Files", "*.*")]
         )
@@ -366,10 +369,11 @@ class WingtipFinGUI:
             
             self.canvas.draw()
         except Exception as e:
-            messagebox.showerror("Preview Error", f"Could not generate 3D preview:\n{str(e)}")
+            messagebox.showerror("Preview Error", f"Could not generate 3D preview:\n{str(e)}", parent=self.root)
 
     def export_model(self, file_type):
         filepath = filedialog.asksaveasfilename(
+            parent=self.root,
             title=f"Save Wingtip Fin Model ({file_type.upper()})",
             defaultextension=f".{file_type}",
             filetypes=[(f"{file_type.upper()} Files", f"*.{file_type}")]
@@ -389,9 +393,9 @@ class WingtipFinGUI:
             elif file_type == "glb":
                 mesh.export(filepath, file_type="glb")
                 
-            messagebox.showinfo("Export Successful", f"Saved 3D Model to:\n{filepath}")
+            messagebox.showinfo("Export Successful", f"Saved 3D Model to:\n{filepath}", parent=self.root)
         except Exception as e:
-            messagebox.showerror("Export Error", f"Could not export 3D model:\n{str(e)}")
+            messagebox.showerror("Export Error", f"Could not export 3D model:\n{str(e)}", parent=self.root)
 
     def export_flow5(self):
         try:
@@ -400,10 +404,11 @@ class WingtipFinGUI:
             sections = mesh.metadata.get('flow5_sections', [])
             
             if not sections:
-                messagebox.showerror("Export Error", "No section data found. Please update preview first.")
+                messagebox.showerror("Export Error", "No section data found. Please update preview first.", parent=self.root)
                 return
 
             filepath = filedialog.asksaveasfilename(
+                parent=self.root,
                 title="Save flow5 Wing Text File",
                 defaultextension=".txt",
                 filetypes=[("Text Files", "*.txt"), ("All Files", "*.*")],
@@ -425,9 +430,9 @@ class WingtipFinGUI:
                     foil = s['airfoil']
                     f.write(f"   {y_span:.4f}      {chord:.4f}      {offset:.4f}      {dihedral:.2f}      {twist:.2f}      {foil}\n")
                     
-            messagebox.showinfo("Export Successful", f"flow5 import text saved to {filepath}")
+            messagebox.showinfo("Export Successful", f"flow5 import text saved to {filepath}", parent=self.root)
         except Exception as e:
-            messagebox.showerror("Export Error", f"Failed to export flow5 data:\n{str(e)}")
+            messagebox.showerror("Export Error", f"Failed to export flow5 data:\n{str(e)}", parent=self.root)
 
     def load_config(self):
         ConfigHelper.load_config(self)

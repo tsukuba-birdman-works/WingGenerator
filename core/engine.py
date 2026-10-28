@@ -96,6 +96,7 @@ class RibParameters:
     fast_mode: bool = False
     tabs_active: bool = True
     truss_tab_width: float = 4.0
+    te_overlap: float = 10.0
 
 class RibGenerationResult(NamedTuple):
     final_rib_mod: Any
@@ -474,15 +475,21 @@ class RibGeneratorEngine:
             
             eps_out = 5.0
             eps_TE = 1e-3
+            ext_int = min(local_t * 0.5, 1.0) if local_t > 0 else 0.0
             
             if dxf_pts is not None and len(dxf_pts) >= 3:
                 poly_pts = []
                 stringer_poly_pts = []
+                stringer_int_poly_pts = []
                 P_surf = P_orig + vec_n * local_t
                 for pt in dxf_pts:
                     dx, dy = pt[0], pt[1]
                     mapped_st = P_surf - dx * vec_t_LE + dy * vec_n
                     stringer_poly_pts.append(mapped_st)
+                    
+                    dy_int = -ext_int if dy <= 0.001 else dy
+                    mapped_int = P_surf - dx * vec_t_LE + dy_int * vec_n
+                    stringer_int_poly_pts.append(mapped_int)
                     
                     if dy <= 0.001: dy = -eps_out
                     if dx >= -0.001: dx = eps_TE
@@ -502,8 +509,14 @@ class RibGeneratorEngine:
                 S_LE_out = P_surf                       + vec_t_LE * width
                 stringer_poly_pts = [S_TE_out, S_TE_in, S_LE_in, S_LE_out]
                 
+                S_TE_int = P_surf - vec_n * ext_int
+                S_LE_int = P_surf - vec_n * ext_int     + vec_t_LE * width
+                stringer_int_poly_pts = [S_TE_int, S_TE_in, S_LE_in, S_LE_int]
+                
             rot_pts = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in poly_pts]
             rot_st_pts = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in stringer_poly_pts]
+            rot_st_int_pts = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in stringer_int_poly_pts]
+            st['rot_int_pts'] = np.array(rot_st_int_pts)
             
             try:
                 gp = Polygon(rot_pts).buffer(0)
@@ -947,6 +960,7 @@ class RibGeneratorEngine:
         plank_thick = p.plank_thick
         stringers_data = p.stringers_data
         te_cut = p.te_cut
+        te_overlap = getattr(p, 'te_overlap', 10.0)
         apply_safe_margin = p.apply_safe_margin
         te_cap_uf_act = p.te_cap_uf_act
         te_cap_uf_w = p.te_cap_uf_w
@@ -1005,7 +1019,11 @@ class RibGeneratorEngine:
         w_theta = np.radians(washout_deg)
         R_mat = np.array([[np.cos(w_theta), -np.sin(w_theta)], [np.sin(w_theta), np.cos(w_theta)]])
         
-        final_rib_orig = (scaled - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
+        scaled_orig = np.vstack((
+            np.column_stack((u_x_orig[::-1], u_y_orig[::-1])),
+            np.column_stack((l_x_orig[1:], l_y_orig[1:]))
+        ))
+        final_rib_orig = (scaled_orig - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
 
         u_x_mod, u_y_mod, l_x_mod, l_y_mod, plank_poly_unrot = self.apply_plank_offset(u_x_orig, u_y_orig, l_x_orig, l_y_orig, plank_start, plank_end, plank_part_start, plank_part_end, plank_thick, chord)
         
@@ -1038,7 +1056,7 @@ class RibGeneratorEngine:
             P_u_rot = (np.array([cut_u_x, cut_u_y]) - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
             P_l_rot = (np.array([cut_l_x, cut_l_y]) - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
 
-            te_cut_overlap = te_cut + 10.0
+            te_cut_overlap = te_cut + te_overlap
             cut_u_x_te = np.interp(te_cut_overlap, dist_u, u_pts_rev[:, 0])
             cut_u_y_te = np.interp(te_cut_overlap, dist_u, u_pts_rev[:, 1])
             cut_l_x_te = np.interp(te_cut_overlap, dist_l, l_pts_rev[:, 0])
@@ -1073,6 +1091,43 @@ class RibGeneratorEngine:
                     chord, spar_x, spar_y, R_mat, stringers_data,
                     plank_start, plank_end, plank_thick
                 )
+
+            # Integrate stringers into plank polygon if requested
+            if len(plank_poly_rot) > 0 and len(stringer_pts_list) > 0:
+                try:
+                    plank_sh = Polygon(plank_poly_rot).buffer(0)
+                    for st, st_pts in zip(stringers_data, stringer_pts_list):
+                        if st.get('plank_int', False):
+                            int_pts = st.get('rot_int_pts')
+                            pts_to_use = int_pts if (int_pts is not None and len(int_pts) >= 3) else st_pts
+                            if len(pts_to_use) >= 3:
+                                st_sh = Polygon(pts_to_use).buffer(0)
+                                if plank_sh.intersects(st_sh):
+                                    un = plank_sh.union(st_sh).buffer(0)
+                                elif plank_sh.buffer(0.05).intersects(st_sh):
+                                    un = plank_sh.buffer(0.05).union(st_sh.buffer(0.05)).buffer(-0.05)
+                                else:
+                                    un = None
+                                
+                                if un is not None and not un.is_empty:
+                                    if getattr(un, 'geom_type', '') == 'MultiPolygon':
+                                        un = max(un.geoms, key=lambda a: a.area)
+                                    if getattr(un, 'geom_type', '') == 'Polygon':
+                                        un = un.simplify(1e-4, preserve_topology=True)
+                                        plank_sh = Polygon(un.exterior)
+                    if getattr(plank_sh, 'geom_type', '') == 'Polygon' and not plank_sh.is_empty:
+                        coords = np.array(plank_sh.exterior.coords)
+                        if len(coords) >= 2:
+                            filt = [coords[0]]
+                            for pt in coords[1:]:
+                                if np.linalg.norm(pt - filt[-1]) > 1e-4:
+                                    filt.append(pt)
+                            if len(filt) > 1 and np.linalg.norm(filt[-1] - filt[0]) > 1e-4:
+                                filt.append(filt[0])
+                            coords = np.array(filt)
+                        plank_poly_rot = coords
+                except Exception:
+                    pass
             
             if final_rib_mod_poly and (te_cap_uf_act or te_cap_ur_act or te_cap_lf_act or te_cap_lr_act):
                 final_rib_mod_poly, te_cap_pts_list = self.apply_te_caps(
@@ -1103,7 +1158,8 @@ class RibGeneratorEngine:
             te_part_coords = []
             if final_rib_mod_poly and P_u_rot is not None and P_l_rot is not None:
                 main_poly = self.cut_polygon_by_line(final_rib_mod_poly, P_u_rot, P_l_rot, 'left')
-                te_poly = self.cut_polygon_by_line(final_rib_mod_poly, P_u_rot_te, P_l_rot_te, 'right')
+                orig_airfoil_poly = Polygon(final_rib_orig).buffer(0)
+                te_poly = self.cut_polygon_by_line(orig_airfoil_poly, P_u_rot_te, P_l_rot_te, 'right')
                 final_rib_mod_poly = main_poly
                 if getattr(te_poly, 'is_empty', True) == False:
                     te_resampled = self.resample_te_polygon(te_poly, P_u_rot_te, P_l_rot_te)
@@ -1746,6 +1802,7 @@ class RibGeneratorEngine:
             plank_part_start=p.get('plank_part_start', p['plank_start']),
             plank_part_end=p.get('plank_part_end', p['plank_end']),
             plank_thick=p['plank_thick'], stringers_data=p['stringers_data'], te_cut=te_cut_val,
+            te_overlap=float(p.get('te_overlap', 10.0)),
             apply_safe_margin=p['safe_margin_var'],
             te_cap_uf_act=p['te_cap_uf_act'], te_cap_uf_w=p['te_cap_uf_w'],
             te_cap_ur_act=p['te_cap_ur_act'], te_cap_ur_w=p['te_cap_ur_w'],
@@ -1933,13 +1990,23 @@ class RibGeneratorEngine:
             u_x_orig, u_y_orig = scaled[:le_idx+1, 0][::-1], scaled[:le_idx+1, 1][::-1]
             l_x_orig, l_y_orig = scaled[le_idx:, 0], scaled[le_idx:, 1]
 
+            if p.get('le_interp_active', False):
+                u_x_orig, u_y_orig, l_x_orig, l_y_orig = self.interpolate_leading_edge(
+                    u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord,
+                    float(p.get('le_interp_range', 10.0)), int(p.get('le_interp_divisions', 50))
+                )
+
             spar_x = chord * (spar_pct / 100.0)
             spar_y_pre = (np.interp(spar_x, u_x_orig, u_y_orig) + np.interp(spar_x, l_x_orig, l_y_orig)) / 2.0
 
             w_theta = np.radians(washout)
             R_mat = np.array([[np.cos(w_theta), -np.sin(w_theta)], [np.sin(w_theta), np.cos(w_theta)]])
 
-            rotated = (scaled - [spar_x, spar_y_pre]).dot(R_mat.T) + [spar_x, spar_y_pre]
+            scaled_orig = np.vstack((
+                np.column_stack((u_x_orig[::-1], u_y_orig[::-1])),
+                np.column_stack((l_x_orig[1:], l_y_orig[1:]))
+            ))
+            rotated = (scaled_orig - [spar_x, spar_y_pre]).dot(R_mat.T) + [spar_x, spar_y_pre]
 
             le_idx = np.argmin(rotated[:, 0])
             u_x, u_y = rotated[:le_idx+1, 0][::-1], rotated[:le_idx+1, 1][::-1]
@@ -1954,30 +2021,33 @@ class RibGeneratorEngine:
             return None
 
         # Early calculation of TE coordinates
-        te_pad_width = te_cut + 10.0
-        unrot_end_x = chord
-        unrot_start_x = chord - te_pad_width
+        te_overlap = float(p.get('te_overlap', 10.0))
+        te_pad_width = te_cut + te_overlap
         
-        pad_x_orig = []
-        pad_y_orig = []
-        sort_idx = np.argsort(l_x_orig)
-        l_x_sorted = np.array(l_x_orig)[sort_idx]
-        l_y_sorted = np.array(l_y_orig)[sort_idx]
-        
-        pad_x_orig.append(unrot_start_x)
-        pad_y_orig.append(np.interp(unrot_start_x, l_x_sorted, l_y_sorted))
-        for xi, yi in zip(l_x_sorted, l_y_sorted):
-            if unrot_start_x < xi < unrot_end_x:
-                pad_x_orig.append(xi)
-                pad_y_orig.append(yi)
-        pad_x_orig.append(unrot_end_x)
-        pad_y_orig.append(np.interp(unrot_end_x, l_x_sorted, l_y_sorted))
-        
-        pad_pts_orig = np.column_stack((pad_x_orig, pad_y_orig))
-        rotated_pad_pts = (pad_pts_orig - [spar_x, spar_y_pre]).dot(R_mat.T) + [spar_x, spar_y_pre]
-        
-        te_x_arr = rotated_pad_pts[:, 0]
-        te_y_arr = rotated_pad_pts[:, 1]
+        if te_pad_width > 0:
+            l_pts_rev = np.column_stack((l_x_orig[::-1], l_y_orig[::-1]))
+            dist_l = np.zeros(len(l_pts_rev))
+            dist_l[1:] = np.cumsum(np.linalg.norm(np.diff(l_pts_rev, axis=0), axis=1))
+            
+            cut_l_x_te = float(np.interp(te_pad_width, dist_l, l_pts_rev[:, 0]))
+            cut_l_y_te = float(np.interp(te_pad_width, dist_l, l_pts_rev[:, 1]))
+            
+            mask = (dist_l < te_pad_width) & (dist_l > 0)
+            inner_pts = l_pts_rev[mask][::-1]
+            
+            pad_pts_orig = [[cut_l_x_te, cut_l_y_te]]
+            if len(inner_pts) > 0:
+                pad_pts_orig.extend(inner_pts.tolist())
+            pad_pts_orig.append(l_pts_rev[0].tolist())
+            
+            pad_pts_orig = np.array(pad_pts_orig)
+            rotated_pad_pts = (pad_pts_orig - [spar_x, spar_y_pre]).dot(R_mat.T) + [spar_x, spar_y_pre]
+            
+            te_x_arr = rotated_pad_pts[:, 0]
+            te_y_arr = rotated_pad_pts[:, 1]
+        else:
+            te_x_arr = np.array([])
+            te_y_arr = np.array([])
         
         # Calculate Base Y
         base_height = float(p.get('jig_base_height', 100.0))
@@ -1986,10 +2056,12 @@ class RibGeneratorEngine:
         
         # Calculate Stopper End X
         stopper_height = float(p.get('jig_te_stopper_height', 10.0))
-        if stopper_height > 0:
+        if stopper_height > 0 and len(te_x_arr) >= 2:
             stopper_back_x = te_x_arr[-1] + jig_wall_thickness
-        else:
+        elif len(te_x_arr) >= 2:
             stopper_back_x = te_x_arr[-1]
+        else:
+            stopper_back_x = c_m[0]
             
         # Calculate Slot Centers based on the smallest rib's chordwise midpoint
         chord_root = float(p.get('chord_root', 200.0))

@@ -1,7 +1,8 @@
+#!/usr/bin/env python3
 import os
-#! /usr/bin/python3
 import sys
 import math
+import logging
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import numpy as np
@@ -10,6 +11,14 @@ import matplotlib
 matplotlib.use('TkAgg')
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
+
+class _AspectWarningFilter(logging.Filter):
+    def filter(self, record):
+        return "fixed data aspect with adjustable data limits" not in record.getMessage()
+
+_aspect_filter = _AspectWarningFilter()
+logging.getLogger('matplotlib.axes._base').addFilter(_aspect_filter)
+logging.getLogger('matplotlib').addFilter(_aspect_filter)
 
 class GCodePart:
     def __init__(self, filename):
@@ -147,7 +156,8 @@ class FoamNesterApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Foam Cutter G-Code Nester")
-        self.root.geometry("1000x800")
+        self.root.geometry("1250x880")
+        self.root.minsize(1050, 750)
         
         self.parts = []
         self.global_route = []
@@ -295,7 +305,7 @@ class FoamNesterApp:
             self.ax_az.set_ylim(ax.get_ylim())
 
     def load_gcode(self):
-        filepaths = filedialog.askopenfilenames(title="Select G-Code files", filetypes=[("G-Code", "*.gcode *.nc"), ("All Files", "*.*")])
+        filepaths = filedialog.askopenfilenames(parent=self.root, title="Select G-Code files", filetypes=[("G-Code", "*.gcode *.nc"), ("All Files", "*.*")])
         for fp in filepaths:
             part = GCodePart(fp)
             self.parts.append(part)
@@ -365,7 +375,7 @@ class FoamNesterApp:
         self.route_mode = not self.route_mode
         if self.route_mode:
             self.btn_route.config(text="Exit Route Mode")
-            messagebox.showinfo("Route Mode", "Click anywhere to build your cut path.\nClick parts to add them to the path, click empty space to add waypoints.")
+            messagebox.showinfo("Route Mode", "Click anywhere to build your cut path.\nClick parts to add them to the path, click empty space to add waypoints.", parent=self.root)
         else:
             self.btn_route.config(text="Enter Route Mode")
             
@@ -592,7 +602,7 @@ class FoamNesterApp:
         
     def export_gcode(self):
         if not self.parts: return
-        filepath = filedialog.asksaveasfilename(title="Save Nested G-Code", defaultextension=".gcode")
+        filepath = filedialog.asksaveasfilename(parent=self.root, title="Save Nested G-Code", defaultextension=".gcode")
         if not filepath: return
         if not os.path.splitext(filepath)[1]: filepath += ".gcode"
         
@@ -628,7 +638,7 @@ class FoamNesterApp:
         with open(filepath, 'w') as f:
             f.writelines(out_lines)
             
-        messagebox.showinfo("Export", f"Saved nested G-Code to {filepath}")
+        messagebox.showinfo("Export", f"Saved nested G-Code to {filepath}", parent=self.root)
 
 if __name__ == '__main__':
     root = tk.Tk()

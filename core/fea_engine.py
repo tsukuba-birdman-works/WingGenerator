@@ -1,8 +1,10 @@
 import os
 import subprocess
 import csv
-import numpy as np
-import gmsh
+try:
+    import gmsh
+except ImportError:
+    gmsh = None
 from shapely.geometry import Polygon, Point, LineString
 from shapely.ops import nearest_points
 
@@ -85,6 +87,8 @@ class RibFEAEngine:
         return np.interp(x_c, self.lift_dist['x_c'], p_arr)
 
     def _shapely_to_gmsh(self, polygon: Polygon, mesh_size=2.0, plank_poly=None):
+        if gmsh is None:
+            raise ImportError("gmsh library is required for FEA mesh generation. Please install it with: pip install gmsh")
         gmsh.initialize()
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("Rib")

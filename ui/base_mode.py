@@ -48,6 +48,7 @@ class BaseRibGeneratorGUI:
         if hasattr(self, 'str_vars'):
             for name, d in self.str_vars.items():
                 vars_dict[f"str_{name}_active"] = d['active']
+                vars_dict[f"str_{name}_plank_int"] = d.get('plank_int', tk.BooleanVar(value=False))
                 vars_dict[f"str_{name}_pos"] = d['pos']
                 vars_dict[f"str_{name}_w"] = d['w']
                 vars_dict[f"str_{name}_d"] = d['d']
@@ -65,6 +66,7 @@ class BaseRibGeneratorGUI:
                     'pos': float(self.str_vars[name]['pos'].get().strip()),
                     'w': float(self.str_vars[name]['w'].get().strip() or "5.0"),
                     'd': float(self.str_vars[name]['d'].get().strip() or "4.0"),
+                    'plank_int': self.str_vars[name].get('plank_int', tk.BooleanVar(value=False)).get(),
                     'use_dxf': self.str_vars[name]['use_dxf'].get(),
                     'dxf_path': self.str_vars[name]['dxf'].get().strip()
                 })
@@ -74,7 +76,8 @@ class BaseRibGeneratorGUI:
 
     def browse_file(self, var, is_dxf=False):
         ftypes = [("DXF Files", "*.dxf")] if is_dxf else [("DAT Files", "*.dat")]
-        path = filedialog.askopenfilename(filetypes=ftypes)
+        p = getattr(self, 'root', None)
+        path = filedialog.askopenfilename(parent=p, filetypes=ftypes) if p else filedialog.askopenfilename(filetypes=ftypes)
         if path:
             var.set(path)
 
@@ -87,26 +90,28 @@ class BaseRibGeneratorGUI:
     def create_stringers_ui(self, parent_frame):
         tab = tk.LabelFrame(parent_frame, text='ストリンガー')
         tab.pack(fill=tk.X, padx=10, pady=5)
-        headers = ["Act", "Pos(%)", "W(mm)", "D(mm)", "Use DXF", "DXF Path", ""]
+        headers = ["Act", "Pos(%)", "W(mm)", "D(mm)", "Plank一体化", "Use DXF", "DXF Path", ""]
         for col, h in enumerate(headers):
             tk.Label(tab, text=h, font=("Arial", 8)).grid(row=0, column=col, padx=2, pady=5)
         self.str_vars = {}
         for i, name in enumerate(["A", "B", "C", "D", "E"]):
             row = i + 1
             is_act = tk.BooleanVar(value=(name in ["A", "B"]))
+            plank_int = tk.BooleanVar(value=False)
             pos = tk.StringVar(value="-15.0" if name == "A" else ("60.0" if name == "B" else ""))
             w = tk.StringVar(value="5.0")
             d = tk.StringVar(value="4.0")
             use_dxf = tk.BooleanVar(value=False)
             dxf = tk.StringVar(value="")
-            self.str_vars[name] = {'active': is_act, 'pos': pos, 'w': w, 'd': d, 'use_dxf': use_dxf, 'dxf': dxf}
+            self.str_vars[name] = {'active': is_act, 'plank_int': plank_int, 'pos': pos, 'w': w, 'd': d, 'use_dxf': use_dxf, 'dxf': dxf}
             tk.Checkbutton(tab, text=name, variable=is_act).grid(row=row, column=0, sticky="w")
             tk.Entry(tab, textvariable=pos, width=6).grid(row=row, column=1, padx=2)
             tk.Entry(tab, textvariable=w, width=5).grid(row=row, column=2, padx=2)
             tk.Entry(tab, textvariable=d, width=5).grid(row=row, column=3, padx=2)
-            tk.Checkbutton(tab, variable=use_dxf).grid(row=row, column=4)
-            tk.Entry(tab, textvariable=dxf, width=8).grid(row=row, column=5, padx=2)
-            tk.Button(tab, text="...", command=lambda v=dxf: self.browse_file(v, is_dxf=True)).grid(row=row, column=6, padx=2)
+            tk.Checkbutton(tab, variable=plank_int).grid(row=row, column=4)
+            tk.Checkbutton(tab, variable=use_dxf).grid(row=row, column=5)
+            tk.Entry(tab, textvariable=dxf, width=8).grid(row=row, column=6, padx=2)
+            tk.Button(tab, text="...", command=lambda v=dxf: self.browse_file(v, is_dxf=True)).grid(row=row, column=7, padx=2)
 
     def init_cam_variables(self):
         self.tabs_active = tk.BooleanVar(value=True)
@@ -135,7 +140,8 @@ class BaseRibGeneratorGUI:
     def save_tool_config(self):
         import json
         from tkinter import filedialog, messagebox
-        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON Files", "*.json")], title="Save Tool Config")
+        p = getattr(self, 'root', None)
+        path = filedialog.asksaveasfilename(parent=p, defaultextension=".json", filetypes=[("JSON Files", "*.json")], title="Save Tool Config")
         if not path:
             return
         if not os.path.splitext(path)[1]: path += '.json'
@@ -152,14 +158,15 @@ class BaseRibGeneratorGUI:
             }
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            messagebox.showinfo("Success", f"Saved tool config to:\n{path}")
+            messagebox.showinfo("Success", f"Saved tool config to:\n{path}", parent=p)
         except Exception as e:
-            messagebox.showerror("Error", str(e))
+            messagebox.showerror("Error", str(e), parent=p)
 
     def load_tool_config(self):
         import json
         from tkinter import filedialog, messagebox
-        path = filedialog.askopenfilename(filetypes=[("JSON Files", "*.json")], title="Load Tool Config")
+        p = getattr(self, 'root', None)
+        path = filedialog.askopenfilename(parent=p, filetypes=[("JSON Files", "*.json")], title="Load Tool Config")
         if not path: return
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -173,9 +180,9 @@ class BaseRibGeneratorGUI:
             if "cam_extra_depth" in data: self.cam_extra_depth.set(data["cam_extra_depth"])
             if "cam_milling_dir" in data: self.cam_milling_dir.set(data["cam_milling_dir"])
             
-            messagebox.showinfo("Success", f"Loaded tool config from:\n{path}")
+            messagebox.showinfo("Success", f"Loaded tool config from:\n{path}", parent=p)
         except Exception as e:
-            messagebox.showerror("Error", str(e))
+            messagebox.showerror("Error", str(e), parent=p)
 
     def get_cam_vars(self):
         return {
