@@ -491,22 +491,153 @@ class PySideWeightWindow(QMainWindow):
 
 
 def load_preset_params(preset_path: str) -> Dict[str, Any]:
-    """プリセットJSONからパラメータ辞書を展開・構築するヘルパー"""
+    """プリセットJSONまたはビルダーparamsから辞書を展開・構築するヘルパー"""
+    import numpy as np
     if not os.path.exists(preset_path):
         return {}
     with open(preset_path, 'r', encoding='utf-8') as f:
         data = json.load(f)
 
+    # 1. すでに _get_builder_params の出力（フラットな辞書）の場合
+    if 'y_positions' in data:
+        for k in ['root_bolt1', 'root_bolt2', 'tip_bolt1', 'tip_bolt2']:
+            if k in data and isinstance(data[k], list):
+                data[k] = tuple(data[k])
+        if 'xb_zones' in data and isinstance(data['xb_zones'], list):
+            data['xb_zones'] = [tuple(z) if isinstance(z, list) else z for z in data['xb_zones']]
+        return data
+
+    # 2. 階層構造のプリセットJSONの場合（standalone 実行時）
     params: Dict[str, Any] = {}
     for tab, groups in data.items():
         if isinstance(groups, dict):
             for grp, p in groups.items():
                 if isinstance(p, dict):
                     params.update(p)
+                else:
+                    params[grp] = p
+        else:
+            params[tab] = groups
 
-    # 必須パス等の整形
-    if 'file1_path' in params: params['file1'] = params['file1_path']
-    if 'file2_path' in params: params['file2'] = params['file2_path']
+    def safe_f(v, default=0.0):
+        try:
+            return float(v) if v is not None and str(v).strip() != '' else default
+        except Exception:
+            return default
+
+    def safe_i(v, default=0):
+        try:
+            return int(v) if v is not None and str(v).strip() != '' else default
+        except Exception:
+            return default
+
+    def safe_b(v, default=False):
+        if isinstance(v, bool): return v
+        if isinstance(v, str): return v.lower() in ('true', '1', 'yes')
+        return bool(v) if v is not None else default
+
+    # ファイルパス
+    file1 = params.get('file1_path', params.get('file1', ''))
+    file2 = params.get('file2_path', params.get('file2', ''))
+    params['file1'] = os.path.abspath(file1) if file1 else ''
+    params['file2'] = os.path.abspath(file2) if file2 else ''
+
+    float_keys = [
+        'joint_length', 'wing_span', 'rib_interval', 'chord_root', 'chord_tip',
+        'spar_pos_root', 'spar_pos_tip', 'washout_root', 'washout_tip', 'base_aoa',
+        'plank_start', 'plank_end', 'plank_thick', 'plank_part_start', 'plank_part_end',
+        'te_cut', 'te_overlap', 'beam_width', 'edge_beam_width', 'margin_spar',
+        'margin_bolt', 'margin_outer', 'margin_outer_edge', 'base_truss_angle',
+        'truss_fillet', 'min_hole_dia', 'xbrace_offset', 'rib_thick', 'cr_thick',
+        'te_cap_thick', 'rc1_start', 'rc1_end', 'rc1_thick', 'rc1_width',
+        'rc2_start', 'rc2_end', 'rc2_thick', 'rc2_width', 'te_balsa_start',
+        'te_balsa_end', 'te_balsa_thick', 'le_interp_range', 'le_interp_divisions',
+        'te_cap_uf_w', 'te_cap_lf_w', 'te_cap_ur_w', 'te_cap_lr_w',
+        'truss_tab_width', 'main_spar_support_w', 'main_spar_support_h', 'main_spar_support_thick',
+        'tab_thickness', 'outer_tab_width', 'outer_tab_interval', 'tab_angle_deg', 'tab_exclusion_stringer',
+        'rear_spar_cutoff_start', 'rear_spar_main_conn',
+        'bolt_spacer_inner_dia', 'bolt_spacer_length'
+    ]
+    for k in float_keys:
+        params[k] = safe_f(params.get(k))
+
+    for k in ['front_spar_dx', 'front_spar_dy', 'front_spar_dx_root', 'front_spar_dy_root',
+              'front_spar_dx_tip', 'front_spar_dy_tip', 'rear_spar_dx_root', 'rear_spar_dy_root',
+              'rear_spar_dx_tip', 'rear_spar_dy_tip', 'rear_spar_dx', 'rear_spar_dy']:
+        params[k] = safe_f(params.get(k), default=None)
+
+    for k in ['spar_hole_dia', 'spar_hole_dv', 'front_spar_dia', 'rear_spar_dia', 'xbrace_dia', 'xbrace_wire_dia',
+              'front_spar_inner_dia', 'rear_spar_inner_dia', 'main_spar_inner_dia']:
+        params[k] = safe_f(params.get(k), default=-1.0)
+
+    for k in ['truss_front_n', 'truss_rear_n']:
+        params[k] = safe_i(params.get(k), default=0)
+
+    bool_keys = [
+        'te_cap_uf_act', 'te_cap_lf_act', 'te_cap_ur_act', 'te_cap_lr_act',
+        'rc1_act', 'rc2_act', 'te_balsa_act', 'diag1_active', 'diag2_active',
+        'rear_spar_cutoff_act', 'tabs_active', 'le_interp_active',
+        'cr_root_in_act', 'cr_root_out_act', 'cr_tip_in_act', 'cr_tip_out_act',
+        'export_main_spar', 'export_front_spar', 'export_rear_spar', 'export_plank',
+        'export_te', 'export_connectors', 'export_stringers', 'export_xbrace_wires',
+        'export_diag_spars', 'export_carbon_ribs', 'export_te_caps', 'export_rib_caps',
+        'export_te_balsa', 'export_film', 'export_joint_sleeves'
+    ]
+    for k in bool_keys:
+        params[k] = safe_b(params.get(k))
+
+    # y_positions の計算
+    span = params['wing_span']
+    interval = params['rib_interval']
+    if span <= 0 or interval <= 0:
+        params['y_positions'] = []
+    else:
+        rem = span % interval
+        if rem < 1e-3 or abs(interval - rem) < 1e-3:
+            params['y_positions'] = list(np.arange(0, span + 1e-3, interval))
+        else:
+            edge = (rem + interval) / 2.0
+            y_pos = [0.0]
+            if span > edge:
+                y_pos.append(edge)
+                curr = edge
+                while curr + interval < span - edge + 1e-3:
+                    curr += interval
+                    y_pos.append(curr)
+            if abs(y_pos[-1] - span) > 1e-3:
+                y_pos.append(span)
+            params['y_positions'] = y_pos
+
+    params['xb_zones'] = []
+    offset_xb = safe_f(params.get('xbrace_offset', 0.0))
+    for s_k, e_k in [('xb_start_a', 'xb_end_a'), ('xb_start_b', 'xb_end_b'), ('xb_start_c', 'xb_end_c')]:
+        s_val, e_val = safe_f(params.get(s_k), -1), safe_f(params.get(e_k), -1)
+        if s_val >= 0 and e_val > s_val:
+            params['xb_zones'].append((s_val, e_val, offset_xb))
+
+    params['connectors'] = []
+    for i in range(1, 5):
+        y_val = safe_f(params.get(f'conn{i}_y'), -1)
+        t_val = params.get(f'conn{i}_type', '')
+        if y_val >= 0 and t_val:
+            params['connectors'].append((y_val, t_val))
+
+    y_cnt = len(params['y_positions'])
+    params['carbon_rib_configs'] = [
+        {'loc': 'root', 'pos': 'inner', 'idx': 0, 'act': bool(params.get('cr_root_in_act', False)), 'te': True},
+        {'loc': 'root', 'pos': 'outer', 'idx': 0, 'act': bool(params.get('cr_root_out_act', False)), 'te': bool(params.get('cr_root_out_te', False))},
+        {'loc': 'tip', 'pos': 'inner', 'idx': max(0, y_cnt - 1), 'act': bool(params.get('cr_tip_in_act', False)), 'te': True},
+        {'loc': 'tip', 'pos': 'outer', 'idx': max(0, y_cnt - 1), 'act': bool(params.get('cr_tip_out_act', False)), 'te': bool(params.get('cr_tip_out_te', False))},
+    ]
+    params['joint_sleeves'] = []
+    params['stringers_data'] = []
+    params['truss_angles_dict'] = {}
+    params['wing_type'] = params.get('wing_type', 'Linear')
+    params['root_bolt1'] = (safe_f(params.get('root_bolt1_dx'), None), safe_f(params.get('root_bolt1_dy'), None), safe_f(params.get('root_bolt1_dia'), -1.0))
+    params['root_bolt2'] = (safe_f(params.get('root_bolt2_dx'), None), safe_f(params.get('root_bolt2_dy'), None), safe_f(params.get('root_bolt2_dia'), -1.0))
+    params['tip_bolt1'] = (safe_f(params.get('tip_bolt1_dx'), None), safe_f(params.get('tip_bolt1_dy'), None), safe_f(params.get('tip_bolt1_dia'), -1.0))
+    params['tip_bolt2'] = (safe_f(params.get('tip_bolt2_dx'), None), safe_f(params.get('tip_bolt2_dy'), None), safe_f(params.get('tip_bolt2_dia'), -1.0))
+
     return params
 
 
