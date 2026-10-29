@@ -232,7 +232,8 @@ class RibGeneratorGUI_Batch(BaseRibGeneratorGUI):
             self.combo_foam_end = ttk.Combobox(lf, state="readonly", width=25)
             self.combo_foam_end.grid(row=1, column=1, padx=5, pady=2, sticky="w")
             
-            ttk.Button(f_tab, text="Foam CAMを開く", command=self.open_in_foam_cam).pack(fill=tk.X, padx=10, pady=5)
+            ttk.Button(f_tab, text="Foam CAMを開く (Tkinter)", command=self.open_in_foam_cam).pack(fill=tk.X, padx=10, pady=5)
+            ttk.Button(f_tab, text="Foam CAMを開く (PySide6 実験版)", command=self.open_in_foam_cam_pyside).pack(fill=tk.X, padx=10, pady=5)
             
         if 'DXF' in self.pm.obj.tabs_frames:
             self.create_dxf_selection_ui(self.pm.obj.tabs_frames['DXF'])
@@ -648,6 +649,104 @@ class RibGeneratorGUI_Batch(BaseRibGeneratorGUI):
             
         except Exception as e:
             messagebox.showerror("Error", str(e), parent=self.root)
+
+    def open_in_foam_cam_pyside(self):
+        """PySide6版 Foam CAM を別プロセスとして起動"""
+        import subprocess, sys, tempfile, json
+        try:
+            import PySide6
+        except ImportError:
+            messagebox.showinfo(
+                "PySide6 未インストール",
+                "PySide6 がインストールされていません。\nターミナルで以下を実行してください:\n\n"
+                "  sudo apt update && sudo apt install -y python3-pyside6.qtwidgets",
+                parent=self.root
+            )
+            return
+
+        idx_start = self.combo_foam_start.current()
+        idx_end = self.combo_foam_end.current()
+        if idx_start < 0 or idx_end < 0: return messagebox.showerror("Error", "Please select valid start and end ribs.", parent=self.root)
+        if not self.file1_path.get() or not self.file2_path.get(): return messagebox.showerror("Error", "Please load Airfoil profiles first.", parent=self.root)
+
+        target = self.foam_target.get()
+        def get_poly(idx):
+            y_local = self.y_positions[idx]
+            t_rib = self.safe_float(self.rib_thick)
+            p = self._get_builder_params()
+            p['fast_mode'] = True
+            res = self.engine.generate_rib_at_y(p, y_local, idx, t_rib)
+            poly = res.plank_poly_rot if target == "Plank" else res.te_part_coords
+            return poly, res.c_m
+
+        try:
+            poly1, c_m1 = get_poly(idx_start)
+            poly2, c_m2 = get_poly(idx_end)
+            if len(poly1) == 0 or len(poly2) == 0:
+                messagebox.showerror("Error", f"Could not extract {target} polygon. Ensure its settings (Thickness/TE Cut) are configured.", parent=self.root)
+                return
+
+            if idx_start <= idx_end:
+                poly_root, c_m_root, poly_tip, c_m_tip = poly1, c_m1, poly2, c_m2
+            else:
+                poly_root, c_m_root, poly_tip, c_m_tip = poly2, c_m2, poly1, c_m1
+                idx_start, idx_end = idx_end, idx_start
+
+            temp_root = os.path.abspath(f"temp_foam_{target.replace(' ', '')}_Root.dxf")
+            temp_tip = os.path.abspath(f"temp_foam_{target.replace(' ', '')}_Tip.dxf")
+
+            self.engine.export_single_poly_dxf(temp_root, poly_root, c_m_root)
+            self.engine.export_single_poly_dxf(temp_tip, poly_tip, c_m_tip)
+
+            temp_center = None
+            use_simplify_te = False
+            if target == "TE Part":
+                use_simplify_te = getattr(self, 'foam_simplify_te', tk.BooleanVar(value=True)).get()
+                y_center = (self.y_positions[idx_start] + self.y_positions[idx_end]) / 2.0
+                closest_idx = int(np.argmin([abs(y - y_center) for y in self.y_positions]))
+                t_rib = self.safe_float(self.rib_thick)
+                p = self._get_builder_params()
+                p['fast_mode'] = True
+                res_center = self.engine.generate_rib_at_y(p, y_center, closest_idx, t_rib)
+                poly_center = res_center.te_part_coords
+                c_m_center = res_center.c_m
+                if len(poly_center) > 0:
+                    temp_center = os.path.abspath(f"temp_foam_{target.replace(' ', '')}_Center.dxf")
+                    self.engine.export_single_poly_dxf(temp_center, poly_center, c_m_center)
+
+            calc_width = abs(self.y_positions[idx_end] - self.y_positions[idx_start])
+            if calc_width < 1.0: calc_width = 910.0
+
+            t_thick = self.safe_float(self.plank_thick) if target == "Plank" else self.safe_float(self.rib_thick)
+            use_custom_plank = getattr(self, 'foam_custom_plank_path', tk.BooleanVar(value=True)).get() if target == "Plank" else False
+
+            root_f = temp_center if (use_simplify_te and temp_center) else temp_root
+            tip_f = temp_center if (use_simplify_te and temp_center) else temp_tip
+
+            cfg = {
+                'root_file': root_f, 'tip_file': tip_f, 'block_width': calc_width,
+                'wing_type': self.wing_type.get(), 'target_type': target, 'target_thickness': t_thick,
+                'cut_kerf': self.safe_float(self.foam_cut_kerf, 1.5),
+                'wire_dist': self.safe_float(self.foam_wire_dist, 1000.0),
+                'offset_x': self.safe_float(self.foam_offset_x, 0.0),
+                'offset_y': self.safe_float(self.foam_offset_y, 0.0),
+                'entry_x': self.safe_float(self.foam_entry_x, 0.0),
+                'entry_y': self.safe_float(self.foam_entry_y, 0.0),
+                'feedrate': self.safe_float(self.foam_feedrate, 100.0),
+                'custom_plank_path': use_custom_plank,
+                'simplify_te': use_simplify_te,
+                'center_file': temp_center,
+                'orig_root_file': temp_root,
+                'orig_tip_file': temp_tip
+            }
+
+            tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8')
+            json.dump(cfg, tmp, ensure_ascii=False)
+            tmp.close()
+
+            subprocess.Popen([sys.executable, "-m", "ui.pyside_foam_mode", tmp.name])
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to launch PySide6 Foam CAM:\n{e}", parent=self.root)
 
     def auto_set_xbrace_zones(self):
         vals = []

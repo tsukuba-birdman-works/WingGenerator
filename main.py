@@ -21,7 +21,7 @@ from ui.fin_mode import WingtipFinGUI
 def main():
     root = tk.Tk()
     root.title("WingGenerator - Ver.1.0.0 (Mode Select)")
-    root.geometry("960x280")
+    root.geometry("1020x280")
     root.eval('tk::PlaceWindow . center')
     
     def start_batch():
@@ -45,11 +45,16 @@ def main():
         root.eval('tk::PlaceWindow . center')
         app = WingtipFinGUI(root)
         
-    tk.Label(root, text="Select Generation Mode", font=("Arial", 16, "bold")).pack(pady=(30, 20))
+    def start_foam_cam_pyside():
+        import subprocess, sys
+        subprocess.Popen([sys.executable, "run_foam_pyside.py"])
+
+    tk.Label(root, text="Select Generation Mode", font=("Arial", 16, "bold")).pack(pady=(25, 15))
     btn_frame = tk.Frame(root); btn_frame.pack()
-    tk.Button(btn_frame, text="Batch Wing Mode\n(翼全体のリブ設計)", font=("Arial", 11), width=18, height=3, bg="lightblue", command=start_batch).pack(side=tk.LEFT, padx=10)
-    tk.Button(btn_frame, text="4-Axis Foam CAM\n(フォームコア加工)", font=("Arial", 11), width=18, height=3, bg="lightyellow", command=start_foam_cam).pack(side=tk.LEFT, padx=10)
-    tk.Button(btn_frame, text="Wingtip Fin Gen\n(翼端フィン設計)", font=("Arial", 11), width=18, height=3, bg="#e8d8f8", command=start_fin_gen).pack(side=tk.LEFT, padx=10)
+    tk.Button(btn_frame, text="Batch Wing Mode\n(翼全体のリブ設計)", font=("Arial", 11), width=18, height=3, bg="lightblue", command=start_batch).pack(side=tk.LEFT, padx=6)
+    tk.Button(btn_frame, text="4-Axis Foam CAM\n(Tkinter版)", font=("Arial", 11), width=18, height=3, bg="lightyellow", command=start_foam_cam).pack(side=tk.LEFT, padx=6)
+    tk.Button(btn_frame, text="4-Axis Foam CAM\n(PySide6 実験版)", font=("Arial", 11), width=18, height=3, bg="#d4edda", command=start_foam_cam_pyside).pack(side=tk.LEFT, padx=6)
+    tk.Button(btn_frame, text="Wingtip Fin Gen\n(翼端フィン設計)", font=("Arial", 11), width=18, height=3, bg="#e8d8f8", command=start_fin_gen).pack(side=tk.LEFT, padx=6)
     root.mainloop()
 
 if __name__ == "__main__":
