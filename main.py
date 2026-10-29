@@ -10,17 +10,45 @@ _aspect_filter = _AspectWarningFilter()
 logging.getLogger('matplotlib.axes._base').addFilter(_aspect_filter)
 logging.getLogger('matplotlib').addFilter(_aspect_filter)
 
-import tkinter as tk
-from ui.batch_mode import RibGeneratorGUI_Batch
-from ui.foam_mode import FoamCutterGUI
-from ui.fin_mode import WingtipFinGUI
+import sys
+import os
 
-# ==========================================
-# ランチャー (Mode Selection)
-# ==========================================
 def main():
+    # CLIフラグの確認
+    if "--batch" in sys.argv:
+        # Batch Wing Mode を直接Tkinterで起動
+        import tkinter as tk
+        from ui.batch_mode import RibGeneratorGUI_Batch
+        root = tk.Tk()
+        root.title("WingGenerator - Ver.1.0.0 (Batch Wing Mode)")
+        root.geometry("1450x920")
+        root.minsize(1200, 750)
+        root.eval('tk::PlaceWindow . center')
+        app = RibGeneratorGUI_Batch(root)
+        root.mainloop()
+        return
+
+    # PySide6 が利用可能で、かつ --tkinter が指定されていない場合はモダンランチャーを起動
+    if "--tkinter" not in sys.argv:
+        try:
+            from ui.pyside_launcher import main as run_pyside_launcher
+            run_pyside_launcher()
+            return
+        except ImportError:
+            pass
+
+    # フォールバック: Tkinter版 ランチャー
+    _run_tkinter_launcher()
+
+
+def _run_tkinter_launcher():
+    import tkinter as tk
+    from ui.batch_mode import RibGeneratorGUI_Batch
+    from ui.foam_mode import FoamCutterGUI
+    from ui.fin_mode import WingtipFinGUI
+
     root = tk.Tk()
-    root.title("WingGenerator - Ver.1.0.0 (Mode Select)")
+    root.title("WingGenerator - Ver.1.0.0 (Mode Select - Tkinter)")
     root.geometry("1020x280")
     root.eval('tk::PlaceWindow . center')
     
@@ -46,7 +74,7 @@ def main():
         app = WingtipFinGUI(root)
         
     def start_foam_cam_pyside():
-        import subprocess, sys
+        import subprocess
         subprocess.Popen([sys.executable, "run_foam_pyside.py"])
 
     tk.Label(root, text="Select Generation Mode", font=("Arial", 16, "bold")).pack(pady=(25, 15))
@@ -56,6 +84,7 @@ def main():
     tk.Button(btn_frame, text="4-Axis Foam CAM\n(PySide6 実験版)", font=("Arial", 11), width=18, height=3, bg="#d4edda", command=start_foam_cam_pyside).pack(side=tk.LEFT, padx=6)
     tk.Button(btn_frame, text="Wingtip Fin Gen\n(翼端フィン設計)", font=("Arial", 11), width=18, height=3, bg="#e8d8f8", command=start_fin_gen).pack(side=tk.LEFT, padx=6)
     root.mainloop()
+
 
 if __name__ == "__main__":
     main()
