@@ -33,14 +33,19 @@ except ImportError:
 from core.foam_engine import FoamCutterEngine
 
 
-def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False) -> QPainterPath:
-    """NumPy (N, 2) 座標配列を QPainterPath に変換 (サブミリ秒で高速変換)"""
+def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False, jump_threshold: float = 25.0) -> QPainterPath:
+    """NumPy (N, 2) 座標配列を QPainterPath に変換 (大きな不連続ジャンプの斜め線描画を自動防止)"""
     path = QPainterPath()
     if pts is None or len(pts) == 0:
         return path
     path.moveTo(float(pts[0, 0]), float(pts[0, 1]))
     for i in range(1, len(pts)):
-        path.lineTo(float(pts[i, 0]), float(pts[i, 1]))
+        x, y = float(pts[i, 0]), float(pts[i, 1])
+        px, py = float(pts[i - 1, 0]), float(pts[i - 1, 1])
+        if np.hypot(x - px, y - py) > jump_threshold:
+            path.moveTo(x, y)
+        else:
+            path.lineTo(x, y)
     if is_closed:
         path.closeSubpath()
     return path
@@ -170,6 +175,7 @@ class FoamCADGraphicsView(QGraphicsView):
 
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
@@ -885,7 +891,7 @@ class PySideFoamCutterWindow(QMainWindow):
 
     def _on_slider_shift_changed(self, val: int):
         self.lbl_shift_val.setText(f"{val}%")
-        self.schedule_preview_update()
+        self.update_preview()
 
     def _on_simplify_te_toggled(self, checked: bool):
         if checked:
@@ -922,6 +928,7 @@ class PySideFoamCutterWindow(QMainWindow):
             traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
             if traj is not None and len(traj) > 0:
                 self.lead_in_line.setLine(x, y, float(traj[0, 0]), float(traj[0, 1]))
+        self.cad_view.viewport().update()
 
     def _on_entry_spinbox_changed(self):
         """スピンボックスからエントリー座標を変更した時の更新"""
@@ -933,6 +940,7 @@ class PySideFoamCutterWindow(QMainWindow):
             traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
             if traj is not None and len(traj) > 0:
                 self.lead_in_line.setLine(ex, ey, float(traj[0, 0]), float(traj[0, 1]))
+        self.cad_view.viewport().update()
 
     def optimize_rotation(self):
         root_path = self.txt_root.text().strip()

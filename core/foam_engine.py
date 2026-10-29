@@ -185,9 +185,7 @@ class FoamCutterEngine:
     def _apply_kerf_offset(self, points, kerf):
         if kerf == 0 or len(points) < 2:
             return points
-        offset_points = np.zeros_like(points)
         n_pts = len(points)
-        
         is_closed = np.linalg.norm(points[0] - points[-1]) < 1e-3
 
         if is_closed and n_pts >= 4:
@@ -200,41 +198,59 @@ class FoamCutterEngine:
             # - For CW polygon, left normal (+n) points OUTWARDS. Thus outward expansion requires +n (+kerf).
             eff_kerf = -kerf if is_ccw else kerf
             offset = eff_kerf / 2.0
-        else:
-            offset = kerf / 2.0
 
-        for i in range(n_pts):
-            if is_closed:
-                p0 = points[(i - 1) % (n_pts - 1)] if i == 0 else points[i - 1]
-                p1 = points[i]
-                p2 = points[(i + 1) % (n_pts - 1)] if i == n_pts - 1 else points[i + 1]
-            else:
-                p0 = points[i-1] if i > 0 else points[i]
-                p1 = points[i]
-                p2 = points[i+1] if i < n_pts-1 else points[i]
+            core = points[:-1]
+            p0 = np.roll(core, 1, axis=0)
+            p1 = core
+            p2 = np.roll(core, -1, axis=0)
 
             t1 = p1 - p0
             t2 = p2 - p1
-            
-            n1, n2 = np.linalg.norm(t1), np.linalg.norm(t2)
-            if n1 < 1e-10 and n2 < 1e-10:
-                offset_points[i] = p1
-                continue
-                
-            t1 = t1 / n1 if n1 > 1e-10 else t2 / n2
-            t2 = t2 / n2 if n2 > 1e-10 else t1
 
-            t = t1 + t2
-            nt = np.linalg.norm(t)
-            t = t / nt if nt > 1e-10 else t1
+            n1 = np.linalg.norm(t1, axis=1, keepdims=True)
+            n2 = np.linalg.norm(t2, axis=1, keepdims=True)
+            n1[n1 < 1e-10] = 1.0
+            n2[n2 < 1e-10] = 1.0
+            u1 = t1 / n1
+            u2 = t2 / n2
 
-            n = np.array([-t[1], t[0]])
-            offset_points[i] = p1 + n * offset
-            
-        if is_closed:
-            offset_points[-1] = offset_points[0]
-            
-        return offset_points
+            t = u1 + u2
+            nt = np.linalg.norm(t, axis=1, keepdims=True)
+            nt[nt < 1e-10] = 1.0
+            ut = t / nt
+
+            n = np.column_stack([-ut[:, 1], ut[:, 0]])
+            offset_core = p1 + n * offset
+            return np.vstack([offset_core, [offset_core[0]]])
+        else:
+            offset = kerf / 2.0
+            p0 = np.vstack([points[0:1], points[:-1]])
+            p1 = points
+            p2 = np.vstack([points[1:], points[-1:]])
+
+            t1 = p1 - p0
+            t2 = p2 - p1
+
+            n1 = np.linalg.norm(t1, axis=1, keepdims=True)
+            n2 = np.linalg.norm(t2, axis=1, keepdims=True)
+            zero1 = (n1 < 1e-10)
+            zero2 = (n2 < 1e-10)
+            n1[zero1] = 1.0
+            n2[zero2] = 1.0
+            u1 = t1 / n1
+            u2 = t2 / n2
+            u1[zero1.flatten()] = u2[zero1.flatten()]
+            u2[zero2.flatten()] = u1[zero2.flatten()]
+
+            t = u1 + u2
+            nt = np.linalg.norm(t, axis=1, keepdims=True)
+            zero_t = (nt < 1e-10)
+            nt[zero_t] = 1.0
+            ut = t / nt
+            ut[zero_t.flatten()] = u1[zero_t.flatten()]
+
+            n = np.column_stack([-ut[:, 1], ut[:, 0]])
+            return p1 + n * offset
 
 
     def find_optimal_rotation(self, f1, f2, ox=0.0, oy=0.0):
@@ -394,9 +410,9 @@ class FoamCutterEngine:
                 out1_ext = self._extend_open_path(out1_kerf, ext_dist=ext_d)
                 out2_ext = self._extend_open_path(out2_kerf, ext_dist=ext_d)
 
-                # Sequence: inner (upper->LE->lower) -> straight jump to upper start -> outer (upper->LE->lower)
-                pts1 = np.vstack([in1_ext, [in1_ext[0]], out1_ext])
-                pts2 = np.vstack([in2_ext, [in2_ext[0]], out2_ext])
+                # Sequence: inner (upper->LE->lower) -> step across open TE gap (2.9mm) -> outer (lower->LE->upper)
+                pts1 = np.vstack([in1_ext, out1_ext[::-1]])
+                pts2 = np.vstack([in2_ext, out2_ext[::-1]])
                 is_custom_applied = True
 
         if reverse_path:
@@ -433,26 +449,15 @@ class FoamCutterEngine:
             pts2 = self._apply_kerf_offset(pts2, kerf)
         else:
             max_pts = len(pts1)
+
         margin = (wire_l - block_w) / 2.0
-        
-        xy_traj, az_traj = [], []
-        foam_xy, foam_az = [], [] 
-        
-        for i in range(max_pts):
-            x_s, y_s = pts1[i][0], pts1[i][1]
-            u_s, v_s = pts2[i][0], pts2[i][1]
+        diff = (pts2 - pts1) * (margin / block_w)
+        xy_traj = pts1 - diff
+        az_traj = pts2 + diff
+        foam_xy = np.copy(pts1)
+        foam_az = np.copy(pts2)
 
-            x_t = x_s - (u_s - x_s) * (margin / block_w)
-            y_t = y_s - (v_s - y_s) * (margin / block_w)
-            u_t = u_s + (u_s - x_s) * (margin / block_w)
-            v_t = v_s + (v_s - y_s) * (margin / block_w)
-
-            xy_traj.append([x_t, y_t])
-            az_traj.append([u_t, v_t])
-            foam_xy.append([x_s, y_s])
-            foam_az.append([u_s, v_s])
-            
-        return np.array(xy_traj), np.array(az_traj), np.array(foam_xy), np.array(foam_az)
+        return xy_traj, az_traj, foam_xy, foam_az
 
     def generate_gcode_string(self, traj_xy, traj_az, foam_xy, foam_az, ex, ey, axes, target_f, spindle_mode, s_value, two_axis=False):
         ax_lh, ax_lv, ax_rh, ax_rv = axes
