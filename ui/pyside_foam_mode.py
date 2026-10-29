@@ -22,10 +22,8 @@ try:
         QGraphicsPathItem, QGraphicsLineItem
     )
     from PySide6.QtGui import (
-        QFont, QColor, QPainter, QPen, QBrush, QPainterPath, QPolygonF
+        QFont, QColor, QPainter, QPen, QBrush, QPainterPath, QPolygonF, QLinearGradient
     )
-    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-    from matplotlib.figure import Figure
     PYSIDE6_AVAILABLE = True
 except ImportError:
     PYSIDE6_AVAILABLE = False
@@ -432,6 +430,423 @@ class FoamCADGraphicsView(QGraphicsView):
         y_mm = self._last_cursor_scene.y()
         self.hud_label.setText(f"X: {x_mm:+7.1f} mm | Y: {y_mm:+7.1f} mm | Zoom: {zoom_pct}%")
         self._position_overlays()
+
+
+class FoamCAD3DWidget(QWidget):
+    """
+    Qtネイティブ QPainter による 3D 線織面 (Ruled Surface) & マシン軌道 CAD ビューポート。
+    外部OpenGL/VTK等に依存せず、純粋なPySide6 + NumPyベクトル演算により、
+    60 FPSで滑らかな360度オービット回転、パン、ズームを実現。
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        # カメラ状態
+        self.azim = 38.0        # 水平方位角 (度, 0~360)
+        self.elev = 26.0        # 仰角 (度, -89.5~89.5)
+        self.dist = 1600.0      # カメラ距離 (mm)
+        self.target_dist = 1600.0
+        self.pan_x = 0.0        # スクリーンパン X (px)
+        self.pan_y = 0.0        # スクリーンパン Y (px)
+        self.center = np.array([0.0, 0.0, 0.0])  # 注視中心点 (mm)
+
+        # 表示フラグ
+        self.show_ruled_lines = True
+        self.show_machine_path = True
+        self.show_block_box = True
+
+        # ジオメトリデータ (3D座標: X=スパン/熱線, Y=翼弦前後, Z=鉛直高さ)
+        self.foam_l = None
+        self.foam_r = None
+        self.mach_l = None
+        self.mach_r = None
+        self.block_w = 900.0
+        self.wire_dist = 1000.0
+        self.block_bounds = None
+
+        # マウスドラッグ状態
+        self._orbit_active = False
+        self._pan_active = False
+        self._last_mouse_pos = None
+
+    def set_data(self, foam_xy: np.ndarray, foam_az: np.ndarray,
+                 traj_xy: np.ndarray, traj_az: np.ndarray,
+                 block_w: float = 900.0, wire_dist: float = 1000.0):
+        """3D幾何形状データを更新"""
+        if foam_xy is None or foam_az is None:
+            return
+
+        self.block_w = float(block_w)
+        self.wire_dist = float(wire_dist)
+        bw_half = self.block_w / 2.0
+        wd_half = self.wire_dist / 2.0
+
+        # 3D座標へ変換: X=スパン/ワイヤー, Y=翼弦(前後), Z=鉛直(上下)
+        self.foam_l = np.column_stack([np.full(len(foam_xy), -bw_half), foam_xy[:, 0], foam_xy[:, 1]])
+        self.foam_r = np.column_stack([np.full(len(foam_az), bw_half), foam_az[:, 0], foam_az[:, 1]])
+
+        if traj_xy is not None and len(traj_xy) > 0:
+            self.mach_l = np.column_stack([np.full(len(traj_xy), -wd_half), traj_xy[:, 0], traj_xy[:, 1]])
+        else:
+            self.mach_l = None
+
+        if traj_az is not None and len(traj_az) > 0:
+            self.mach_r = np.column_stack([np.full(len(traj_az), wd_half), traj_az[:, 0], traj_az[:, 1]])
+        else:
+            self.mach_r = None
+
+        # 全体バウンディングボックスと注視中心の計算
+        pts_list = [self.foam_l, self.foam_r]
+        if self.mach_l is not None:
+            pts_list.append(self.mach_l)
+        if self.mach_r is not None:
+            pts_list.append(self.mach_r)
+        all_pts = np.vstack(pts_list)
+
+        min_b = np.min(all_pts, axis=0)
+        max_b = np.max(all_pts, axis=0)
+        self.center = (min_b + max_b) * 0.5
+        self.center[0] = 0.0  # スパン方向は左右対称中央(X=0)を基準に注視
+
+        diag = float(np.linalg.norm(max_b - min_b))
+        self.target_dist = max(400.0, diag * 1.35)
+        # 視点距離が初期値または極端な場合のみ適正化
+        if self.dist == 1600.0 or self.dist < 50.0:
+            self.dist = self.target_dist
+
+        # フォームブロック外形枠 (余白付き直方体)
+        y_min = min(self.foam_l[:, 1].min(), self.foam_r[:, 1].min())
+        y_max = max(self.foam_l[:, 1].max(), self.foam_r[:, 1].max())
+        z_min = min(self.foam_l[:, 2].min(), self.foam_r[:, 2].min())
+        z_max = max(self.foam_l[:, 2].max(), self.foam_r[:, 2].max())
+        margin_y = max(10.0, (y_max - y_min) * 0.05)
+        margin_z = max(5.0, (z_max - z_min) * 0.1)
+        self.block_bounds = (
+            (-bw_half, bw_half),
+            (y_min - margin_y, y_max + margin_y),
+            (z_min - margin_z, z_max + margin_z)
+        )
+        self.update()
+
+    def set_show_ruled_lines(self, show: bool):
+        self.show_ruled_lines = show
+        self.update()
+
+    def set_show_machine_path(self, show: bool):
+        self.show_machine_path = show
+        self.update()
+
+    def set_show_block_box(self, show: bool):
+        self.show_block_box = show
+        self.update()
+
+    # --- 視点プリセット ---
+    def set_isometric_view(self):
+        self.azim = 38.0
+        self.elev = 26.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    def set_top_view(self):
+        self.azim = 0.0
+        self.elev = 89.5
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    def set_front_view(self):
+        self.azim = 0.0
+        self.elev = 0.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    def set_side_view(self):
+        self.azim = 90.0
+        self.elev = 0.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    def fit_to_content(self):
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    # --- マウスイベント ---
+    def mousePressEvent(self, event):
+        pos = event.position() if hasattr(event, 'position') else event.pos()
+        self._last_mouse_pos = QPointF(pos.x(), pos.y())
+        if event.button() == Qt.LeftButton:
+            self._orbit_active = True
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+        elif event.button() in (Qt.RightButton, Qt.MiddleButton):
+            self._pan_active = True
+            self.setCursor(Qt.SizeAllCursor)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        pos = event.position() if hasattr(event, 'position') else event.pos()
+        curr_pos = QPointF(pos.x(), pos.y())
+        if self._last_mouse_pos is not None:
+            dx = curr_pos.x() - self._last_mouse_pos.x()
+            dy = curr_pos.y() - self._last_mouse_pos.y()
+            if self._orbit_active:
+                self.azim = (self.azim + dx * 0.45) % 360.0
+                self.elev = float(np.clip(self.elev - dy * 0.45, -89.5, 89.5))
+                self.update()
+            elif self._pan_active:
+                self.pan_x += dx
+                self.pan_y += dy
+                self.update()
+        self._last_mouse_pos = curr_pos
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._orbit_active = False
+            self.setCursor(Qt.ArrowCursor)
+            event.accept()
+        elif event.button() in (Qt.RightButton, Qt.MiddleButton):
+            self._pan_active = False
+            self.setCursor(Qt.ArrowCursor)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.fit_to_content()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        factor = 0.88 if delta > 0 else 1.14
+        self.dist = float(np.clip(self.dist * factor, 30.0, 30000.0))
+        self.update()
+        event.accept()
+
+    # --- 3D透視投影 ---
+    def _project(self, pts: np.ndarray, width: float, height: float):
+        if pts is None or len(pts) == 0:
+            return np.empty((0, 2)), np.empty((0,))
+
+        theta = np.radians(self.azim)
+        phi = np.radians(self.elev)
+        cam_dir = np.array([
+            np.cos(phi) * np.sin(theta),
+            -np.cos(phi) * np.cos(theta),
+            np.sin(phi)
+        ])
+        w = -cam_dir / np.linalg.norm(cam_dir)
+        up_world = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(w, up_world)) > 0.999:
+            up_world = np.array([0.0, 1.0, 0.0])
+        u = np.cross(w, up_world)
+        u /= np.linalg.norm(u)
+        v = np.cross(u, w)
+
+        d = pts - self.center
+        xc = d @ u
+        yc = d @ v
+        zc = self.dist + d @ w
+        zc = np.maximum(zc, 1.0)
+
+        # 視野角 45 度の透視投影
+        f = (height * 0.5) / np.tan(np.radians(22.5))
+        xs = width * 0.5 + self.pan_x + (xc / zc) * f
+        ys = height * 0.5 + self.pan_y - (yc / zc) * f
+        return np.column_stack([xs, ys]), zc
+
+    # --- 描画処理 ---
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        self.draw(painter, self.width(), self.height())
+
+    def draw(self, painter: QPainter, w: int, h: int):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        # 1. 背景グラデーション (CADダークスレート)
+        grad = QLinearGradient(0, 0, 0, h)
+        grad.setColorAt(0.0, QColor(15, 23, 42))   # #0f172a
+        grad.setColorAt(1.0, QColor(3, 7, 18))     # #030712
+        painter.fillRect(0, 0, w, h, grad)
+
+        if self.foam_l is None:
+            painter.setPen(QColor(148, 163, 184))
+            painter.setFont(QFont('Sans-serif', 11))
+            painter.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, '3Dデータがありません')
+            return
+
+        # 2. フォームブロック枠 (直方体ワイヤーフレーム)
+        if self.show_block_box and self.block_bounds:
+            (bx0, bx1), (by0, by1), (bz0, bz1) = self.block_bounds
+            corners = np.array([
+                [bx0, by0, bz0], [bx1, by0, bz0], [bx1, by1, bz0], [bx0, by1, bz0],  # 底面
+                [bx0, by0, bz1], [bx1, by0, bz1], [bx1, by1, bz1], [bx0, by1, bz1]   # 天面
+            ])
+            s_corners, _ = self._project(corners, w, h)
+            pen_box = QPen(QColor(100, 116, 139, 90), 1.0, Qt.DashLine)
+            painter.setPen(pen_box)
+            for i in range(4):
+                painter.drawLine(QPointF(s_corners[i, 0], s_corners[i, 1]),
+                                 QPointF(s_corners[(i+1)%4, 0], s_corners[(i+1)%4, 1]))
+                painter.drawLine(QPointF(s_corners[i+4, 0], s_corners[i+4, 1]),
+                                 QPointF(s_corners[((i+1)%4)+4, 0], s_corners[((i+1)%4)+4, 1]))
+                painter.drawLine(QPointF(s_corners[i, 0], s_corners[i, 1]),
+                                 QPointF(s_corners[i+4, 0], s_corners[i+4, 1]))
+
+        # 3. 3D各ポイントのスクリーン投影
+        s_fl, _ = self._project(self.foam_l, w, h)
+        s_fr, _ = self._project(self.foam_r, w, h)
+
+        # 線織面 (Ruled Surface 熱線補間ライン)
+        if self.show_ruled_lines and len(s_fl) > 0 and len(s_fr) > 0:
+            step = max(1, len(s_fl) // 90)
+            pen_rule = QPen(QColor(56, 189, 248, 80), 1.0)
+            painter.setPen(pen_rule)
+            for i in range(0, min(len(s_fl), len(s_fr)), step):
+                painter.drawLine(QPointF(s_fl[i, 0], s_fl[i, 1]), QPointF(s_fr[i, 0], s_fr[i, 1]))
+
+        # マシン軌道 (左右タワー & 熱線延長ライン)
+        if self.show_machine_path and self.mach_l is not None and self.mach_r is not None:
+            s_ml, _ = self._project(self.mach_l, w, h)
+            s_mr, _ = self._project(self.mach_r, w, h)
+
+            # タワー間を結ぶ熱線補間ライン
+            if self.show_ruled_lines and len(s_ml) > 0 and len(s_mr) > 0:
+                step_m = max(1, len(s_ml) // 70)
+                pen_m_wire = QPen(QColor(148, 163, 184, 30), 0.8)
+                painter.setPen(pen_m_wire)
+                for i in range(0, min(len(s_ml), len(s_mr)), step_m):
+                    painter.drawLine(QPointF(s_ml[i, 0], s_ml[i, 1]), QPointF(s_mr[i, 0], s_mr[i, 1]))
+
+            # タワー軌道描画関数
+            def draw_poly_lines(screen_pts, pen):
+                if len(screen_pts) == 0:
+                    return
+                painter.setPen(pen)
+                path = QPainterPath()
+                path.moveTo(float(screen_pts[0, 0]), float(screen_pts[0, 1]))
+                for pt in screen_pts[1:]:
+                    path.lineTo(float(pt[0]), float(pt[1]))
+                painter.drawPath(path)
+
+            draw_poly_lines(s_ml, QPen(QColor(56, 189, 248, 170), 1.5, Qt.DashLine))
+            draw_poly_lines(s_mr, QPen(QColor(245, 158, 11, 170), 1.5, Qt.DashLine))
+
+            # マシン開始点
+            if len(s_ml) > 0 and len(s_mr) > 0:
+                painter.setBrush(QBrush(QColor(245, 158, 11)))
+                painter.setPen(QPen(QColor(255, 255, 255, 180), 1.2))
+                painter.drawEllipse(QPointF(s_ml[0, 0], s_ml[0, 1]), 3.5, 3.5)
+                painter.drawEllipse(QPointF(s_mr[0, 0], s_mr[0, 1]), 3.5, 3.5)
+
+        # 4. フォーム切削輪郭 (実線ハイライト)
+        def draw_solid_profile(screen_pts, color):
+            if len(screen_pts) == 0:
+                return
+            pen = QPen(color, 2.2, Qt.SolidLine)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            path = QPainterPath()
+            path.moveTo(float(screen_pts[0, 0]), float(screen_pts[0, 1]))
+            for pt in screen_pts[1:]:
+                path.lineTo(float(pt[0]), float(pt[1]))
+            painter.drawPath(path)
+
+        draw_solid_profile(s_fl, QColor(56, 189, 248))  # 左フォーム: エレクトリックシアン
+        draw_solid_profile(s_fr, QColor(34, 197, 94))   # 右フォーム: ネオングリーン
+
+        # 5. 切削開始点 (赤丸バッジ)
+        if len(s_fl) > 0 and len(s_fr) > 0:
+            painter.setBrush(QBrush(QColor(239, 68, 68)))
+            painter.setPen(QPen(QColor(255, 255, 255), 1.8))
+            painter.drawEllipse(QPointF(s_fl[0, 0], s_fl[0, 1]), 5.0, 5.0)
+            painter.drawEllipse(QPointF(s_fr[0, 0], s_fr[0, 1]), 5.0, 5.0)
+
+        # 6. 左下 3D 座標軸インジケーター (XYZ Triad)
+        triad_cx, triad_cy = 65.0, h - 65.0
+        triad_len = 38.0
+        theta = np.radians(self.azim)
+        phi = np.radians(self.elev)
+        cam_dir = np.array([
+            np.cos(phi) * np.sin(theta),
+            -np.cos(phi) * np.cos(theta),
+            np.sin(phi)
+        ])
+        w_cam = -cam_dir / np.linalg.norm(cam_dir)
+        up_world = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(w_cam, up_world)) > 0.999:
+            up_world = np.array([0.0, 1.0, 0.0])
+        u_cam = np.cross(w_cam, up_world)
+        u_cam /= np.linalg.norm(u_cam)
+        v_cam = np.cross(u_cam, w_cam)
+
+        axes_world = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        colors = [QColor(239, 68, 68), QColor(34, 197, 94), QColor(56, 189, 248)]
+        labels = ['X (Wire)', 'Y (Chord)', 'Z (Up)']
+
+        for ax, col, lbl in zip(axes_world, colors, labels):
+            x2d = triad_cx + triad_len * np.dot(ax, u_cam)
+            y2d = triad_cy - triad_len * np.dot(ax, v_cam)
+            painter.setPen(QPen(col, 2.0))
+            painter.drawLine(QPointF(triad_cx, triad_cy), QPointF(x2d, y2d))
+            painter.setFont(QFont('Monospace', 8, QFont.Bold))
+            painter.drawText(QPointF(x2d + 3, y2d + 3), lbl)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(255, 255, 255, 220)))
+        painter.drawEllipse(QPointF(triad_cx, triad_cy), 2.5, 2.5)
+
+        # 7. 左上 凡例 & スペック表示 (HUD Card)
+        card_w, card_h = 240, 72
+        painter.setBrush(QBrush(QColor(15, 23, 42, 210)))
+        painter.setPen(QPen(QColor(51, 65, 85, 180), 1.0))
+        painter.drawRoundedRect(QRectF(12, 12, card_w, card_h), 6, 6)
+
+        painter.setFont(QFont('Sans-serif', 9))
+        # Left Profile
+        painter.setBrush(QBrush(QColor(56, 189, 248)))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QPointF(24, 28), 4, 4)
+        painter.setPen(QColor(226, 232, 240))
+        painter.drawText(36, 32, "Left Foam Cut")
+
+        # Right Profile
+        painter.setBrush(QBrush(QColor(34, 197, 94)))
+        painter.drawEllipse(QPointF(130, 28), 4, 4)
+        painter.setPen(QColor(226, 232, 240))
+        painter.drawText(142, 32, "Right Foam Cut")
+
+        # Dimensions
+        painter.setPen(QColor(148, 163, 184))
+        painter.setFont(QFont('Sans-serif', 8))
+        painter.drawText(24, 52, f"Block Width: {self.block_w:.0f} mm")
+        painter.drawText(130, 52, f"Wire Dist: {self.wire_dist:.0f} mm")
+        painter.drawText(24, 69, "Hotwire Ruled Surface Preview")
+
+        # 8. 右下 操作ヒント & カメラステータス
+        zoom_pct = int((self.target_dist / max(1.0, self.dist)) * 100)
+        hud_info = f"Azim: {self.azim:.0f}° | Elev: {self.elev:.0f}° | Zoom: {zoom_pct}%"
+        painter.setFont(QFont('Monospace', 8))
+        painter.setPen(QColor(148, 163, 184))
+        painter.drawText(QRectF(w - 280, h - 35, 268, 16), Qt.AlignRight, hud_info)
+        painter.setFont(QFont('Sans-serif', 8))
+        painter.drawText(QRectF(w - 360, h - 20, 348, 16), Qt.AlignRight, "左ドラッグ: 回転 | 右ドラッグ: 移動 | ホイール: ズーム")
 
 
 class PySideFoamCutterWindow(QMainWindow):
@@ -841,23 +1256,12 @@ class PySideFoamCutterWindow(QMainWindow):
         tab_3d = QWidget()
         layout_3d = QVBoxLayout(tab_3d)
         layout_3d.setContentsMargins(0, 0, 0, 0)
+        layout_3d.setSpacing(4)
 
-        # 3Dツールバー
-        t3d_bar = QHBoxLayout()
-        lbl_3d_hint = QLabel("ドラッグ: 3D回転 / ホイール: 拡大縮小")
-        lbl_3d_hint.setStyleSheet("color: #718096; font-size: 11px;")
-        t3d_bar.addWidget(lbl_3d_hint)
-        t3d_bar.addStretch()
-
-        btn_pop_3d = QPushButton("別ウィンドウで開く")
-        btn_pop_3d.clicked.connect(self.show_3d_popup)
-        t3d_bar.addWidget(btn_pop_3d)
+        self.cad_3d_view = FoamCAD3DWidget(self)
+        t3d_bar = self._create_3d_toolbar(self.cad_3d_view, is_popup=False)
         layout_3d.addLayout(t3d_bar)
-
-        self.fig_3d = Figure(figsize=(6, 6), dpi=100)
-        self.ax_3d = self.fig_3d.add_subplot(111, projection='3d')
-        self.canvas_3d = FigureCanvasQTAgg(self.fig_3d)
-        layout_3d.addWidget(self.canvas_3d)
+        layout_3d.addWidget(self.cad_3d_view)
 
         self.view_tabs.addTab(tab_3d, "3D 線織面プレビュー (3D Ruled Surface)")
         self.view_tabs.currentChanged.connect(self._on_tab_changed)
@@ -1088,56 +1492,85 @@ class PySideFoamCutterWindow(QMainWindow):
         if not getattr(self.cad_view, 'has_user_transformed', False):
             self.cad_view.fit_to_content(path_traj.boundingRect())
 
+    def _create_3d_toolbar(self, view_3d, is_popup=False):
+        """3Dビュー操作ツールバーを生成"""
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        bar.setContentsMargins(6, 4, 6, 4)
+
+        btn_iso = QPushButton("等角図 (Iso)")
+        btn_iso.setToolTip("アイソメトリック斜視図")
+        btn_iso.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_iso.clicked.connect(view_3d.set_isometric_view)
+        bar.addWidget(btn_iso)
+
+        btn_top = QPushButton("上面 (Top)")
+        btn_top.setToolTip("上面視点 (XY平面)")
+        btn_top.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_top.clicked.connect(view_3d.set_top_view)
+        bar.addWidget(btn_top)
+
+        btn_front = QPushButton("正面 (Front)")
+        btn_front.setToolTip("正面視点 (XZ平面)")
+        btn_front.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_front.clicked.connect(view_3d.set_front_view)
+        bar.addWidget(btn_front)
+
+        btn_side = QPushButton("側面 (Side)")
+        btn_side.setToolTip("側面視点 (YZ平面 / 翼型断面)")
+        btn_side.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_side.clicked.connect(view_3d.set_side_view)
+        bar.addWidget(btn_side)
+
+        btn_fit = QPushButton("全体フィット")
+        btn_fit.setToolTip("全体を視界に収める (ダブルクリックでも可)")
+        btn_fit.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_fit.clicked.connect(view_3d.fit_to_content)
+        bar.addWidget(btn_fit)
+
+        bar.addSpacing(10)
+
+        chk_rule = QCheckBox("線織面")
+        chk_rule.setChecked(view_3d.show_ruled_lines)
+        chk_rule.setStyleSheet("color: #e2e8f0; font-size: 11px;")
+        chk_rule.toggled.connect(view_3d.set_show_ruled_lines)
+        bar.addWidget(chk_rule)
+
+        chk_mach = QCheckBox("マシン軌道")
+        chk_mach.setChecked(view_3d.show_machine_path)
+        chk_mach.setStyleSheet("color: #e2e8f0; font-size: 11px;")
+        chk_mach.toggled.connect(view_3d.set_show_machine_path)
+        bar.addWidget(chk_mach)
+
+        chk_box = QCheckBox("ブロック枠")
+        chk_box.setChecked(view_3d.show_block_box)
+        chk_box.setStyleSheet("color: #e2e8f0; font-size: 11px;")
+        chk_box.toggled.connect(view_3d.set_show_block_box)
+        bar.addWidget(chk_box)
+
+        bar.addStretch()
+
+        if not is_popup:
+            btn_pop = QPushButton("別ウィンドウで開く")
+            btn_pop.setToolTip("3Dプレビューを別ウィンドウで独立表示")
+            btn_pop.setStyleSheet("padding: 4px 10px; font-size: 11px; background-color: #334155; color: #f8fafc;")
+            btn_pop.clicked.connect(self.show_3d_popup)
+            bar.addWidget(btn_pop)
+
+        return bar
+
     def draw_3d_plot(self):
-        """3D 線織面プレビュー (タブ選択時のみ実行)"""
+        """3D 線織面プレビュー (タブ選択時または計算更新時に高速実行)"""
         if self.foam_xy is None or self.foam_az is None:
             return
 
-        self.ax_3d.clear()
-        bw_half = self.sb_block_w.value() / 2.0
-        wd_half = self.sb_wire_dist.value() / 2.0
-
-        chord_l, z_l = self.foam_xy[:, 0], self.foam_xy[:, 1]
-        chord_r, z_r = self.foam_az[:, 0], self.foam_az[:, 1]
-        mach_l_x, mach_l_y = self.trajectory_xy[:, 0], self.trajectory_xy[:, 1]
-        mach_r_x, mach_r_y = self.trajectory_az[:, 0], self.trajectory_az[:, 1]
-
-        x_3d_l = np.full_like(chord_l, -bw_half)
-        x_3d_r = np.full_like(chord_r, bw_half)
-        x_3d_mach_l = np.full_like(mach_l_x, -wd_half)
-        x_3d_mach_r = np.full_like(mach_r_x, wd_half)
-
-        # 軌道の輪郭線
-        self.ax_3d.plot(x_3d_mach_l, mach_l_x, mach_l_y, 'c--', linewidth=1.5, alpha=0.7, label="Left Tower (XY)")
-        self.ax_3d.plot(x_3d_mach_r, mach_r_x, mach_r_y, 'm--', linewidth=1.5, alpha=0.7, label="Right Tower (AZ)")
-        self.ax_3d.plot(x_3d_l, chord_l, z_l, 'b-', linewidth=2, label="Left Foam Cut")
-        self.ax_3d.plot(x_3d_r, chord_r, z_r, 'g-', linewidth=2, label="Right Foam Cut")
-
-        # 線織面 (Ruled Surface) の描画
-        step = max(1, len(chord_l) // 120)
-        for i in range(0, len(chord_l), step):
-            self.ax_3d.plot([x_3d_mach_l[i], x_3d_mach_r[i]], [mach_l_x[i], mach_r_x[i]], [mach_l_y[i], mach_r_y[i]], color='gray', alpha=0.2)
-            self.ax_3d.plot([x_3d_l[i], x_3d_r[i]], [chord_l[i], chord_r[i]], [z_l[i], z_r[i]], color='black', alpha=0.4)
-
-        # カット開始点
-        self.ax_3d.plot([x_3d_mach_l[0]], [mach_l_x[0]], [mach_l_y[0]], 'ro')
-        self.ax_3d.plot([x_3d_mach_r[0]], [mach_r_x[0]], [mach_r_y[0]], 'ro')
-
-        self.ax_3d.set_xlabel('Wire Axis (Left-Right) mm')
-        self.ax_3d.set_ylabel('Chord Axis (Front-Back) mm')
-        self.ax_3d.set_zlabel('Z (Vertical) mm')
-        self.ax_3d.set_title("Foam Block Cut Preview")
-        self.ax_3d.legend()
-
-        max_range = np.array([wd_half*2, mach_l_x.max()-mach_l_x.min(), mach_l_y.max()-mach_l_y.min()]).max() / 2.0
-        mid_x = 0
-        mid_y = (mach_l_x.max() + mach_l_x.min()) * 0.5
-        mid_z = (mach_l_y.max() + mach_l_y.min()) * 0.5
-        self.ax_3d.set_xlim(mid_x - max_range, mid_x + max_range)
-        self.ax_3d.set_ylim(mid_y - max_range, mid_y + max_range)
-        self.ax_3d.set_zlim(mid_z - max_range, mid_z + max_range)
-
-        self.canvas_3d.draw()
+        if hasattr(self, 'cad_3d_view') and self.cad_3d_view is not None:
+            self.cad_3d_view.set_data(
+                self.foam_xy, self.foam_az,
+                self.trajectory_xy, self.trajectory_az,
+                block_w=self.sb_block_w.value(),
+                wire_dist=self.sb_wire_dist.value()
+            )
 
     def show_3d_popup(self):
         """3Dプレビューを別ウィンドウで独立表示"""
@@ -1148,55 +1581,32 @@ class PySideFoamCutterWindow(QMainWindow):
                 return
 
         popup = QMainWindow(self)
-        popup.setWindowTitle("3D Ruled Surface Preview (Pop-out)")
-        popup.resize(950, 750)
+        popup.setWindowTitle("3D Ruled Surface Preview (Pop-out CAD)")
+        popup.resize(1000, 750)
 
-        fig = Figure(figsize=(8, 6), dpi=100)
-        ax = fig.add_subplot(111, projection='3d')
-        canvas = FigureCanvasQTAgg(fig)
-        popup.setCentralWidget(canvas)
+        central = QWidget(popup)
+        vbox = QVBoxLayout(central)
+        vbox.setContentsMargins(4, 4, 4, 4)
+        vbox.setSpacing(4)
 
-        bw_half = self.sb_block_w.value() / 2.0
-        wd_half = self.sb_wire_dist.value() / 2.0
-        chord_l, z_l = self.foam_xy[:, 0], self.foam_xy[:, 1]
-        chord_r, z_r = self.foam_az[:, 0], self.foam_az[:, 1]
-        mach_l_x, mach_l_y = self.trajectory_xy[:, 0], self.trajectory_xy[:, 1]
-        mach_r_x, mach_r_y = self.trajectory_az[:, 0], self.trajectory_az[:, 1]
+        popup_view = FoamCAD3DWidget(central)
+        popup_view.set_data(
+            self.foam_xy, self.foam_az,
+            self.trajectory_xy, self.trajectory_az,
+            block_w=self.sb_block_w.value(),
+            wire_dist=self.sb_wire_dist.value()
+        )
 
-        x_3d_l = np.full_like(chord_l, -bw_half)
-        x_3d_r = np.full_like(chord_r, bw_half)
-        x_3d_mach_l = np.full_like(mach_l_x, -wd_half)
-        x_3d_mach_r = np.full_like(mach_r_x, wd_half)
+        bar = self._create_3d_toolbar(popup_view, is_popup=True)
+        vbox.addLayout(bar)
+        vbox.addWidget(popup_view)
 
-        ax.plot(x_3d_mach_l, mach_l_x, mach_l_y, 'c--', linewidth=1.5, alpha=0.7, label="Left Tower (XY)")
-        ax.plot(x_3d_mach_r, mach_r_x, mach_r_y, 'm--', linewidth=1.5, alpha=0.7, label="Right Tower (AZ)")
-        ax.plot(x_3d_l, chord_l, z_l, 'b-', linewidth=2, label="Left Foam Cut")
-        ax.plot(x_3d_r, chord_r, z_r, 'g-', linewidth=2, label="Right Foam Cut")
-
-        step = max(1, len(chord_l) // 150)
-        for i in range(0, len(chord_l), step):
-            ax.plot([x_3d_mach_l[i], x_3d_mach_r[i]], [mach_l_x[i], mach_r_x[i]], [mach_l_y[i], mach_r_y[i]], color='gray', alpha=0.2)
-            ax.plot([x_3d_l[i], x_3d_r[i]], [chord_l[i], chord_r[i]], [z_l[i], z_r[i]], color='black', alpha=0.4)
-
-        ax.plot([x_3d_mach_l[0]], [mach_l_x[0]], [mach_l_y[0]], 'ro')
-        ax.plot([x_3d_mach_r[0]], [mach_r_x[0]], [mach_r_y[0]], 'ro')
-
-        ax.set_xlabel('Wire Axis (Left-Right) mm')
-        ax.set_ylabel('Chord Axis (Front-Back) mm')
-        ax.set_zlabel('Z (Vertical) mm')
-        ax.set_title("Foam Block Cut Preview")
-        ax.legend()
-
-        max_range = np.array([wd_half*2, mach_l_x.max()-mach_l_x.min(), mach_l_y.max()-mach_l_y.min()]).max() / 2.0
-        mid_x = 0
-        mid_y = (mach_l_x.max() + mach_l_x.min()) * 0.5
-        mid_z = (mach_l_y.max() + mach_l_y.min()) * 0.5
-        ax.set_xlim(mid_x - max_range, mid_x + max_range)
-        ax.set_ylim(mid_y - max_range, mid_y + max_range)
-        ax.set_zlim(mid_z - max_range, mid_z + max_range)
-
+        popup.setCentralWidget(central)
         popup.show()
-        canvas.draw()
+
+        if not hasattr(self, '_popups'):
+            self._popups = []
+        self._popups.append(popup)
 
     # ==========================================
     # ズーム & ビュー操作
