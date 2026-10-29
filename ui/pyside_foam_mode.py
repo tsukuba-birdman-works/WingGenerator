@@ -326,7 +326,7 @@ class FoamCADGraphicsView(QGraphicsView):
 
         x = np.floor(x_start / major_step) * major_step
         while x <= x_end:
-            painter.drawLine(QPointF(x, y_start), QPointF(x_end, y))
+            painter.drawLine(QPointF(x, y_start), QPointF(x, y_end))
             x += major_step
 
         y = np.floor(y_start / major_step) * major_step
