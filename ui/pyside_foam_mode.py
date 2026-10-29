@@ -603,8 +603,8 @@ class FoamCAD3DWidget(QWidget):
             dx = curr_pos.x() - self._last_mouse_pos.x()
             dy = curr_pos.y() - self._last_mouse_pos.y()
             if self._orbit_active:
-                self.azim = (self.azim + dx * 0.45) % 360.0
-                self.elev = float(np.clip(self.elev - dy * 0.45, -89.5, 89.5))
+                self.azim = (self.azim - dx * 0.45) % 360.0
+                self.elev = float(np.clip(self.elev + dy * 0.45, -89.5, 89.5))
                 self.update()
             elif self._pan_active:
                 self.pan_x += dx
