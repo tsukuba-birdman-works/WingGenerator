@@ -56,7 +56,10 @@ class DirectionArrowItem(QGraphicsItem):
     def __init__(self, x: float = 0.0, y: float = 0.0, angle_deg: float = 0.0):
         super().__init__()
         self.setPos(x, y)
-        self.setRotation(angle_deg)
+        # ItemIgnoresTransformations ではビューの Y 反転 (scale(s, -s)) が適用されず、
+        # Qt 画面座標系 (下向き +Y, 時計回りが正) となるため、
+        # デカルト座標系 (上向き +Y, 反時計回りが正) の角度を反転して設定する
+        self.setRotation(-angle_deg)
         self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         self.setZValue(60)
 
@@ -1044,16 +1047,25 @@ class PySideFoamCutterWindow(QMainWindow):
         traj_item.setZValue(20)
         scene.addItem(traj_item)
 
-        # 3. 進行方向を示す矢印
-        if len(machine_traj) > 5:
-            p_start = machine_traj[0]
-            idx_target = min(len(machine_traj) - 1, max(10, int(len(machine_traj) * 0.05)))
-            p_target = machine_traj[idx_target]
-            dx = p_target[0] - p_start[0]
-            dy = p_target[1] - p_start[1]
-            angle_deg = float(np.degrees(np.arctan2(dy, dx)))
-            arrow_item = DirectionArrowItem(float(p_target[0]), float(p_target[1]), angle_deg)
-            scene.addItem(arrow_item)
+        # 3. 進行方向を示す矢印 (開始点から約25mm進んだ位置に配置し、接線方向に向ける)
+        if len(machine_traj) > 3:
+            diffs = np.diff(machine_traj, axis=0)
+            seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+            cum_lens = np.insert(np.cumsum(seg_lens), 0, 0.0)
+            total_len = cum_lens[-1]
+            if total_len > 1.0:
+                target_dist = min(25.0, total_len * 0.20)
+                idx = int(np.searchsorted(cum_lens, target_dist))
+                idx = max(1, min(len(machine_traj) - 2, idx))
+                pos = machine_traj[idx]
+
+                t_vec = machine_traj[idx + 1] - machine_traj[idx - 1]
+                if np.hypot(t_vec[0], t_vec[1]) < 1e-6:
+                    t_vec = machine_traj[idx + 1] - machine_traj[idx]
+                if np.hypot(t_vec[0], t_vec[1]) > 1e-6:
+                    angle_deg = float(np.degrees(np.arctan2(t_vec[1], t_vec[0])))
+                    arrow_item = DirectionArrowItem(float(pos[0]), float(pos[1]), angle_deg)
+                    scene.addItem(arrow_item)
 
         # 4. 切削開始点 (赤丸バッジ)
         start_x, start_y = float(machine_traj[0, 0]), float(machine_traj[0, 1])
