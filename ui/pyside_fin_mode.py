@@ -2,14 +2,13 @@
 """
 PySide6 (Qt6) による翼端フィン設計ジェネレーター (Wingtip Fin Generator)
 ホーナーチップ (Horner)、ウイングレット (Winglet)、エンド板、ドーム形状の3Dモデリング
-純粋なPySide6 QPainterによる超高速・滑らかな 3D CAD ワイヤーフレームビューポート
+Foam CAM と完全に統一された安定・高速な 3D CAD ビューポート
 統一ダークモードUI & STL / OBJ / GLB / flow5 エクスポート対応
 """
 
 import sys
 import os
 import json
-import ctypes
 import numpy as np
 
 try:
@@ -21,48 +20,33 @@ try:
         QMessageBox, QSplitter, QFrame
     )
     from PySide6.QtGui import (
-        QFont, QColor, QPainter, QPen, QBrush, QLinearGradient,
-        QWindow, QSurface, QOpenGLContext, QSurfaceFormat
+        QFont, QColor, QPainter, QPen, QBrush, QLinearGradient, QPolygonF
     )
     PYSIDE6_AVAILABLE = True
 except ImportError:
     PYSIDE6_AVAILABLE = False
 
+from core.fin_engine import WingtipFinEngine
 
-class FinGLWindow(QWindow):
+
+class FinCAD3DWidget(QWidget):
     """
-    Qtネイティブ OpenGL によるハードウェア 3D メッシュ CAD ビューポート。
-    24-bit Z-buffer、2面ライティング、Gouraud/Phongシェーディングにより、
-    穴や鱗のない美しいソリッド曲面メッシュ、ワイヤーフレーム重畳、スパーラインを 60+ FPS で描画。
+    Foam CAM の 3D ビューポートと 100% 同一のカメラ投影・操作体系を持つ
+    Qtネイティブ QPainter 3D CAD メッシュビューポート。
     """
-    def __init__(self, parent_widget=None):
-        super().__init__()
-        self.parent_widget = parent_widget
-        self.setSurfaceType(QSurface.OpenGLSurface)
-        fmt = QSurfaceFormat()
-        fmt.setDepthBufferSize(24)
-        fmt.setSamples(4)
-        self.setFormat(fmt)
-        self.create()
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
 
-        self.ctx = QOpenGLContext()
-        self.ctx.setFormat(fmt)
-        self.ctx.create()
-
-        try:
-            self.libgl = ctypes.CDLL('libGL.so.1')
-            self.gl_ok = True
-        except Exception as e:
-            print("Failed to load libGL:", e)
-            self.gl_ok = False
-
-        # カメラ状態
+        # カメラ状態 (Foam CAM と完全に同一)
         self.azim = -45.0       # 水平方位角 (度, 0~360)
         self.elev = 25.0        # 仰角 (度, -89.5~89.5)
-        self.dist = 800.0       # カメラ距離 (mm)
-        self.target_dist = 800.0
-        self.center = np.array([100.0, 100.0, 0.0])
-        self.initial_center = np.array([100.0, 100.0, 0.0])
+        self.dist = 1200.0      # カメラ距離 (mm)
+        self.target_dist = 1200.0
+        self.pan_x = 0.0        # スクリーンパン X (px)
+        self.pan_y = 0.0        # スクリーンパン Y (px)
+        self.center = np.array([0.0, 0.0, 0.0])  # 注視中心点 (mm)
 
         # 表示フラグ
         self.show_solid = True
@@ -71,44 +55,121 @@ class FinGLWindow(QWindow):
         self.show_main_wing = True
         self.show_spar_line = True
 
+        # メッシュデータ
+        self.fin_mesh = None
+        self.main_mesh = None
+        self.fin_color = QColor(56, 189, 248)  # エレクトリックシアン
+        self.main_color = QColor(71, 85, 105)   # スレートグレー
+        self.style_name = "Fin"
+
+        # 事前抽出エッジ
+        self.fin_edges = None
+        self.main_edges = None
+
         # マウスドラッグ状態
         self._orbit_active = False
         self._pan_active = False
         self._last_mouse_pos = None
 
-        # メッシュデータ
-        self.fin_mesh = None
-        self.main_mesh = None
-        self.fin_color = [0.22, 0.74, 0.97, 1.0]
-
-    def set_data(self, fin_mesh, main_mesh=None, color_rgba=None):
+    def set_data(self, fin_mesh, main_mesh=None, color_rgba=None, style_name="Fin"):
+        """3Dメッシュデータを更新"""
         self.fin_mesh = fin_mesh
         self.main_mesh = main_mesh
+        self.style_name = style_name
         if color_rgba is not None:
-            self.fin_color = [color_rgba[0]/255.0, color_rgba[1]/255.0, color_rgba[2]/255.0, 1.0]
+            self.fin_color = QColor(int(color_rgba[0]), int(color_rgba[1]), int(color_rgba[2]))
 
         if fin_mesh is not None:
-            verts_list = [fin_mesh.vertices]
-            if main_mesh is not None:
-                verts_list.append(main_mesh.vertices)
-            all_v = np.vstack(verts_list)
-            min_b = np.min(all_v, axis=0)
-            max_b = np.max(all_v, axis=0)
-            self.center = (min_b + max_b) * 0.5
-            self.initial_center = self.center.copy()
-            diag = float(np.linalg.norm(max_b - min_b))
-            self.target_dist = max(300.0, diag * 1.5)
+            self.fin_edges = fin_mesh.edges_unique
+        else:
+            self.fin_edges = None
+
+        if main_mesh is not None:
+            self.main_edges = main_mesh.edges_unique
+        else:
+            self.main_edges = None
+
+        if fin_mesh is None:
+            self.update()
+            return
+
+        verts_list = [fin_mesh.vertices]
+        if main_mesh is not None:
+            verts_list.append(main_mesh.vertices)
+        all_v = np.vstack(verts_list)
+
+        min_b = np.min(all_v, axis=0)
+        max_b = np.max(all_v, axis=0)
+        self.center = (min_b + max_b) * 0.5
+
+        diag = float(np.linalg.norm(max_b - min_b))
+        self.target_dist = max(300.0, diag * 1.45)
+        if self.dist == 1200.0 or self.dist < 50.0:
             self.dist = self.target_dist
 
-        self.render_gl()
+        self.update()
 
-    def exposeEvent(self, event):
-        if self.isExposed():
-            self.render_gl()
+    # --- 視点プリセット (Foam CAM と同一) ---
+    def set_isometric_view(self):
+        self.azim = -45.0
+        self.elev = 25.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
 
-    def resizeEvent(self, event):
-        self.render_gl()
+    def set_top_view(self):
+        self.azim = 0.0
+        self.elev = 89.5
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
 
+    def set_front_view(self):
+        self.azim = 0.0
+        self.elev = 0.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    def set_side_view(self):
+        self.azim = 90.0
+        self.elev = 0.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    def fit_to_content(self):
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
+    # --- 表示切替 ---
+    def set_show_solid(self, show: bool):
+        self.show_solid = show
+        self.update()
+
+    def set_show_wireframe(self, show: bool):
+        self.show_wireframe = show
+        self.update()
+
+    def set_show_fin(self, show: bool):
+        self.show_fin = show
+        self.update()
+
+    def set_show_main_wing(self, show: bool):
+        self.show_main_wing = show
+        self.update()
+
+    def set_show_spar_line(self, show: bool):
+        self.show_spar_line = show
+        self.update()
+
+    # --- マウスイベント (Foam CAM と完全に一致) ---
     def mousePressEvent(self, event):
         pos = event.position() if hasattr(event, 'position') else event.pos()
         self._last_mouse_pos = QPointF(pos.x(), pos.y())
@@ -116,8 +177,7 @@ class FinGLWindow(QWindow):
             self._orbit_active = True
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
-        elif event.button() in (Qt.MiddleButton, Qt.RightButton):
-            # 中ボタン (ホイールクリック) または右ボタンドラッグで平行移動
+        elif event.button() in (Qt.RightButton, Qt.MiddleButton):
             self._pan_active = True
             self.setCursor(Qt.SizeAllCursor)
             event.accept()
@@ -134,24 +194,11 @@ class FinGLWindow(QWindow):
                 # ターンテーブル回転 (右ドラッグでモデルが右旋回)
                 self.azim = (self.azim - dx * 0.45) % 360.0
                 self.elev = float(np.clip(self.elev + dy * 0.45, -89.5, 89.5))
-                self.render_gl()
+                self.update()
             elif self._pan_active:
-                # 視点平行移動 (画面平面基準で1:1マウス追従)
-                theta = np.radians(self.azim)
-                phi = np.radians(self.elev)
-                cam_dir = np.array([np.cos(phi)*np.sin(theta), -np.cos(phi)*np.cos(theta), np.sin(phi)])
-                forward = -cam_dir
-                up = np.array([0.0, 0.0, 1.0])
-                if abs(np.dot(forward, up)) > 0.99:
-                    up = np.array([0.0, 1.0, 0.0])
-                right = np.cross(forward, up)
-                right /= np.linalg.norm(right)
-                real_up = np.cross(right, forward)
-
-                visible_h = 2.0 * self.dist * np.tan(np.radians(22.5))
-                scale = visible_h / max(10.0, float(self.height()))
-                self.center -= right * (dx * scale) - real_up * (dy * scale)
-                self.render_gl()
+                self.pan_x += dx
+                self.pan_y += dy
+                self.update()
         self._last_mouse_pos = curr_pos
         super().mouseMoveEvent(event)
 
@@ -160,312 +207,201 @@ class FinGLWindow(QWindow):
             self._orbit_active = False
             self.setCursor(Qt.ArrowCursor)
             event.accept()
-        elif event.button() in (Qt.MiddleButton, Qt.RightButton):
+        elif event.button() in (Qt.RightButton, Qt.MiddleButton):
             self._pan_active = False
             self.setCursor(Qt.ArrowCursor)
             event.accept()
         else:
             super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() in (Qt.LeftButton, Qt.MiddleButton):
+            self.fit_to_content()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
         factor = 0.88 if delta > 0 else 1.14
         self.dist = float(np.clip(self.dist * factor, 30.0, 30000.0))
-        self.render_gl()
+        self.update()
         event.accept()
 
-    def fit_to_content(self):
-        self.dist = self.target_dist
-        self.center = self.initial_center.copy()
-        self.render_gl()
-
-    def mouseDoubleClickEvent(self, event):
-        self.fit_to_content()
-        if event is not None:
-            event.accept()
-
-    def render_gl(self):
-        if not self.isExposed() or not self.gl_ok:
-            return
-        self.ctx.makeCurrent(self)
-        gl = self.libgl
-
-        w, h = self.width(), self.height()
-        if w <= 0 or h <= 0:
-            return
-
-        gl.glViewport(0, 0, w, h)
-        # 背景色: CADダークブルー
-        gl.glClearColor(ctypes.c_float(0.043), ctypes.c_float(0.06), ctypes.c_float(0.10), ctypes.c_float(1.0))
-        gl.glClear(0x00004000 | 0x00000100) # COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT
-        gl.glEnable(0x0B71) # GL_DEPTH_TEST
-        gl.glEnable(0x0BA1) # GL_NORMALIZE
-        gl.glEnable(0x0B50) # GL_LIGHTING
-        gl.glEnable(0x4000) # GL_LIGHT0
-        gl.glLightModeli(0x0B52, 1) # GL_LIGHT_MODEL_TWO_SIDE
-
-        # 平行光源
-        light_pos = (ctypes.c_float * 4)(0.5, -0.7, 1.0, 0.0)
-        gl.glLightfv(0x4000, 0x1203, light_pos)
-        light_diff = (ctypes.c_float * 4)(0.88, 0.88, 0.88, 1.0)
-        gl.glLightfv(0x4000, 0x1201, light_diff)
-        light_amb = (ctypes.c_float * 4)(0.25, 0.25, 0.25, 1.0)
-        gl.glLightfv(0x4000, 0x1200, light_amb)
-
-        # 透視投影行列 (FOV 45°)
-        gl.glMatrixMode(0x1701) # GL_PROJECTION
-        gl.glLoadIdentity()
-        aspect = max(0.01, w / float(h))
-        fov = 45.0
-        f = 1.0 / np.tan(np.radians(fov / 2.0))
-        near = 10.0
-        far = 30000.0
-        proj = np.zeros((4, 4), dtype=np.float64)
-        proj[0, 0] = f / aspect
-        proj[1, 1] = f
-        proj[2, 2] = (far + near) / (near - far)
-        proj[2, 3] = -1.0
-        proj[3, 2] = (2.0 * far * near) / (near - far)
-        gl.glLoadMatrixd(proj.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
-
-        # モデルビュー行列 (LookAt)
-        gl.glMatrixMode(0x1700) # GL_MODELVIEW
-        gl.glLoadIdentity()
+    # --- 3D透視投影 (Foam CAM と完全に一致) ---
+    def _get_camera_basis(self):
         theta = np.radians(self.azim)
         phi = np.radians(self.elev)
-        cam_dir = np.array([np.cos(phi)*np.sin(theta), -np.cos(phi)*np.cos(theta), np.sin(phi)])
-        eye = self.center + cam_dir * self.dist
+        cam_dir = np.array([
+            np.cos(phi) * np.sin(theta),
+            -np.cos(phi) * np.cos(theta),
+            np.sin(phi)
+        ])
+        cam_w = -cam_dir / np.linalg.norm(cam_dir)
+        up_world = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(cam_w, up_world)) > 0.999:
+            up_world = np.array([0.0, 1.0, 0.0])
+        cam_u = np.cross(cam_w, up_world)
+        cam_u /= np.linalg.norm(cam_u)
+        cam_v = np.cross(cam_u, cam_w)
+        return cam_u, cam_v, cam_w
 
-        forward = self.center - eye
-        forward /= np.linalg.norm(forward)
-        up = np.array([0.0, 0.0, 1.0])
-        if abs(np.dot(forward, up)) > 0.99:
-            up = np.array([0.0, 1.0, 0.0])
-        right = np.cross(forward, up)
-        right /= np.linalg.norm(right)
-        real_up = np.cross(right, forward)
+    def _project(self, pts: np.ndarray, width: float, height: float, cam_u, cam_v, cam_w):
+        if pts is None or len(pts) == 0:
+            return np.empty((0, 2)), np.empty(0)
+        d = pts - self.center
+        xc = d @ cam_u
+        yc = d @ cam_v
+        zc = self.dist + d @ cam_w
+        zc = np.maximum(zc, 1.0)
+        f = (height * 0.5) / np.tan(np.radians(22.5))  # FOV 45 deg
+        xs = width * 0.5 + self.pan_x + (xc / zc) * f
+        ys = height * 0.5 + self.pan_y - (yc / zc) * f
+        return np.column_stack([xs, ys]), zc
 
-        m = np.identity(4, dtype=np.float64)
-        m[0, :3] = right
-        m[1, :3] = real_up
-        m[2, :3] = -forward
-        m[0, 3] = -np.dot(right, eye)
-        m[1, 3] = -np.dot(real_up, eye)
-        m[2, 3] = np.dot(forward, eye)
-        m_col = m.T.copy()
-        gl.glLoadMatrixd(m_col.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+    # --- 描画処理 ---
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        self.draw(painter, self.width(), self.height())
 
-        gl.glEnableClientState(0x8074) # GL_VERTEX_ARRAY
-        gl.glEnableClientState(0x8075) # GL_NORMAL_ARRAY
+    def draw(self, painter: QPainter, w: int, h: int):
+        painter.setRenderHint(QPainter.Antialiasing, True)
 
-        # 1. ソリッドメッシュ描画 (Z-buffer + 2面ライティング)
+        # 1. 背景グラデーション (Foam CAM と同一)
+        grad = QLinearGradient(0, 0, 0, h)
+        grad.setColorAt(0.0, QColor(15, 23, 42))   # #0f172a
+        grad.setColorAt(1.0, QColor(3, 7, 18))     # #030712
+        painter.fillRect(0, 0, w, h, grad)
+
+        if self.fin_mesh is None:
+            painter.setPen(QColor(148, 163, 184))
+            painter.setFont(QFont('Sans-serif', 11))
+            painter.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, '3Dモデルが生成されていません\n「3Dプレビュー更新」を押してください')
+            return
+
+        cam_u, cam_v, cam_w = self._get_camera_basis()
+
+        # 平行光源 (右上前方)
+        light_dir = np.array([0.4, -0.6, 0.7])
+        light_dir /= np.linalg.norm(light_dir)
+
+        # メッシュパーツ
+        mesh_parts = []
+        if self.show_main_wing and self.main_mesh is not None:
+            mesh_parts.append((self.main_mesh, np.array([self.main_color.red(), self.main_color.green(), self.main_color.blue()]), 255, self.main_edges))
+        if self.show_fin and self.fin_mesh is not None:
+            mesh_parts.append((self.fin_mesh, np.array([self.fin_color.red(), self.fin_color.green(), self.fin_color.blue()]), 255, self.fin_edges))
+
+        # 2. ソリッドメッシュ描画 (画面空間バックフェイスカリング + 深度ソート)
         if self.show_solid:
-            gl.glEnable(0x8037) # GL_POLYGON_OFFSET_FILL
-            gl.glPolygonOffset(ctypes.c_float(1.0), ctypes.c_float(1.0))
+            for m, base_col, alpha, _ in mesh_parts:
+                v = m.vertices
+                f = m.faces
+                s_pts, zc_all = self._project(v, w, h, cam_u, cam_v, cam_w)
 
-            # フィン
-            if self.show_fin and self.fin_mesh is not None:
-                vf = np.ascontiguousarray(self.fin_mesh.vertices, dtype=np.float64)
-                ff = np.ascontiguousarray(self.fin_mesh.faces, dtype=np.uint32)
-                nf = np.ascontiguousarray(self.fin_mesh.vertex_normals, dtype=np.float64)
-                mat_f = (ctypes.c_float * 4)(*self.fin_color)
-                gl.glMaterialfv(0x0408, 0x1602, mat_f) # GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE
-                gl.glVertexPointer(3, 0x140A, 0, vf.ctypes.data_as(ctypes.c_void_p))
-                gl.glNormalPointer(0x140A, 0, nf.ctypes.data_as(ctypes.c_void_p))
-                gl.glDrawElements(0x0004, len(ff) * 3, 0x1405, ff.ctypes.data_as(ctypes.c_void_p))
+                # 画面空間での正確な法線向きチェック
+                p0 = s_pts[f[:, 0]]
+                p1 = s_pts[f[:, 1]]
+                p2 = s_pts[f[:, 2]]
+                cross2d = (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])
+                front_mask = cross2d < 0
+                valid_idx = np.where(front_mask)[0]
 
-            # 主翼リファレンス
-            if self.show_main_wing and self.main_mesh is not None:
-                vm = np.ascontiguousarray(self.main_mesh.vertices, dtype=np.float64)
-                fm = np.ascontiguousarray(self.main_mesh.faces, dtype=np.uint32)
-                nm = np.ascontiguousarray(self.main_mesh.vertex_normals, dtype=np.float64)
-                mat_m = (ctypes.c_float * 4)(0.38, 0.45, 0.55, 1.0)
-                gl.glMaterialfv(0x0408, 0x1602, mat_m)
-                gl.glVertexPointer(3, 0x140A, 0, vm.ctypes.data_as(ctypes.c_void_p))
-                gl.glNormalPointer(0x140A, 0, nm.ctypes.data_as(ctypes.c_void_p))
-                gl.glDrawElements(0x0004, len(fm) * 3, 0x1405, fm.ctypes.data_as(ctypes.c_void_p))
+                if len(valid_idx) == 0:
+                    continue
 
-            gl.glDisable(0x8037)
+                f_zc = (zc_all[f[valid_idx, 0]] + zc_all[f[valid_idx, 1]] + zc_all[f[valid_idx, 2]]) / 3.0
+                sorted_order = valid_idx[np.argsort(f_zc)[::-1]]
 
-        # 2. ワイヤーフレーム描画 (グリッド線)
+                normals = m.face_normals
+                diffuse = np.maximum(0.25, np.abs(normals @ light_dir))
+
+                for idx in sorted_order:
+                    face = f[idx]
+                    poly = QPolygonF([
+                        QPointF(s_pts[face[0], 0], s_pts[face[0], 1]),
+                        QPointF(s_pts[face[1], 0], s_pts[face[1], 1]),
+                        QPointF(s_pts[face[2], 0], s_pts[face[2], 1])
+                    ])
+                    val = diffuse[idx]
+                    cr = int(base_col[0] * val)
+                    cg = int(base_col[1] * val)
+                    cb = int(base_col[2] * val)
+                    painter.setBrush(QBrush(QColor(cr, cg, cb, alpha)))
+                    painter.setPen(QPen(QColor(cr, cg, cb, alpha), 0.7))
+                    painter.drawPolygon(poly)
+
+        # 3. ワイヤーフレーム描画 (個別トグル)
         if self.show_wireframe:
-            gl.glDisable(0x0B50) # GL_LIGHTING
-            gl.glPolygonMode(0x0408, 0x1B01) # GL_FRONT_AND_BACK, GL_LINE
-            gl.glColor3f(ctypes.c_float(0.55), ctypes.c_float(0.68), ctypes.c_float(0.82))
-            if self.show_fin and self.fin_mesh is not None:
-                vf = np.ascontiguousarray(self.fin_mesh.vertices, dtype=np.float64)
-                ff = np.ascontiguousarray(self.fin_mesh.faces, dtype=np.uint32)
-                gl.glVertexPointer(3, 0x140A, 0, vf.ctypes.data_as(ctypes.c_void_p))
-                gl.glDrawElements(0x0004, len(ff) * 3, 0x1405, ff.ctypes.data_as(ctypes.c_void_p))
-            if self.show_main_wing and self.main_mesh is not None:
-                vm = np.ascontiguousarray(self.main_mesh.vertices, dtype=np.float64)
-                fm = np.ascontiguousarray(self.main_mesh.faces, dtype=np.uint32)
-                gl.glVertexPointer(3, 0x140A, 0, vm.ctypes.data_as(ctypes.c_void_p))
-                gl.glDrawElements(0x0004, len(fm) * 3, 0x1405, fm.ctypes.data_as(ctypes.c_void_p))
-            gl.glPolygonMode(0x0408, 0x1B02) # GL_FRONT_AND_BACK, GL_FILL
-            gl.glEnable(0x0B50)
+            for m, base_col, _, edges in mesh_parts:
+                if edges is None:
+                    continue
+                s_pts, _ = self._project(m.vertices, w, h, cam_u, cam_v, cam_w)
+                p0 = s_pts[edges[:, 0]]
+                p1 = s_pts[edges[:, 1]]
+                lines = [QLineF(p0[i, 0], p0[i, 1], p1[i, 0], p1[i, 1]) for i in range(len(edges))]
+                pen_wire = QPen(QColor(148, 163, 184, 180), 0.9, Qt.SolidLine)
+                painter.setPen(pen_wire)
+                painter.drawLines(lines)
 
-        # 3. スパーライン (Amber色)
+        # 4. スパーライン (Amber色破線)
         if self.show_spar_line and self.fin_mesh is not None and 'spar_line' in self.fin_mesh.metadata:
             spar_pts = self.fin_mesh.metadata['spar_line']
             if spar_pts is not None and len(spar_pts) > 1:
-                gl.glDisable(0x0B50)
-                gl.glColor3f(ctypes.c_float(0.96), ctypes.c_float(0.62), ctypes.c_float(0.04))
-                gl.glLineWidth(ctypes.c_float(2.5))
-                gl.glBegin(0x0001) # GL_LINES
-                for i in range(len(spar_pts) - 1):
-                    p0, p1 = spar_pts[i], spar_pts[i+1]
-                    gl.glVertex3d(ctypes.c_double(p0[0]), ctypes.c_double(p0[1]), ctypes.c_double(p0[2]))
-                    gl.glVertex3d(ctypes.c_double(p1[0]), ctypes.c_double(p1[1]), ctypes.c_double(p1[2]))
-                gl.glEnd()
+                s_spar, _ = self._project(spar_pts, w, h, cam_u, cam_v, cam_w)
+                pen_spar = QPen(QColor(245, 158, 11), 2.5, Qt.DashLine)
+                painter.setPen(pen_spar)
+                for i in range(len(s_spar) - 1):
+                    painter.drawLine(QPointF(s_spar[i, 0], s_spar[i, 1]), QPointF(s_spar[i+1, 0], s_spar[i+1, 1]))
 
-        # 4. XYZ座標軸 (原点)
-        gl.glDisable(0x0B50)
-        gl.glLineWidth(ctypes.c_float(2.0))
-        gl.glBegin(0x0001)
-        # X: 赤
-        gl.glColor3f(ctypes.c_float(0.94), ctypes.c_float(0.27), ctypes.c_float(0.27))
-        gl.glVertex3d(ctypes.c_double(0.0), ctypes.c_double(0.0), ctypes.c_double(0.0))
-        gl.glVertex3d(ctypes.c_double(50.0), ctypes.c_double(0.0), ctypes.c_double(0.0))
-        # Y: 緑
-        gl.glColor3f(ctypes.c_float(0.13), ctypes.c_float(0.77), ctypes.c_float(0.37))
-        gl.glVertex3d(ctypes.c_double(0.0), ctypes.c_double(0.0), ctypes.c_double(0.0))
-        gl.glVertex3d(ctypes.c_double(0.0), ctypes.c_double(50.0), ctypes.c_double(0.0))
-        # Z: 青
-        gl.glColor3f(ctypes.c_float(0.23), ctypes.c_float(0.51), ctypes.c_float(0.96))
-        gl.glVertex3d(ctypes.c_double(0.0), ctypes.c_double(0.0), ctypes.c_double(0.0))
-        gl.glVertex3d(ctypes.c_double(0.0), ctypes.c_double(0.0), ctypes.c_double(50.0))
-        gl.glEnd()
+        # 5. 左下 3D 座標軸インジケーター (XYZ Triad) - Foam CAM と同一
+        triad_cx, triad_cy = 65.0, h - 65.0
+        triad_len = 38.0
+        axes_world = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        colors = [QColor(239, 68, 68), QColor(34, 197, 94), QColor(56, 189, 248)]
+        labels = ['X (Chord)', 'Y (Span)', 'Z (Up)']
 
-        gl.glDisableClientState(0x8075)
-        gl.glDisableClientState(0x8074)
+        for ax, col, lbl in zip(axes_world, colors, labels):
+            x2d = triad_cx + triad_len * np.dot(ax, cam_u)
+            y2d = triad_cy - triad_len * np.dot(ax, cam_v)
+            painter.setPen(QPen(col, 2.0))
+            painter.drawLine(QPointF(triad_cx, triad_cy), QPointF(x2d, y2d))
+            painter.setFont(QFont('Monospace', 8, QFont.Bold))
+            painter.drawText(QPointF(x2d + 3, y2d + 3), lbl)
 
-        self.ctx.swapBuffers(self)
-        if self.parent_widget is not None and hasattr(self.parent_widget, 'update_hud'):
-            self.parent_widget.update_hud()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(255, 255, 255, 220)))
+        painter.drawEllipse(QPointF(triad_cx, triad_cy), 2.5, 2.5)
 
+        # 6. 左上 凡例 & スペック表示 (HUD Card) - Foam CAM と同一
+        card_w, card_h = 240, 72
+        painter.setBrush(QBrush(QColor(15, 23, 42, 210)))
+        painter.setPen(QPen(QColor(51, 65, 85, 180), 1.0))
+        painter.drawRoundedRect(QRectF(12, 12, card_w, card_h), 6, 6)
 
-class FinCAD3DWidget(QWidget):
-    """
-    3D CAD メッシュビューポートコンテナ。
-    OpenGL ウィンドウコンテナと操作 HUD を統合。
-    """
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        painter.setFont(QFont('Sans-serif', 9, QFont.Bold))
+        painter.setPen(QColor(226, 232, 240))
+        painter.drawText(24, 30, f"Style: {self.style_name}")
 
-        # モデル情報ヘッダー
-        self.info_label = QLabel("3D モデル未生成")
-        self.info_label.setStyleSheet("background-color: #0b0f19; color: #38bdf8; font-weight: bold; font-size: 11px; padding: 4px 10px; border-bottom: 1px solid #1e293b;")
-        layout.addWidget(self.info_label)
-
-        # OpenGL 3D ウィンドウ
-        self.gl_win = FinGLWindow(parent_widget=self)
-        self.container = QWidget.createWindowContainer(self.gl_win, self)
-        self.container.setFocusPolicy(Qt.StrongFocus)
-        layout.addWidget(self.container, stretch=1)
-
-        # 操作ヒントフッター
-        self.hud_label = QLabel("【操作】左ドラッグ: 視点回転 | 中ボタンドラッグ: 平行移動 | ホイール: ズーム | ダブルクリック: 全体フィット")
-        self.hud_label.setStyleSheet("background-color: #0b0f19; color: #94a3b8; font-size: 11px; padding: 4px 10px; border-top: 1px solid #1e293b;")
-        layout.addWidget(self.hud_label)
-
-    def set_data(self, fin_mesh, main_mesh=None, color_rgba=None, style_name="Fin"):
-        self.gl_win.set_data(fin_mesh, main_mesh, color_rgba)
-        if fin_mesh is not None:
-            v_fin = fin_mesh.vertices
+        painter.setFont(QFont('Sans-serif', 8))
+        painter.setPen(QColor(148, 163, 184))
+        if self.fin_mesh is not None:
+            v_fin = self.fin_mesh.vertices
             span_val = v_fin[:, 1].max() - v_fin[:, 1].min()
             chord_val = v_fin[:, 0].max() - v_fin[:, 0].min()
             height_val = v_fin[:, 2].max() - v_fin[:, 2].min()
-            self.info_label.setText(
-                f"Style: {style_name} | Span (Y): {span_val:.1f} mm | Height (Z): {height_val:.1f} mm | Max Chord: {chord_val:.1f} mm"
-            )
-        else:
-            self.info_label.setText("3D モデル未生成")
-        self.update_hud()
+            painter.drawText(24, 48, f"Span (Y): {span_val:.1f} mm | Height (Z): {height_val:.1f} mm")
+            painter.drawText(24, 66, f"Root/Max Chord: {chord_val:.1f} mm")
 
-    def update_hud(self):
-        zoom_pct = int((self.gl_win.target_dist / max(1.0, self.gl_win.dist)) * 100)
-        self.hud_label.setText(
-            f"方位角: {self.gl_win.azim:.0f}° | 仰角: {self.gl_win.elev:.0f}° | ズーム: {zoom_pct}% | "
-            "左ドラッグ: 回転 | 中ボタンドラッグ: 平行移動 | ホイール: ズーム | ダブルクリック: 全体フィット"
-        )
+        # 7. 右下 操作ヒント & カメラステータス - Foam CAM と同一
+        zoom_pct = int((self.target_dist / max(1.0, self.dist)) * 100)
+        hud_info = f"Azim: {self.azim:.0f}° | Elev: {self.elev:.0f}° | Zoom: {zoom_pct}%"
+        painter.setFont(QFont('Monospace', 8))
+        painter.setPen(QColor(148, 163, 184))
+        painter.drawText(QRectF(w - 280, h - 35, 268, 16), Qt.AlignRight, hud_info)
+        painter.setFont(QFont('Sans-serif', 8))
+        painter.drawText(QRectF(w - 390, h - 20, 378, 16), Qt.AlignRight, "左ドラッグ: 回転 | 中ボタンドラッグ: 移動 | ホイール: ズーム")
 
-    def set_isometric_view(self):
-        self.gl_win.azim = -45.0
-        self.gl_win.elev = 25.0
-        self.gl_win.dist = self.gl_win.target_dist
-        self.gl_win.center = self.gl_win.initial_center.copy()
-        self.gl_win.render_gl()
-
-    def set_top_view(self):
-        self.gl_win.azim = 0.0
-        self.gl_win.elev = 89.5
-        self.gl_win.dist = self.gl_win.target_dist
-        self.gl_win.center = self.gl_win.initial_center.copy()
-        self.gl_win.render_gl()
-
-    def set_front_view(self):
-        self.gl_win.azim = 0.0
-        self.gl_win.elev = 0.0
-        self.gl_win.dist = self.gl_win.target_dist
-        self.gl_win.center = self.gl_win.initial_center.copy()
-        self.gl_win.render_gl()
-
-    def set_side_view(self):
-        self.gl_win.azim = 90.0
-        self.gl_win.elev = 0.0
-        self.gl_win.dist = self.gl_win.target_dist
-        self.gl_win.center = self.gl_win.initial_center.copy()
-        self.gl_win.render_gl()
-
-    def fit_to_content(self):
-        self.gl_win.fit_to_content()
-
-    def set_show_solid(self, val: bool):
-        self.gl_win.show_solid = val
-        self.gl_win.render_gl()
-
-    def set_show_wireframe(self, val: bool):
-        self.gl_win.show_wireframe = val
-        self.gl_win.render_gl()
-
-    def set_show_fin(self, val: bool):
-        self.gl_win.show_fin = val
-        self.gl_win.render_gl()
-
-    def set_show_main_wing(self, val: bool):
-        self.gl_win.show_main_wing = val
-        self.gl_win.render_gl()
-
-    def set_show_spar_line(self, val: bool):
-        self.gl_win.show_spar_line = val
-        self.gl_win.render_gl()
-
-    @property
-    def show_solid(self):
-        return self.gl_win.show_solid
-
-    @property
-    def show_wireframe(self):
-        return self.gl_win.show_wireframe
-
-    @property
-    def show_fin(self):
-        return self.gl_win.show_fin
-
-    @property
-    def show_main_wing(self):
-        return self.gl_win.show_main_wing
-
-    @property
-    def show_spar_line(self):
-        return self.gl_win.show_spar_line
-
-
-from core.fin_engine import WingtipFinEngine
 
 
 class PySideWingtipFinWindow(QMainWindow):
