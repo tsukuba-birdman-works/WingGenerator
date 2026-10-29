@@ -2,6 +2,7 @@
 """
 PySide6 (Qt6) によるフォームカッターCAM (Foam Cutter CAM)
 4軸 / 2軸 熱線フォームカッター 軌道計算 & Gコード生成
+ネイティブ QGraphicsView ハードウェア支援 2D CAD ベクタービューポート搭載
 スタンドアロンデスクトップ実行対応
 """
 
@@ -11,15 +12,18 @@ import json
 import numpy as np
 
 try:
-    from PySide6.QtCore import Qt, QPointF
+    from PySide6.QtCore import Qt, QPointF, QPoint, QRectF, QTimer
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QFormLayout, QLabel, QLineEdit, QDoubleSpinBox, QComboBox,
         QCheckBox, QRadioButton, QButtonGroup, QSlider, QPushButton,
         QGroupBox, QScrollArea, QFileDialog, QMessageBox, QSplitter,
-        QFrame, QTabWidget
+        QFrame, QTabWidget, QGraphicsView, QGraphicsScene, QGraphicsItem,
+        QGraphicsPathItem, QGraphicsLineItem
     )
-    from PySide6.QtGui import QFont, QColor
+    from PySide6.QtGui import (
+        QFont, QColor, QPainter, QPen, QBrush, QPainterPath, QPolygonF
+    )
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
     from matplotlib.figure import Figure
     PYSIDE6_AVAILABLE = True
@@ -27,6 +31,398 @@ except ImportError:
     PYSIDE6_AVAILABLE = False
 
 from core.foam_engine import FoamCutterEngine
+
+
+def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False) -> QPainterPath:
+    """NumPy (N, 2) 座標配列を QPainterPath に変換 (サブミリ秒で高速変換)"""
+    path = QPainterPath()
+    if pts is None or len(pts) == 0:
+        return path
+    path.moveTo(float(pts[0, 0]), float(pts[0, 1]))
+    for i in range(1, len(pts)):
+        path.lineTo(float(pts[i, 0]), float(pts[i, 1]))
+    if is_closed:
+        path.closeSubpath()
+    return path
+
+
+class DirectionArrowItem(QGraphicsItem):
+    """進行方向を示すコスメティック矢印 (ズーム倍率に依存せず一定ピクセルサイズを維持)"""
+    def __init__(self, x: float = 0.0, y: float = 0.0, angle_deg: float = 0.0):
+        super().__init__()
+        self.setPos(x, y)
+        self.setRotation(angle_deg)
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setZValue(60)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-14, -14, 28, 28)
+
+    def paint(self, painter: QPainter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(QPen(QColor(255, 255, 255, 220), 1.2))
+        painter.setBrush(QBrush(QColor(239, 68, 68)))
+        poly = QPolygonF([
+            QPointF(9.0, 0.0),
+            QPointF(-6.0, -5.5),
+            QPointF(-2.5, 0.0),
+            QPointF(-6.0, 5.5)
+        ])
+        painter.drawPolygon(poly)
+
+
+class StartPointMarkerItem(QGraphicsItem):
+    """切削開始点 (赤丸バッジ)"""
+    def __init__(self, x: float = 0.0, y: float = 0.0):
+        super().__init__()
+        self.setPos(x, y)
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setZValue(90)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-10, -10, 20, 20)
+
+    def paint(self, painter: QPainter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(QBrush(QColor(239, 68, 68)))
+        painter.setPen(QPen(QColor(255, 255, 255), 2.0))
+        painter.drawEllipse(-5.0, -5.0, 10.0, 10.0)
+        # 中心白点
+        painter.setBrush(QBrush(QColor(255, 255, 255)))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(-1.5, -1.5, 3.0, 3.0)
+
+
+class EntryHandleItem(QGraphicsItem):
+    """
+    ドラッグ可能な熱線エントリー点 (Entry/Exit Point) ハンドル。
+    緑のリングと十字クロス。ドラッグ時にアプローチ線と座標スピンボックスを即座に更新。
+    """
+    def __init__(self, x: float = 0.0, y: float = 0.0, on_moved=None):
+        super().__init__()
+        self.setPos(x, y)
+        self.on_moved = on_moved
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setZValue(100)
+        self._dragging = False
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-16, -16, 32, 32)
+
+    def paint(self, painter: QPainter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # 外側の半透明リング
+        painter.setBrush(QBrush(QColor(34, 197, 94, 60)))
+        painter.setPen(QPen(QColor(34, 197, 94, 230), 2.0))
+        painter.drawEllipse(-11.0, -11.0, 22.0, 22.0)
+        # 十字クロス
+        painter.setPen(QPen(QColor(255, 255, 255), 2.5))
+        painter.drawLine(-7.0, -7.0, 7.0, 7.0)
+        painter.drawLine(-7.0, 7.0, 7.0, -7.0)
+        # 中心ドット
+        painter.setBrush(QBrush(QColor(34, 197, 94)))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(-2.5, -2.5, 5.0, 5.0)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            scene_pos = event.scenePos()
+            self.setPos(scene_pos)
+            if self.on_moved:
+                self.on_moved(scene_pos.x(), scene_pos.y())
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = False
+            self.setCursor(Qt.PointingHandCursor)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+
+class FoamCADGraphicsView(QGraphicsView):
+    """
+    熱線カッターCAM専用 2D CAD ベクターグラフィックスビュー
+    - 高速ネイティブ 2D ベクターレンダリング (60+ FPS)
+    - スムーズなパン & ズーム (ホイール / 右ボタンドラッグ / 中ボタンドラッグ)
+    - デカルト座標系 (+X: 右, +Y: 上)
+    - 動的目盛り付き CAD グリッド & 原点クロスヘア
+    - リアルタイム座標 & ズーム HUD
+    - フローティング凡例オーバーレイ
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cad_scene = QGraphicsScene(self)
+        self.cad_scene.setSceneRect(-50000, -50000, 100000, 100000)
+        self.setScene(self.cad_scene)
+
+        self.setRenderHint(QPainter.Antialiasing, True)
+        self.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+
+        # デカルト座標系: +Y を上向きにする
+        self.scale(1.0, -1.0)
+
+        # パン状態
+        self._pan_active = False
+        self._pan_start_pos = QPoint()
+        self.has_user_transformed = False
+
+        # マウストラッキングを有効にして座標をリアルタイム表示
+        self.setMouseTracking(True)
+        self._last_cursor_scene = QPointF(0.0, 0.0)
+
+        # --- HUD オーバーレイ (左下) ---
+        self.hud_label = QLabel(self)
+        self.hud_label.setStyleSheet(
+            "QLabel {"
+            "  background-color: rgba(20, 24, 30, 220);"
+            "  color: #94a3b8;"
+            "  border: 1px solid #334155;"
+            "  border-radius: 5px;"
+            "  padding: 4px 10px;"
+            "  font-family: monospace;"
+            "  font-size: 11px;"
+            "}"
+        )
+        self.hud_label.setText("X: +0.0 mm | Y: +0.0 mm | Zoom: 100%")
+        self.hud_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.hud_label.show()
+
+        # --- 凡例オーバーレイ (右上) ---
+        self.legend_frame = QFrame(self)
+        self.legend_frame.setStyleSheet(
+            "QFrame {"
+            "  background-color: rgba(20, 24, 30, 230);"
+            "  border: 1px solid #334155;"
+            "  border-radius: 6px;"
+            "  padding: 6px 10px;"
+            "}"
+            "QLabel {"
+            "  font-size: 11px;"
+            "  background: transparent;"
+            "  border: none;"
+            "}"
+        )
+        self.legend_frame.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        fl_leg = QVBoxLayout(self.legend_frame)
+        fl_leg.setContentsMargins(6, 4, 6, 4)
+        fl_leg.setSpacing(3)
+
+        self.lbl_legend_title = QLabel("<b>Left Tower (XY)</b>", self.legend_frame)
+        self.lbl_legend_title.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
+        fl_leg.addWidget(self.lbl_legend_title)
+
+        self.lbl_legend_traj = QLabel("― マシン軌道 (Machine Trajectory)", self.legend_frame)
+        self.lbl_legend_traj.setStyleSheet("color: #22c55e;")
+        fl_leg.addWidget(self.lbl_legend_traj)
+
+        self.lbl_legend_foam = QLabel("┄ 切り出し形状 (Foam Profile)", self.legend_frame)
+        self.lbl_legend_foam.setStyleSheet("color: #38bdf8;")
+        fl_leg.addWidget(self.lbl_legend_foam)
+
+        self.lbl_legend_lead = QLabel("┄ アプローチパス (Lead In)", self.legend_frame)
+        self.lbl_legend_lead.setStyleSheet("color: #f97316;")
+        fl_leg.addWidget(self.lbl_legend_lead)
+
+        self.lbl_legend_start = QLabel("● 切削開始点 (Cut Start)", self.legend_frame)
+        self.lbl_legend_start.setStyleSheet("color: #ef4444;")
+        fl_leg.addWidget(self.lbl_legend_start)
+
+        self.lbl_legend_entry = QLabel("✕ エントリー点 (ドラッグ移動可)", self.legend_frame)
+        self.lbl_legend_entry.setStyleSheet("color: #4ade80;")
+        fl_leg.addWidget(self.lbl_legend_entry)
+
+        self.legend_frame.show()
+
+    def set_legend_info(self, tower_name: str, ax_h: str, ax_v: str, is_simplified: bool = False,
+                        traj_color: str = "#22c55e", foam_color: str = "#38bdf8"):
+        """凡例のタイトルと色を動的に更新"""
+        suffix = " [2-DOF]" if is_simplified else ""
+        self.lbl_legend_title.setText(f"<b>{tower_name} ({ax_h}{ax_v}){suffix}</b>")
+        self.lbl_legend_title.setStyleSheet(f"color: {foam_color}; font-weight: bold; font-size: 12px;")
+        self.lbl_legend_traj.setStyleSheet(f"color: {traj_color};")
+        self.lbl_legend_foam.setStyleSheet(f"color: {foam_color};")
+        self._position_overlays()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_overlays()
+
+    def _position_overlays(self):
+        """HUDと凡例をビューの四隅に自動配置"""
+        self.hud_label.adjustSize()
+        self.hud_label.move(12, self.height() - self.hud_label.height() - 12)
+        self.legend_frame.adjustSize()
+        self.legend_frame.move(self.width() - self.legend_frame.width() - 14, 12)
+
+    def drawBackground(self, painter: QPainter, rect: QRectF):
+        # 背景色 (ダークCAD)
+        painter.fillRect(rect, QColor(24, 26, 31))
+
+        x_start = min(rect.left(), rect.right())
+        x_end = max(rect.left(), rect.right())
+        y_start = min(rect.top(), rect.bottom())
+        y_end = max(rect.top(), rect.bottom())
+
+        w = x_end - x_start
+        h = y_end - y_start
+        span = max(w, h, 1.0)
+
+        # 動的グリッド間隔 (1, 2, 5, 10, 20, 50, 100...)
+        raw_step = span / 15.0
+        order = 10 ** np.floor(np.log10(max(raw_step, 1e-4)))
+        fraction = raw_step / order
+        if fraction < 1.5:
+            major_step = order
+        elif fraction < 3.5:
+            major_step = order * 2.0
+        elif fraction < 7.5:
+            major_step = order * 5.0
+        else:
+            major_step = order * 10.0
+        minor_step = major_step / 5.0
+
+        # マイナーグリッド (破線)
+        pen_minor = QPen(QColor(36, 42, 50), 1.0, Qt.DotLine)
+        pen_minor.setCosmetic(True)
+        painter.setPen(pen_minor)
+
+        x = np.floor(x_start / minor_step) * minor_step
+        while x <= x_end:
+            painter.drawLine(QPointF(x, y_start), QPointF(x, y_end))
+            x += minor_step
+
+        y = np.floor(y_start / minor_step) * minor_step
+        while y <= y_end:
+            painter.drawLine(QPointF(x_start, y), QPointF(x_end, y))
+            y += minor_step
+
+        # メジャーグリッド (実線)
+        pen_major = QPen(QColor(48, 56, 68), 1.0, Qt.SolidLine)
+        pen_major.setCosmetic(True)
+        painter.setPen(pen_major)
+
+        x = np.floor(x_start / major_step) * major_step
+        while x <= x_end:
+            painter.drawLine(QPointF(x, y_start), QPointF(x_end, y))
+            x += major_step
+
+        y = np.floor(y_start / major_step) * major_step
+        while y <= y_end:
+            painter.drawLine(QPointF(x_start, y), QPointF(x_end, y))
+            y += major_step
+
+        # 原点軸 (X=0: 赤, Y=0: 緑)
+        pen_origin_x = QPen(QColor(239, 68, 68, 190), 1.5)
+        pen_origin_x.setCosmetic(True)
+        painter.setPen(pen_origin_x)
+        painter.drawLine(QPointF(x_start, 0.0), QPointF(x_end, 0.0))
+
+        pen_origin_y = QPen(QColor(34, 197, 94, 190), 1.5)
+        pen_origin_y.setCosmetic(True)
+        painter.setPen(pen_origin_y)
+        painter.drawLine(QPointF(0.0, y_start), QPointF(0.0, y_end))
+
+    def wheelEvent(self, event):
+        zoom_in_factor = 1.18
+        zoom_out_factor = 1.0 / zoom_in_factor
+        factor = zoom_in_factor if event.angleDelta().y() > 0 else zoom_out_factor
+
+        self.scale(factor, factor)
+        self.has_user_transformed = True
+        self._update_hud()
+
+    def mousePressEvent(self, event):
+        if event.button() in (Qt.MiddleButton, Qt.RightButton):
+            self._pan_active = True
+            self._pan_start_pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+        if getattr(self, '_pan_active', False):
+            delta = pos - self._pan_start_pos
+            self._pan_start_pos = pos
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            self.has_user_transformed = True
+            event.accept()
+            self._update_hud()
+            return
+
+        super().mouseMoveEvent(event)
+        self._last_cursor_scene = self.mapToScene(pos)
+        self._update_hud()
+
+    def mouseReleaseEvent(self, event):
+        if getattr(self, '_pan_active', False) and event.button() in (Qt.MiddleButton, Qt.RightButton):
+            self._pan_active = False
+            self.setCursor(Qt.ArrowCursor)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.fit_to_content()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def fit_to_content(self, items_rect: QRectF = None):
+        """アイテム全体が収まるようにビューをセンタリング & ズーム調整"""
+        if items_rect is None or items_rect.isEmpty():
+            items_rect = self.cad_scene.itemsBoundingRect()
+
+        if items_rect.isEmpty() or items_rect.width() <= 0 or items_rect.height() <= 0:
+            return
+
+        vw = max(20, self.viewport().width())
+        vh = max(20, self.viewport().height())
+        scale_x = vw / items_rect.width()
+        scale_y = vh / items_rect.height()
+        s = min(scale_x, scale_y) * 0.82
+
+        self.resetTransform()
+        self.scale(s, -s)
+        self.centerOn(items_rect.center())
+        self._update_hud()
+
+    def zoom_in(self):
+        self.scale(1.25, 1.25)
+        self.has_user_transformed = True
+        self._update_hud()
+
+    def zoom_out(self):
+        self.scale(1.0 / 1.25, 1.0 / 1.25)
+        self.has_user_transformed = True
+        self._update_hud()
+
+    def _update_hud(self):
+        zoom_pct = int(abs(self.transform().m11()) * 100)
+        x_mm = self._last_cursor_scene.x()
+        y_mm = self._last_cursor_scene.y()
+        self.hud_label.setText(f"X: {x_mm:+7.1f} mm | Y: {y_mm:+7.1f} mm | Zoom: {zoom_pct}%")
+        self._position_overlays()
 
 
 class PySideFoamCutterWindow(QMainWindow):
@@ -38,8 +434,8 @@ class PySideFoamCutterWindow(QMainWindow):
                  custom_plank_path=None, simplify_te=None, center_file=None,
                  orig_root_file=None, orig_tip_file=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("WingGenerator - 4-Axis Foam Cutter CAM (PySide6)")
-        self.resize(1340, 880)
+        self.setWindowTitle("WingGenerator - 4-Axis Foam Cutter CAM (PySide6 CAD)")
+        self.resize(1360, 890)
         self.setMinimumSize(1100, 750)
 
         self.engine = FoamCutterEngine()
@@ -58,12 +454,10 @@ class PySideFoamCutterWindow(QMainWindow):
 
         # ビュー状態
         self.view_axis = "LEFT"  # "LEFT" or "RIGHT"
-        self.dragging_entry = False
-        self.user_zoomed = False
-        self.saved_view_limits = None
-        self._pan_start = None
-        self._pan_xlim = None
-        self._pan_ylim = None
+
+        # QGraphicsItem 参照
+        self.lead_in_line = None
+        self.entry_handle = None
 
         # 初期値
         self.init_root_file = root_file if root_file else ""
@@ -92,6 +486,12 @@ class PySideFoamCutterWindow(QMainWindow):
         main_layout = QHBoxLayout(central_widget)
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(10)
+
+        # デバウンス用タイマー (連続スピンボックス入力時のCPU負荷軽減)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)  # 120ms
+        self._preview_timer.timeout.connect(self.update_preview)
 
         splitter = QSplitter(Qt.Horizontal)
         main_layout.addWidget(splitter)
@@ -162,7 +562,7 @@ class PySideFoamCutterWindow(QMainWindow):
         self.sb_kerf.setDecimals(2)
         self.sb_kerf.setSingleStep(0.1)
         self.sb_kerf.setValue(self.init_cut_kerf)
-        self.sb_kerf.valueChanged.connect(self.update_preview)
+        self.sb_kerf.valueChanged.connect(self.schedule_preview_update)
         fl_mach.addRow("Kerf / 溶け幅 (mm):", self.sb_kerf)
 
         self.sb_wire_dist = QDoubleSpinBox()
@@ -170,7 +570,7 @@ class PySideFoamCutterWindow(QMainWindow):
         self.sb_wire_dist.setDecimals(1)
         self.sb_wire_dist.setSingleStep(50.0)
         self.sb_wire_dist.setValue(self.init_wire_dist)
-        self.sb_wire_dist.valueChanged.connect(self.update_preview)
+        self.sb_wire_dist.valueChanged.connect(self.schedule_preview_update)
         fl_mach.addRow("電熱線タワー距離 (mm):", self.sb_wire_dist)
 
         self.sb_block_w = QDoubleSpinBox()
@@ -178,7 +578,7 @@ class PySideFoamCutterWindow(QMainWindow):
         self.sb_block_w.setDecimals(1)
         self.sb_block_w.setSingleStep(50.0)
         self.sb_block_w.setValue(self.init_block_width)
-        self.sb_block_w.valueChanged.connect(self.update_preview)
+        self.sb_block_w.valueChanged.connect(self.schedule_preview_update)
         fl_mach.addRow("材料ブロック幅 (mm):", self.sb_block_w)
 
         self.sb_feed = QDoubleSpinBox()
@@ -194,13 +594,13 @@ class PySideFoamCutterWindow(QMainWindow):
         self.sb_ox.setRange(-2000.0, 2000.0)
         self.sb_ox.setDecimals(1)
         self.sb_ox.setValue(self.init_offset_x)
-        self.sb_ox.valueChanged.connect(self.update_preview)
+        self.sb_ox.valueChanged.connect(self.schedule_preview_update)
 
         self.sb_oy = QDoubleSpinBox()
         self.sb_oy.setRange(-2000.0, 2000.0)
         self.sb_oy.setDecimals(1)
         self.sb_oy.setValue(self.init_offset_y)
-        self.sb_oy.valueChanged.connect(self.update_preview)
+        self.sb_oy.valueChanged.connect(self.schedule_preview_update)
 
         h_off.addWidget(QLabel("X:"))
         h_off.addWidget(self.sb_ox)
@@ -214,13 +614,13 @@ class PySideFoamCutterWindow(QMainWindow):
         self.sb_ex.setRange(-2000.0, 2000.0)
         self.sb_ex.setDecimals(1)
         self.sb_ex.setValue(self.init_entry_x)
-        self.sb_ex.valueChanged.connect(self.draw_plot)
+        self.sb_ex.valueChanged.connect(self._on_entry_spinbox_changed)
 
         self.sb_ey = QDoubleSpinBox()
         self.sb_ey.setRange(-2000.0, 2000.0)
         self.sb_ey.setDecimals(1)
         self.sb_ey.setValue(self.init_entry_y)
-        self.sb_ey.valueChanged.connect(self.draw_plot)
+        self.sb_ey.valueChanged.connect(self._on_entry_spinbox_changed)
 
         h_entry.addWidget(QLabel("X:"))
         h_entry.addWidget(self.sb_ex)
@@ -242,7 +642,7 @@ class PySideFoamCutterWindow(QMainWindow):
 
         # リバース
         self.chk_reverse = QCheckBox("切削方向反転 (Reverse Direction)")
-        self.chk_reverse.toggled.connect(self.update_preview)
+        self.chk_reverse.toggled.connect(self.schedule_preview_update)
         fl_mach.addRow("", self.chk_reverse)
 
         # 回転角度 & 最適化
@@ -252,7 +652,7 @@ class PySideFoamCutterWindow(QMainWindow):
         self.sb_rot.setDecimals(1)
         self.sb_rot.setSingleStep(0.5)
         self.sb_rot.setValue(0.0)
-        self.sb_rot.valueChanged.connect(self.update_preview)
+        self.sb_rot.valueChanged.connect(self.schedule_preview_update)
         btn_opt_rot = QPushButton("自動最適化")
         btn_opt_rot.clicked.connect(self.optimize_rotation)
         h_rot.addWidget(self.sb_rot)
@@ -261,7 +661,7 @@ class PySideFoamCutterWindow(QMainWindow):
 
         # スムージング
         self.chk_smooth = QCheckBox("カーブスムージング (Smooth Curves)")
-        self.chk_smooth.toggled.connect(self.update_preview)
+        self.chk_smooth.toggled.connect(self.schedule_preview_update)
         fl_mach.addRow("", self.chk_smooth)
 
         # プランク専用パス & 後縁材簡略化
@@ -273,7 +673,7 @@ class PySideFoamCutterWindow(QMainWindow):
         self.chk_custom_plank.setChecked(init_custom)
         if is_te:
             self.chk_custom_plank.setEnabled(False)
-        self.chk_custom_plank.toggled.connect(self.update_preview)
+        self.chk_custom_plank.toggled.connect(self.schedule_preview_update)
         fl_mach.addRow("", self.chk_custom_plank)
 
         self.chk_simplify_te = QCheckBox("Simplify TE (2-DOF) / 後縁材簡略化")
@@ -298,6 +698,7 @@ class PySideFoamCutterWindow(QMainWindow):
         self.txt_ax_rv = QLineEdit("Z"); self.txt_ax_rv.setFixedWidth(28)
         for w in [self.txt_ax_lh, self.txt_ax_lv, self.txt_ax_rh, self.txt_ax_rv]:
             w.textChanged.connect(self.draw_plot)
+
         h_axes.addWidget(QLabel("Lh:")); h_axes.addWidget(self.txt_ax_lh)
         h_axes.addWidget(QLabel("Lv:")); h_axes.addWidget(self.txt_ax_lv)
         h_axes.addWidget(QLabel("Rh:")); h_axes.addWidget(self.txt_ax_rh)
@@ -327,7 +728,7 @@ class PySideFoamCutterWindow(QMainWindow):
             self.rb_left.setChecked(True)
         else:
             self.rb_right.setChecked(True)
-        self.rb_right.toggled.connect(self.update_preview)
+        self.rb_right.toggled.connect(self.schedule_preview_update)
         h_wing.addWidget(self.rb_right)
         h_wing.addWidget(self.rb_left)
         fl_gc.addRow("翼種別:", h_wing)
@@ -382,18 +783,33 @@ class PySideFoamCutterWindow(QMainWindow):
         top_bar.addSpacing(15)
         top_bar.addWidget(QLabel("| ズーム:"))
 
-        btn_zin = QPushButton("＋"); btn_zin.setFixedWidth(30)
+        btn_zin = QPushButton("＋")
+        btn_zin.setFixedWidth(30)
+        btn_zin.setToolTip("ズームイン")
         btn_zin.clicked.connect(self.zoom_in)
-        btn_zout = QPushButton("－"); btn_zout.setFixedWidth(30)
+
+        btn_zout = QPushButton("－")
+        btn_zout.setFixedWidth(30)
+        btn_zout.setToolTip("ズームアウト")
         btn_zout.clicked.connect(self.zoom_out)
-        btn_zrst = QPushButton("リセット"); btn_zrst.setFixedWidth(65)
+
+        btn_zfit = QPushButton("全体表示")
+        btn_zfit.setFixedWidth(75)
+        btn_zfit.setToolTip("全体が収まるように自動調整 (ダブルクリックでも可)")
+        btn_zfit.clicked.connect(self.fit_view)
+
+        btn_zrst = QPushButton("リセット")
+        btn_zrst.setFixedWidth(65)
+        btn_zrst.setToolTip("初期ズームと位置にリセット")
         btn_zrst.clicked.connect(self.reset_view)
+
         top_bar.addWidget(btn_zin)
         top_bar.addWidget(btn_zout)
+        top_bar.addWidget(btn_zfit)
         top_bar.addWidget(btn_zrst)
 
-        lbl_hint = QLabel("(ホイール: ズーム / 右ボタンドラッグ: パン / 緑X印ドラッグ: Entry移動)")
-        lbl_hint.setStyleSheet("color: #718096; font-size: 11px;")
+        lbl_hint = QLabel("【操作】ホイール: ズーム / 右・中ボタンドラッグ: パン / ダブルクリック: 全体表示 / 緑Xドラッグ: Entry移動")
+        lbl_hint.setStyleSheet("color: #64748b; font-size: 11px;")
         top_bar.addWidget(lbl_hint)
         top_bar.addStretch()
 
@@ -402,23 +818,15 @@ class PySideFoamCutterWindow(QMainWindow):
         # タブウィジェット (2D & 3D)
         self.view_tabs = QTabWidget()
 
-        # タブ1: 2D プレビュー
+        # タブ1: 2D CAD ベクタービューポート (QGraphicsView)
         tab_2d = QWidget()
         layout_2d = QVBoxLayout(tab_2d)
         layout_2d.setContentsMargins(0, 0, 0, 0)
 
-        self.fig_2d = Figure(figsize=(6, 6), dpi=100)
-        self.ax_2d = self.fig_2d.add_subplot(111)
-        self.canvas_2d = FigureCanvasQTAgg(self.fig_2d)
-        layout_2d.addWidget(self.canvas_2d)
+        self.cad_view = FoamCADGraphicsView(self)
+        layout_2d.addWidget(self.cad_view)
 
-        # Matplotlib イベント接続
-        self.canvas_2d.mpl_connect('scroll_event', self.on_mouse_scroll)
-        self.canvas_2d.mpl_connect('button_press_event', self.on_mouse_press)
-        self.canvas_2d.mpl_connect('motion_notify_event', self.on_mouse_drag)
-        self.canvas_2d.mpl_connect('button_release_event', self.on_mouse_release)
-
-        self.view_tabs.addTab(tab_2d, "2D 軌道プレビュー (2D Trajectory)")
+        self.view_tabs.addTab(tab_2d, "2D 軌道プレビュー (2D Trajectory CAD)")
 
         # タブ2: 3D 線織面プレビュー (Ruled Surface)
         tab_3d = QWidget()
@@ -454,6 +862,10 @@ class PySideFoamCutterWindow(QMainWindow):
     # ==========================================
     # コールバック & イベントハンドラ
     # ==========================================
+    def schedule_preview_update(self):
+        """連続入力による負荷を抑えるデバウンス更新"""
+        self._preview_timer.start(120)
+
     def _browse_dxf(self, line_edit: QLineEdit):
         path, _ = QFileDialog.getOpenFileName(self, "DXFファイルを選択", "", "DXF Files (*.dxf)")
         if path:
@@ -473,7 +885,7 @@ class PySideFoamCutterWindow(QMainWindow):
 
     def _on_slider_shift_changed(self, val: int):
         self.lbl_shift_val.setText(f"{val}%")
-        self.update_preview()
+        self.schedule_preview_update()
 
     def _on_simplify_te_toggled(self, checked: bool):
         if checked:
@@ -495,6 +907,32 @@ class PySideFoamCutterWindow(QMainWindow):
     def _on_tab_changed(self, idx: int):
         if idx == 1:
             self.draw_3d_plot()
+
+    def _on_entry_handle_moved(self, x: float, y: float):
+        """緑Xハンドルをドラッグした時の超高速コールバック (O(1) 更新)"""
+        self.sb_ex.blockSignals(True)
+        self.sb_ey.blockSignals(True)
+        self.sb_ex.setValue(round(x, 1))
+        self.sb_ey.setValue(round(y, 1))
+        self.sb_ex.blockSignals(False)
+        self.sb_ey.blockSignals(False)
+
+        # アプローチ線の端点のみを更新
+        if self.lead_in_line is not None:
+            traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
+            if traj is not None and len(traj) > 0:
+                self.lead_in_line.setLine(x, y, float(traj[0, 0]), float(traj[0, 1]))
+
+    def _on_entry_spinbox_changed(self):
+        """スピンボックスからエントリー座標を変更した時の更新"""
+        ex = self.sb_ex.value()
+        ey = self.sb_ey.value()
+        if self.entry_handle is not None:
+            self.entry_handle.setPos(ex, ey)
+        if self.lead_in_line is not None:
+            traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
+            if traj is not None and len(traj) > 0:
+                self.lead_in_line.setLine(ex, ey, float(traj[0, 0]), float(traj[0, 1]))
 
     def optimize_rotation(self):
         root_path = self.txt_root.text().strip()
@@ -551,12 +989,9 @@ class PySideFoamCutterWindow(QMainWindow):
             traceback.print_exc()
 
     def draw_plot(self):
+        """2D CAD ビューポートに軌道とプロファイルを高速描画"""
         if self.trajectory_xy is None or self.trajectory_az is None:
             return
-
-        self.ax_2d.clear()
-        self.ax_2d.grid(True, linestyle='--', alpha=0.7)
-        self.ax_2d.set_aspect('equal', adjustable='datalim')
 
         ex, ey = self.sb_ex.value(), self.sb_ey.value()
         ax_lh = self.txt_ax_lh.text().upper().strip()
@@ -565,45 +1000,76 @@ class PySideFoamCutterWindow(QMainWindow):
         ax_rv = self.txt_ax_rv.text().upper().strip()
 
         is_simplified = self.chk_simplify_te.isChecked()
-        title_suffix = " [2-DOF]" if is_simplified else ""
 
         if self.view_axis == "LEFT":
             machine_traj, foam_traj = self.trajectory_xy, self.foam_xy
-            color_m, color_f = 'b-', 'c--'
-            self.ax_2d.set_title(f"Left Tower ({ax_lh}{ax_lv}){title_suffix}")
-            self.ax_2d.set_xlabel(ax_lh)
-            self.ax_2d.set_ylabel(ax_lv)
+            traj_color = QColor(34, 197, 94)    # ネオングリーン
+            foam_color = QColor(56, 189, 248)   # エレクトリックシアン
+            self.cad_view.set_legend_info("Left Tower", ax_lh, ax_lv, is_simplified, "#22c55e", "#38bdf8")
         else:
             machine_traj, foam_traj = self.trajectory_az, self.foam_az
-            color_m, color_f = 'g-', 'm--'
-            self.ax_2d.set_title(f"Right Tower ({ax_rh}{ax_rv}){title_suffix}")
-            self.ax_2d.set_xlabel(ax_rh)
-            self.ax_2d.set_ylabel(ax_rv)
+            traj_color = QColor(245, 158, 11)   # アンバーゴールド
+            foam_color = QColor(236, 72, 153)   # ネオンマゼンタ
+            self.cad_view.set_legend_info("Right Tower", ax_rh, ax_rv, is_simplified, "#f59e0b", "#ec4899")
 
-        self.ax_2d.plot(machine_traj[:, 0], machine_traj[:, 1], color_m, linewidth=1.5, label="Machine Trajectory")
-        self.ax_2d.plot(foam_traj[:, 0], foam_traj[:, 1], color_f, linewidth=1.5, label="Foam Cut Profile")
+        # シーンアイテムを再構築
+        scene = self.cad_view.cad_scene
+        scene.clear()
+        self.lead_in_line = None
+        self.entry_handle = None
 
-        # 進行方向を示す矢印
+        # 1. フォーム切削形状 (破線)
+        path_foam = _numpy_to_painter_path(foam_traj)
+        foam_item = QGraphicsPathItem(path_foam)
+        pen_foam = QPen(foam_color, 1.5, Qt.DashLine)
+        pen_foam.setCosmetic(True)
+        foam_item.setPen(pen_foam)
+        foam_item.setZValue(10)
+        scene.addItem(foam_item)
+
+        # 2. マシン軌道 (実線)
+        path_traj = _numpy_to_painter_path(machine_traj)
+        traj_item = QGraphicsPathItem(path_traj)
+        pen_traj = QPen(traj_color, 2.0, Qt.SolidLine)
+        pen_traj.setCosmetic(True)
+        traj_item.setPen(pen_traj)
+        traj_item.setZValue(20)
+        scene.addItem(traj_item)
+
+        # 3. 進行方向を示す矢印
         if len(machine_traj) > 5:
             p_start = machine_traj[0]
             idx_target = min(len(machine_traj) - 1, max(10, int(len(machine_traj) * 0.05)))
             p_target = machine_traj[idx_target]
-            self.ax_2d.annotate('', xy=p_target, xytext=p_start,
-                                arrowprops=dict(arrowstyle="-|>", color='red', lw=3, mutation_scale=22))
+            dx = p_target[0] - p_start[0]
+            dy = p_target[1] - p_start[1]
+            angle_deg = float(np.degrees(np.arctan2(dy, dx)))
+            arrow_item = DirectionArrowItem(float(p_target[0]), float(p_target[1]), angle_deg)
+            scene.addItem(arrow_item)
 
-        # アプローチパス & 開始点 & エントリー点
-        self.ax_2d.plot([ex, machine_traj[0, 0]], [ey, machine_traj[0, 1]], color='orange', linestyle='--', label="Lead In")
-        self.ax_2d.plot(machine_traj[0, 0], machine_traj[0, 1], 'ro', markersize=6, label="Cut Start")
-        self.ax_2d.plot(ex, ey, 'gX', markersize=10, label="Entry/Exit Point")
-        self.ax_2d.legend()
+        # 4. 切削開始点 (赤丸バッジ)
+        start_x, start_y = float(machine_traj[0, 0]), float(machine_traj[0, 1])
+        start_marker = StartPointMarkerItem(start_x, start_y)
+        scene.addItem(start_marker)
 
-        if getattr(self, 'user_zoomed', False) and getattr(self, 'saved_view_limits', None):
-            self.ax_2d.set_xlim(self.saved_view_limits[0])
-            self.ax_2d.set_ylim(self.saved_view_limits[1])
+        # 5. アプローチパス (オレンジ破線)
+        self.lead_in_line = QGraphicsLineItem(ex, ey, start_x, start_y)
+        pen_lead = QPen(QColor(249, 115, 22), 1.5, Qt.DashLine)
+        pen_lead.setCosmetic(True)
+        self.lead_in_line.setPen(pen_lead)
+        self.lead_in_line.setZValue(30)
+        scene.addItem(self.lead_in_line)
 
-        self.canvas_2d.draw()
+        # 6. エントリー点ハンドル (緑Xドラッグ可能)
+        self.entry_handle = EntryHandleItem(ex, ey, on_moved=self._on_entry_handle_moved)
+        scene.addItem(self.entry_handle)
+
+        # 初回または未ズーム時は全体が収まるよう自動調整
+        if not getattr(self.cad_view, 'has_user_transformed', False):
+            self.cad_view.fit_to_content(path_traj.boundingRect())
 
     def draw_3d_plot(self):
+        """3D 線織面プレビュー (タブ選択時のみ実行)"""
         if self.foam_xy is None or self.foam_az is None:
             return
 
@@ -713,115 +1179,25 @@ class PySideFoamCutterWindow(QMainWindow):
         canvas.draw()
 
     # ==========================================
-    # マウス操作 (ズーム & パン & Entryドラッグ)
+    # ズーム & ビュー操作
     # ==========================================
-    def on_mouse_scroll(self, event):
-        if event.inaxes != self.ax_2d: return
-        if event.xdata is None or event.ydata is None: return
-
-        base_scale = 1.25
-        scale_factor = (1.0 / base_scale) if event.button == 'up' else base_scale
-
-        cur_xlim = self.ax_2d.get_xlim()
-        cur_ylim = self.ax_2d.get_ylim()
-        xdata, ydata = event.xdata, event.ydata
-        new_width = (cur_xlim[1] - cur_xlim[0]) * scale_factor
-        new_height = (cur_ylim[1] - cur_ylim[0]) * scale_factor
-
-        x_span = cur_xlim[1] - cur_xlim[0]
-        y_span = cur_ylim[1] - cur_ylim[0]
-        rel_x = (cur_xlim[1] - xdata) / x_span if x_span != 0 else 0.5
-        rel_y = (cur_ylim[1] - ydata) / y_span if y_span != 0 else 0.5
-
-        new_xlim = [xdata - new_width * (1.0 - rel_x), xdata + new_width * rel_x]
-        new_ylim = [ydata - new_height * (1.0 - rel_y), ydata + new_height * rel_y]
-
-        self.ax_2d.set_xlim(new_xlim)
-        self.ax_2d.set_ylim(new_ylim)
-        self.saved_view_limits = (new_xlim, new_ylim)
-        self.user_zoomed = True
-        self.canvas_2d.draw_idle()
-
-    def on_mouse_press(self, event):
-        if event.inaxes != self.ax_2d: return
-        if getattr(event, 'dblclick', False):
-            self.reset_view()
-            return
-
-        is_pan = (event.button in (2, 3)) or (event.button == 1 and getattr(event, 'key', None) == 'shift')
-        if is_pan:
-            self._pan_start = (event.x, event.y)
-            self._pan_xlim = self.ax_2d.get_xlim()
-            self._pan_ylim = self.ax_2d.get_ylim()
-            self.canvas_2d.setCursor(Qt.SizeAllCursor)
-            return
-
-        if event.xdata is not None and event.button == 1:
-            ex_px = self.ax_2d.transData.transform((self.sb_ex.value(), self.sb_ey.value()))
-            if np.linalg.norm(ex_px - np.array([event.x, event.y])) < 18:
-                self.dragging_entry = True
-
-    def on_mouse_drag(self, event):
-        if getattr(self, '_pan_start', None) is not None and event.x is not None and event.y is not None:
-            bbox = self.ax_2d.bbox
-            if bbox.width > 0 and bbox.height > 0:
-                dx_px = event.x - self._pan_start[0]
-                dy_px = event.y - self._pan_start[1]
-                x_range = self._pan_xlim[1] - self._pan_xlim[0]
-                y_range = self._pan_ylim[1] - self._pan_ylim[0]
-                dx = dx_px * (x_range / bbox.width)
-                dy = dy_px * (y_range / bbox.height)
-                new_xlim = [self._pan_xlim[0] - dx, self._pan_xlim[1] - dx]
-                new_ylim = [self._pan_ylim[0] - dy, self._pan_ylim[1] - dy]
-                self.ax_2d.set_xlim(new_xlim)
-                self.ax_2d.set_ylim(new_ylim)
-                self.saved_view_limits = (new_xlim, new_ylim)
-                self.user_zoomed = True
-                self.canvas_2d.draw_idle()
-            return
-
-        if not self.dragging_entry or event.xdata is None: return
-        self.sb_ex.blockSignals(True)
-        self.sb_ey.blockSignals(True)
-        self.sb_ex.setValue(round(event.xdata, 1))
-        self.sb_ey.setValue(round(event.ydata, 1))
-        self.sb_ex.blockSignals(False)
-        self.sb_ey.blockSignals(False)
-        self.draw_plot()
-
-    def on_mouse_release(self, event):
-        self.dragging_entry = False
-        if getattr(self, '_pan_start', None) is not None:
-            self.saved_view_limits = (self.ax_2d.get_xlim(), self.ax_2d.get_ylim())
-            self.user_zoomed = True
-            self._pan_start = None
-            self.canvas_2d.setCursor(Qt.ArrowCursor)
-
     def zoom_in(self):
-        self._zoom_relative(1.0 / 1.3)
+        self.cad_view.zoom_in()
 
     def zoom_out(self):
-        self._zoom_relative(1.3)
+        self.cad_view.zoom_out()
 
-    def _zoom_relative(self, scale_factor):
-        cur_xlim = self.ax_2d.get_xlim()
-        cur_ylim = self.ax_2d.get_ylim()
-        cx = (cur_xlim[0] + cur_xlim[1]) / 2.0
-        cy = (cur_ylim[0] + cur_ylim[1]) / 2.0
-        new_w = (cur_xlim[1] - cur_xlim[0]) * scale_factor
-        new_h = (cur_ylim[1] - cur_ylim[0]) * scale_factor
-        new_xlim = [cx - new_w / 2.0, cx + new_w / 2.0]
-        new_ylim = [cy - new_h / 2.0, cy + new_h / 2.0]
-        self.ax_2d.set_xlim(new_xlim)
-        self.ax_2d.set_ylim(new_ylim)
-        self.saved_view_limits = (new_xlim, new_ylim)
-        self.user_zoomed = True
-        self.canvas_2d.draw_idle()
+    def fit_view(self):
+        traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
+        if traj is not None and len(traj) > 0:
+            xmin, xmax = float(traj[:, 0].min()), float(traj[:, 0].max())
+            ymin, ymax = float(traj[:, 1].min()), float(traj[:, 1].max())
+            rect = QRectF(xmin, ymin, max(1.0, xmax - xmin), max(1.0, ymax - ymin))
+            self.cad_view.fit_to_content(rect)
 
     def reset_view(self):
-        self.user_zoomed = False
-        self.saved_view_limits = None
-        self.draw_plot()
+        self.cad_view.has_user_transformed = False
+        self.fit_view()
 
     # ==========================================
     # Gコード生成
