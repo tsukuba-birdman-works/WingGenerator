@@ -846,7 +846,7 @@ class FoamCAD3DWidget(QWidget):
         painter.setPen(QColor(148, 163, 184))
         painter.drawText(QRectF(w - 280, h - 35, 268, 16), Qt.AlignRight, hud_info)
         painter.setFont(QFont('Sans-serif', 8))
-        painter.drawText(QRectF(w - 360, h - 20, 348, 16), Qt.AlignRight, "左ドラッグ: 回転 | 右ドラッグ: 移動 | ホイール: ズーム")
+        painter.drawText(QRectF(w - 390, h - 20, 378, 16), Qt.AlignRight, "左ドラッグ: 回転 | 中ボタンドラッグ: 移動 | ホイール: ズーム")
 
 
 class PySideFoamCutterWindow(QMainWindow):

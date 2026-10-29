@@ -302,8 +302,8 @@ class WingtipFinEngine:
                 v2 = (j + 1) * N_points + next_i
                 v3 = (j + 1) * N_points + i
                 
-                faces.append([v0, v1, v2])
-                faces.append([v0, v2, v3])
+                faces.append([v0, v2, v1])
+                faces.append([v0, v3, v2])
                 
         # Caps
         def add_cap(j, reverse_winding=False):
@@ -370,11 +370,11 @@ class WingtipFinEngine:
                         faces.append([offset + 0, offset + i + 1, offset + i])
                         
         # Root cap (j = 0)
-        add_cap(0, reverse_winding=True)
+        add_cap(0, reverse_winding=False)
         
         # Tip cap (j = y_slices)
         if taper_ratio > 0.01 and "Horner" not in style and style != "Round Dome":
-            add_cap(y_slices, reverse_winding=False)
+            add_cap(y_slices, reverse_winding=True)
 
         mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
         try:
@@ -499,8 +499,8 @@ class WingtipFinEngine:
                 v2 = (j + 1) * N_points + next_i
                 v3 = (j + 1) * N_points + i
                 
-                faces.append([v0, v1, v2])
-                faces.append([v0, v2, v3])
+                faces.append([v0, v2, v1])
+                faces.append([v0, v3, v2])
                 
         # Root cap of the main wing (j = 0)
         def add_main_cap(j, reverse_winding=False):
@@ -537,7 +537,7 @@ class WingtipFinEngine:
                     else:
                         faces.append([offset + 0, offset + i + 1, offset + i])
 
-        add_main_cap(0, reverse_winding=True)
+        add_main_cap(0, reverse_winding=False)
 
         mesh = trimesh.Trimesh(vertices=vertices, faces=faces)
         try:
