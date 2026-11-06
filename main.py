@@ -15,17 +15,21 @@ import os
 
 def main():
     # CLIフラグの確認
+    if "--batch-tk" in sys.argv:
+        _run_tkinter_batch()
+        return
+
     if "--batch" in sys.argv:
-        # Batch Wing Mode を直接Tkinterで起動
-        import tkinter as tk
-        from ui.batch_mode import RibGeneratorGUI_Batch
-        root = tk.Tk()
-        root.title("WingGenerator - Ver.1.0.0 (Batch Wing Mode)")
-        root.geometry("1450x920")
-        root.minsize(1200, 750)
-        root.eval('tk::PlaceWindow . center')
-        app = RibGeneratorGUI_Batch(root)
-        root.mainloop()
+        # PySide6 が利用可能で、かつ --tkinter が指定されていない場合は PySide6 Batch Mode を起動
+        if "--tkinter" not in sys.argv:
+            try:
+                from ui.pyside_batch_mode import main as run_pyside_batch
+                run_pyside_batch()
+                return
+            except ImportError:
+                pass
+        # フォールバック: Tkinter版 Batch Wing Mode
+        _run_tkinter_batch()
         return
 
     # PySide6 が利用可能で、かつ --tkinter が指定されていない場合はモダンランチャーを起動
@@ -39,6 +43,18 @@ def main():
 
     # フォールバック: Tkinter版 ランチャー
     _run_tkinter_launcher()
+
+
+def _run_tkinter_batch():
+    import tkinter as tk
+    from ui.batch_mode import RibGeneratorGUI_Batch
+    root = tk.Tk()
+    root.title("WingGenerator - Ver.1.0.0 (Batch Wing Mode - Tkinter)")
+    root.geometry("1450x920")
+    root.minsize(1200, 750)
+    root.eval('tk::PlaceWindow . center')
+    app = RibGeneratorGUI_Batch(root)
+    root.mainloop()
 
 
 def _run_tkinter_launcher():

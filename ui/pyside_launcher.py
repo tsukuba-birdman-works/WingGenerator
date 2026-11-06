@@ -142,10 +142,11 @@ class PySideLauncherWindow(QMainWindow):
         self._active_windows.append(win)
 
     def launch_batch_mode(self):
-        """Batch Wing Mode (Tkinter) を安全にサブプロセスで起動"""
-        base_dir = os.path.dirname(os.path.dirname(__file__))
-        cmd = [sys.executable, os.path.join(base_dir, "main.py"), "--batch"]
-        subprocess.Popen(cmd)
+        """Batch Wing Mode (PySide6) を起動"""
+        from ui.pyside_batch_mode import PySideBatchWindow
+        win = PySideBatchWindow()
+        win.show()
+        self._active_windows.append(win)
 
 
 def main():
