@@ -315,9 +315,10 @@ class SpindleCAMEngine:
                     for x, y_rib in zip(x_coords, top_y_vals):
                         leg_polys.append(Polygon([
                             (x - w/2, y_rib - 2.0), (x + w/2, y_rib - 2.0),
-                            (x + w/2, y_rib + h_bar + 0.1), (x - w/2, y_rib + h_bar + 0.1)
+                            (x + w/2, y_rib + h_bar + w/2.0), (x - w/2, y_rib + h_bar + w/2.0)
                         ]))
-                    e_shape_polys.append(unary_union([bar_poly] + leg_polys))
+                    e_poly_top = unary_union([bar_poly] + leg_polys).simplify(0.001)
+                    e_shape_polys.append(e_poly_top)
                 
                 if len(bot_y_vals) == 3:
                     slope_l = (bot_y_vals[1] - bot_y_vals[0]) / (x_coords[1] - x_coords[0]) if x_coords[1] != x_coords[0] else 0.0
@@ -339,10 +340,11 @@ class SpindleCAMEngine:
                     leg_polys = []
                     for x, y_rib in zip(x_coords, bot_y_vals):
                         leg_polys.append(Polygon([
-                            (x - w/2, y_rib - h_bar - 0.1), (x + w/2, y_rib - h_bar - 0.1),
+                            (x - w/2, y_rib - h_bar - w/2.0), (x + w/2, y_rib - h_bar - w/2.0),
                             (x + w/2, y_rib + 2.0), (x - w/2, y_rib + 2.0)
                         ]))
-                    e_shape_polys.append(unary_union([bar_poly] + leg_polys))
+                    e_poly_bot = unary_union([bar_poly] + leg_polys).simplify(0.001)
+                    e_shape_polys.append(e_poly_bot)
 
             original_offset_poly = poly_rib.buffer(tool_radius, resolution=16)
             if bridge_polys:
