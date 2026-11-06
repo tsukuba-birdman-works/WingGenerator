@@ -22,20 +22,10 @@ try:
         QSplitter, QFileDialog, QMessageBox, QFrame, QSizePolicy
     )
     from PySide6.QtGui import QFont, QColor
-    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-    from matplotlib.figure import Figure
+    from ui.rib_cad_2d_widget import RibCAD2DWidget
     PYSIDE6_AVAILABLE = True
 except ImportError:
     PYSIDE6_AVAILABLE = False
-
-# ログフィルター (アスペクト比調整の不要な警告を抑制)
-class _AspectWarningFilter(logging.Filter):
-    def filter(self, record):
-        return "fixed data aspect with adjustable data limits" not in record.getMessage()
-
-_aspect_filter = _AspectWarningFilter()
-logging.getLogger('matplotlib.axes._base').addFilter(_aspect_filter)
-logging.getLogger('matplotlib').addFilter(_aspect_filter)
 
 from core.engine import RibGeneratorEngine, RibParameters, RibGenerationResult
 from core.export_3d import Wing3DBuilder
@@ -1032,25 +1022,18 @@ class PySideBatchWindow(QMainWindow):
         btn_reset.clicked.connect(self.reset_view)
         angle_lay.addWidget(btn_reset)
 
-        lbl_hint = QLabel("(Wheel: Zoom | Middle/Right/Shift-drag: Pan | Dbl-click: Reset)")
+        lbl_hint = QLabel("(Wheel: Zoom | Middle/Right Drag: Pan | Dbl-click: Reset)")
         lbl_hint.setStyleSheet("color: #64748b; font-size: 10px;")
         angle_lay.addWidget(lbl_hint)
         angle_lay.addStretch()
 
         preview_layout.addWidget(angle_frame)
 
-        # Matplotlib 2D キャンバス
-        self.fig = Figure(figsize=(8, 6), dpi=100)
-        self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasQTAgg(self.fig)
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        preview_layout.addWidget(self.canvas)
-
-        # Matplotlib イベント接続
-        self.canvas.mpl_connect('scroll_event', self.on_canvas_scroll)
-        self.canvas.mpl_connect('button_press_event', self.on_canvas_press)
-        self.canvas.mpl_connect('motion_notify_event', self.on_canvas_drag)
-        self.canvas.mpl_connect('button_release_event', self.on_canvas_release)
+        # QPainter ベースの超軽量 2D CAD キャンバス
+        self.cad_view = RibCAD2DWidget()
+        self.cad_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        preview_layout.addWidget(self.cad_view)
+        self.canvas = self.cad_view  # エイリアス互換
 
         right_layout.addWidget(grp_preview)
         splitter.addWidget(right_widget)
@@ -1685,126 +1668,34 @@ class PySideBatchWindow(QMainWindow):
             self.truss_angles_dict[real_idx] = new_angle
             self.update_preview_full()
 
-    # --- ズーム・パンイベント (Matplotlib) ---
-    def on_canvas_scroll(self, event):
-        if event.inaxes != self.ax:
-            return
-        if event.xdata is None or event.ydata is None:
-            return
+    # --- ズーム・パンプロパティ & メソッド (QPainter) ---
+    @property
+    def user_zoomed(self):
+        return getattr(self.cad_view, 'user_zoomed', False)
 
-        base_scale = 1.25
-        if event.button == 'up':
-            scale_factor = 1.0 / base_scale
-        elif event.button == 'down':
-            scale_factor = base_scale
-        else:
-            return
-
-        cur_xlim = self.ax.get_xlim()
-        cur_ylim = self.ax.get_ylim()
-
-        xdata = event.xdata
-        ydata = event.ydata
-
-        new_width = (cur_xlim[1] - cur_xlim[0]) * scale_factor
-        new_height = (cur_ylim[1] - cur_ylim[0]) * scale_factor
-
-        x_span = cur_xlim[1] - cur_xlim[0]
-        y_span = cur_ylim[1] - cur_ylim[0]
-        rel_x = (cur_xlim[1] - xdata) / x_span if x_span != 0 else 0.5
-        rel_y = (cur_ylim[1] - ydata) / y_span if y_span != 0 else 0.5
-
-        new_xlim = [xdata - new_width * (1.0 - rel_x), xdata + new_width * rel_x]
-        new_ylim = [ydata - new_height * (1.0 - rel_y), ydata + new_height * rel_y]
-
-        self.ax.set_xlim(new_xlim)
-        self.ax.set_ylim(new_ylim)
-        self.saved_view_limits = (new_xlim, new_ylim)
-        self.user_zoomed = True
-        self.canvas.draw_idle()
-
-    def on_canvas_press(self, event):
-        if event.inaxes != self.ax:
-            return
-        if getattr(event, 'dblclick', False):
-            self.reset_view()
-            return
-
-        is_pan = (event.button in (2, 3)) or (event.button == 1 and getattr(event, 'key', None) == 'shift')
-        if is_pan:
-            self._pan_start = (event.x, event.y)
-            self._pan_xlim = self.ax.get_xlim()
-            self._pan_ylim = self.ax.get_ylim()
-            self.canvas.setCursor(Qt.SizeAllCursor)
-
-    def on_canvas_drag(self, event):
-        if getattr(self, '_pan_start', None) is None:
-            return
-        if event.x is None or event.y is None:
-            return
-
-        bbox = self.ax.bbox
-        if bbox.width <= 0 or bbox.height <= 0:
-            return
-
-        dx_px = event.x - self._pan_start[0]
-        dy_px = event.y - self._pan_start[1]
-
-        x_range = self._pan_xlim[1] - self._pan_xlim[0]
-        y_range = self._pan_ylim[1] - self._pan_ylim[0]
-
-        scale_x = x_range / bbox.width
-        scale_y = y_range / bbox.height
-
-        dx = dx_px * scale_x
-        dy = dy_px * scale_y
-
-        new_xlim = [self._pan_xlim[0] - dx, self._pan_xlim[1] - dx]
-        new_ylim = [self._pan_ylim[0] - dy, self._pan_ylim[1] - dy]
-
-        self.ax.set_xlim(new_xlim)
-        self.ax.set_ylim(new_ylim)
-        self.saved_view_limits = (new_xlim, new_ylim)
-        self.user_zoomed = True
-        self.canvas.draw_idle()
-
-    def on_canvas_release(self, event):
-        if getattr(self, '_pan_start', None) is not None:
-            self.saved_view_limits = (self.ax.get_xlim(), self.ax.get_ylim())
-            self.user_zoomed = True
-            self._pan_start = None
-            self.canvas.setCursor(Qt.ArrowCursor)
+    @user_zoomed.setter
+    def user_zoomed(self, val):
+        if hasattr(self, 'cad_view'):
+            self.cad_view.user_zoomed = val
 
     def zoom_in(self):
-        self._zoom_relative(1.0 / 1.3)
+        if hasattr(self, 'cad_view'):
+            self.cad_view.scale = min(self.cad_view.scale * 1.25, 150.0)
+            self.cad_view.user_zoomed = True
+            self.cad_view.update()
 
     def zoom_out(self):
-        self._zoom_relative(1.3)
-
-    def _zoom_relative(self, scale_factor):
-        cur_xlim = self.ax.get_xlim()
-        cur_ylim = self.ax.get_ylim()
-        cx = (cur_xlim[0] + cur_xlim[1]) / 2.0
-        cy = (cur_ylim[0] + cur_ylim[1]) / 2.0
-        new_w = (cur_xlim[1] - cur_xlim[0]) * scale_factor
-        new_h = (cur_ylim[1] - cur_ylim[0]) * scale_factor
-        new_xlim = [cx - new_w / 2.0, cx + new_w / 2.0]
-        new_ylim = [cy - new_h / 2.0, cy + new_h / 2.0]
-        self.ax.set_xlim(new_xlim)
-        self.ax.set_ylim(new_ylim)
-        self.saved_view_limits = (new_xlim, new_ylim)
-        self.user_zoomed = True
-        self.canvas.draw_idle()
+        if hasattr(self, 'cad_view'):
+            self.cad_view.scale = max(self.cad_view.scale / 1.25, 0.005)
+            self.cad_view.user_zoomed = True
+            self.cad_view.update()
 
     def reset_view(self):
-        self.user_zoomed = False
-        self.saved_view_limits = None
-        self.update_preview_fast()
+        if hasattr(self, 'cad_view'):
+            self.cad_view.reset_view()
 
     def _apply_view_limits(self):
-        if getattr(self, 'user_zoomed', False) and getattr(self, 'saved_view_limits', None):
-            self.ax.set_xlim(self.saved_view_limits[0])
-            self.ax.set_ylim(self.saved_view_limits[1])
+        pass
 
     def get_local_params(self, y_local):
         p = self._get_builder_params()
@@ -1877,34 +1768,23 @@ class PySideBatchWindow(QMainWindow):
                 chord, spar_pct, washout, blend, local_xb_pct, x_dia = self.get_local_params(y_local)
                 title = f"{item['label']} - Chord: {chord:.1f}mm, Washout: {washout:.2f}°" + (" [FAST PREVIEW]" if fast_mode else "")
 
-                self.ax.clear()
-                self.ax.grid(True, linestyle='--', alpha=0.7)
-                self.ax.set_aspect('equal', adjustable='datalim')
+                self.cad_view.clear()
+                self.cad_view.set_title(title)
+                self.cad_view.set_warnings(self.last_warnings)
+                self.cad_view.set_labels("X (mm)", "Y (mm)")
                 if res.te_balsa_pts is not None and len(res.te_balsa_pts) > 0:
-                    self.ax.plot(res.te_balsa_pts[:, 0], res.te_balsa_pts[:, 1], color='saddlebrown', linestyle='-', linewidth=2.5, label="TE Balsa Outline")
+                    self.cad_view.add_polyline(res.te_balsa_pts, "#b45309", width=2.5, label="TE Balsa Outline")
                 if getattr(res, 'te_balsa_holes', None):
                     for bh in res.te_balsa_holes:
                         if len(bh) > 0:
-                            self.ax.plot(bh[:, 0], bh[:, 1], color='crimson', linestyle='--', linewidth=1.5, label="Spar Cutout Hole")
+                            self.cad_view.add_polyline(bh, "#ef4444", width=1.5, style=Qt.DashLine, label="Spar Cutout Hole")
                 if res.final_rib_mod is not None and len(res.final_rib_mod) > 0:
-                    self.ax.plot(res.final_rib_mod[:, 0], res.final_rib_mod[:, 1], color='steelblue', linestyle=':', linewidth=1.0, alpha=0.35, label="Rib Profile (Ref)")
+                    self.cad_view.add_polyline(res.final_rib_mod, "#38bdf8", width=1.0, style=Qt.DotLine, alpha=0.35, label="Rib Profile (Ref)")
 
-                if res.te_balsa_pts is not None and len(res.te_balsa_pts) > 0 and not getattr(self, 'user_zoomed', False):
-                    bx = res.te_balsa_pts[:, 0]
-                    by = res.te_balsa_pts[:, 1]
-                    pad_x = max((float(np.max(bx)) - float(np.min(bx))) * 0.15, 10.0)
-                    pad_y = max((float(np.max(by)) - float(np.min(by))) * 0.25, 10.0)
-                    self.ax.set_xlim([float(np.min(bx)) - pad_x, float(np.max(bx)) + pad_x])
-                    self.ax.set_ylim([float(np.min(by)) - pad_y, float(np.max(by)) + pad_y])
-
-                self.ax.set_title(title)
-                self.ax.set_xlabel("X (mm)")
-                self.ax.set_ylabel("Y (mm)")
-                handles, labels = self.ax.get_legend_handles_labels()
-                by_label = dict(zip(labels, handles))
-                self.ax.legend(by_label.values(), by_label.keys())
-                self._apply_view_limits()
-                self.canvas.draw()
+                if not getattr(self.cad_view, 'user_zoomed', False):
+                    self.cad_view.fit_to_data()
+                else:
+                    self.cad_view.update()
                 return
 
             if item.get('type') == 'jig':
@@ -1947,99 +1827,89 @@ class PySideBatchWindow(QMainWindow):
             print("Preview Error:", e)
 
     def draw_plot(self, rib_pts, c_m, h_m, c_r, h_r, c_f, h_f, t_holes, xb_act, xb_c_act, xb_skip, xb_c_skip, warnings_list, plank_poly, te_part, c_b1, hole_b1, c_b2, hole_b2, diag_poly_pts_list, final_rib_orig, title, te_cap_pts_list=None, rc_cap_pts_list=None, jig_pts=None, jig_wing_pts=None, te_balsa_pts=None, te_balsa_holes=None):
-        self.ax.clear()
-        self.ax.grid(True, linestyle='--', alpha=0.7)
-        self.ax.set_aspect('equal', adjustable='datalim')
+        self.cad_view.clear()
+        self.cad_view.set_title(title)
+        self.cad_view.set_warnings(warnings_list)
+        self.cad_view.set_labels("X (mm)", "Y (mm)")
 
         if len(rib_pts) > 0:
-            self.ax.plot(rib_pts[:, 0], rib_pts[:, 1], 'b-', linewidth=2, label="Rib Shape")
+            self.cad_view.add_polyline(rib_pts, "#3b82f6", width=2.0, label="Rib Shape")
+
         if final_rib_orig is not None and len(final_rib_orig) > 0:
             le = final_rib_orig[np.argmin(final_rib_orig[:, 0])]
             te = final_rib_orig[0]
-            self.ax.plot([le[0], te[0]], [le[1], te[1]], 'k-.', linewidth=0.8, alpha=0.5, label="Chord Line")
+            self.cad_view.add_polyline(np.array([le, te]), "#71717a", width=0.8, style=Qt.DashDotLine, label="Chord Line")
 
         if self.safe_float(self.spar_hole_dia) > 0 and len(h_m) > 0:
-            self.ax.plot(c_m[0], c_m[1], 'kx', markersize=6)
-            self.ax.plot(h_m[:, 0], h_m[:, 1], 'r-', linewidth=1.5)
+            self.cad_view.add_marker(c_m[0], c_m[1], shape='x', color="#ef4444", size=5)
+            self.cad_view.add_polyline(h_m, "#ef4444", width=1.5, label="Main Spar")
         if self.safe_float(self.front_spar_dia) > 0 and len(h_f) > 0:
-            self.ax.plot(c_f[0], c_f[1], 'cx', markersize=6)
-            self.ax.plot(h_f[:, 0], h_f[:, 1], 'c-', linewidth=1.5)
+            self.cad_view.add_marker(c_f[0], c_f[1], shape='x', color="#06b6d4", size=5)
+            self.cad_view.add_polyline(h_f, "#06b6d4", width=1.5, label="Front Spar")
         if self.safe_float(self.rear_spar_dia) > 0 and len(h_r) > 0:
-            self.ax.plot(c_r[0], c_r[1], 'mx', markersize=6)
-            self.ax.plot(h_r[:, 0], h_r[:, 1], 'm-', linewidth=1.5)
+            self.cad_view.add_marker(c_r[0], c_r[1], shape='x', color="#d946ef", size=5)
+            self.cad_view.add_polyline(h_r, "#d946ef", width=1.5, label="Rear Spar")
 
         if len(hole_b1) > 0:
-            self.ax.plot(c_b1[0], c_b1[1], 'kx', markersize=4)
-            self.ax.plot(hole_b1[:, 0], hole_b1[:, 1], 'r-', linewidth=1.5)
+            self.cad_view.add_marker(c_b1[0], c_b1[1], shape='x', color="#ef4444", size=4)
+            self.cad_view.add_polyline(hole_b1, "#ef4444", width=1.5)
         if len(hole_b2) > 0:
-            self.ax.plot(c_b2[0], c_b2[1], 'kx', markersize=4)
-            self.ax.plot(hole_b2[:, 0], hole_b2[:, 1], 'r-', linewidth=1.5)
+            self.cad_view.add_marker(c_b2[0], c_b2[1], shape='x', color="#ef4444", size=4)
+            self.cad_view.add_polyline(hole_b2, "#ef4444", width=1.5)
 
-        for h in t_holes:
-            self.ax.plot(h[:, 0], h[:, 1], color='orange', linestyle='-', linewidth=1.5)
+        for i, h in enumerate(t_holes):
+            self.cad_view.add_polyline(h, "#f97316", width=1.5, label="Truss Holes" if i == 0 else None)
         for xb in xb_act:
-            self.ax.plot(xb[:, 0], xb[:, 1], color='orange', linestyle='-', linewidth=1.5)
-        for c in xb_c_act:
-            self.ax.plot(c[0], c[1], marker='x', color='orange', markersize=6, label="X-Brace")
+            self.cad_view.add_polyline(xb, "#f97316", width=1.5)
+        for i, c in enumerate(xb_c_act):
+            self.cad_view.add_marker(c[0], c[1], shape='x', color="#f97316", size=5, label="X-Brace" if i == 0 else None)
         for xb in xb_skip:
-            self.ax.plot(xb[:, 0], xb[:, 1], color='gray', linestyle=':', linewidth=1.5)
-        for diag_pts in diag_poly_pts_list:
+            self.cad_view.add_polyline(xb, "#71717a", width=1.2, style=Qt.DotLine)
+        for i, diag_pts in enumerate(diag_poly_pts_list):
             if len(diag_pts) > 0:
-                self.ax.plot(diag_pts[:, 0], diag_pts[:, 1], color='purple', linestyle='-', linewidth=2, label="Diagonal Spar")
+                self.cad_view.add_polyline(diag_pts, "#a855f7", width=2.0, label="Diagonal Spar" if i == 0 else None)
 
         if len(plank_poly) > 0:
-            self.ax.plot(plank_poly[:, 0], plank_poly[:, 1], color='green', linestyle='-', linewidth=1.5, alpha=0.7, label="Plank Layer")
+            self.cad_view.add_polyline(plank_poly, "#22c55e", width=1.5, alpha=0.85, label="Plank Layer")
         if len(te_part) > 0:
-            self.ax.plot(te_part[:, 0], te_part[:, 1], color='cyan', linestyle='-', linewidth=2, label="TE Part")
+            self.cad_view.add_polyline(te_part, "#06b6d4", width=2.0, label="TE Part")
 
         if te_cap_pts_list is not None:
             drawn_te_cap = False
             for cap_pts in te_cap_pts_list:
                 if len(cap_pts) > 0:
-                    self.ax.plot(cap_pts[:, 0], cap_pts[:, 1], color='black', linestyle='-', linewidth=2, label="TE Cap" if not drawn_te_cap else "")
+                    self.cad_view.add_polyline(cap_pts, "#e2e8f0", width=2.0, label="TE Cap" if not drawn_te_cap else None)
                     drawn_te_cap = True
 
         if rc_cap_pts_list is not None:
             drawn_rc_cap = False
             for cap_pts in rc_cap_pts_list[0] + rc_cap_pts_list[1]:
                 if len(cap_pts) > 0:
-                    self.ax.plot(cap_pts[:, 0], cap_pts[:, 1], color='darkgreen', linestyle='-', linewidth=2, label="Rib Cap" if not drawn_rc_cap else "")
+                    self.cad_view.add_polyline(cap_pts, "#10b981", width=2.0, label="Rib Cap" if not drawn_rc_cap else None)
                     drawn_rc_cap = True
 
         if te_balsa_pts is not None and len(te_balsa_pts) > 0:
-            self.ax.plot(te_balsa_pts[:, 0], te_balsa_pts[:, 1], color='saddlebrown', linestyle='-', linewidth=1.5, label="TE Balsa")
+            self.cad_view.add_polyline(te_balsa_pts, "#b45309", width=2.0, label="TE Balsa")
         if te_balsa_holes is not None:
             for bh in te_balsa_holes:
                 if len(bh) > 0:
-                    self.ax.plot(bh[:, 0], bh[:, 1], color='saddlebrown', linestyle='--', linewidth=1.2)
+                    self.cad_view.add_polyline(bh, "#ef4444", width=1.2, style=Qt.DashLine)
 
         if jig_wing_pts is not None and len(jig_wing_pts) > 0:
-            self.ax.plot(jig_wing_pts[:, 0], jig_wing_pts[:, 1], color='steelblue', linestyle='--', linewidth=1.2, alpha=0.5, label="Wing Shape (ref)")
+            self.cad_view.add_polyline(jig_wing_pts, "#38bdf8", width=1.2, style=Qt.DashLine, alpha=0.5, label="Wing Shape (ref)")
         if jig_pts is not None and len(jig_pts) > 0:
             jig_arr = np.array(jig_pts)
-            self.ax.plot(jig_arr[:, 0], jig_arr[:, 1], color='red', linestyle='-', linewidth=2.5, label="Jig Outline")
+            self.cad_view.add_polyline(jig_arr, "#ef4444", width=2.5, label="Jig Outline")
 
-        if warnings_list:
-            self.ax.text(
-                0.5, 0.95, "⚠️ " + " / ".join(warnings_list),
-                transform=self.ax.transAxes, color='white', fontsize=12, fontweight='bold',
-                ha='center', va='top', bbox=dict(facecolor='red', alpha=0.8, edgecolor='none', pad=5)
-            )
-
-        self.ax.set_title(title)
-        self.ax.set_xlabel("X (mm)")
-        self.ax.set_ylabel("Y (mm)")
-        handles, labels = self.ax.get_legend_handles_labels()
-        by_label = dict(zip(labels, handles))
-        self.ax.legend(by_label.values(), by_label.keys())
-        self._apply_view_limits()
-        self.canvas.draw()
+        if not getattr(self.cad_view, 'user_zoomed', False):
+            self.cad_view.fit_to_data()
+        else:
+            self.cad_view.update()
 
     def draw_tabs_supports_plot(self, item, y_local, idx, is_carbon, te_cut_val, t_rib, p, fast_mode=False):
         cam = SpindleCAMEngine()
-        self.ax.clear()
-        self.ax.grid(True, linestyle='--', alpha=0.7)
-        self.ax.set_aspect('equal', adjustable='datalim')
+        self.cad_view.clear()
+        self.cad_view.set_labels("X (mm)", "Y (mm)")
 
         if item.get('type') == 'te_balsa':
             res = self.engine.generate_rib_at_y(p, y_local, idx, t_rib, is_carbon=is_carbon, te_cut_override=te_cut_val)
@@ -2051,28 +1921,19 @@ class PySideBatchWindow(QMainWindow):
             origin_pt = cam_data['origin_pt'] if cam_data else np.array([0.0, 0.0])
 
             if te_balsa_pts is not None and len(te_balsa_pts) > 0:
-                self.ax.plot(te_balsa_pts[:, 0], te_balsa_pts[:, 1], color='saddlebrown', linestyle='-', linewidth=2.5, label="TE Balsa Outline")
+                self.cad_view.add_polyline(te_balsa_pts, "#b45309", width=2.5, label="TE Balsa Outline")
             if te_balsa_holes:
                 for bh in te_balsa_holes:
                     if len(bh) > 0:
-                        self.ax.plot(bh[:, 0], bh[:, 1], color='crimson', linestyle='--', linewidth=1.5, label="Spar Cutout Hole")
+                        self.cad_view.add_polyline(bh, "#ef4444", width=1.5, style=Qt.DashLine, label="Spar Cutout Hole")
 
             if res.final_rib_mod is not None and len(res.final_rib_mod) > 0:
-                self.ax.plot(res.final_rib_mod[:, 0], res.final_rib_mod[:, 1], color='steelblue', linestyle=':', linewidth=1.0, alpha=0.35, label="Rib Profile (Ref)")
+                self.cad_view.add_polyline(res.final_rib_mod, "#38bdf8", width=1.0, style=Qt.DotLine, alpha=0.35, label="Rib Profile (Ref)")
 
             if cam_data and cam_data.get('outer_tab_centers'):
                 for tx, ty in cam_data['outer_tab_centers']:
-                    self.ax.plot(tx + origin_pt[0], ty + origin_pt[1], marker='s', markersize=8,
-                                 color='gold', markeredgecolor='darkorange', markeredgewidth=1.5, linestyle='None',
-                                 label=f"Tabs (w={cam_data['tab_width']:.1f}mm, t={cam_data['tab_thickness']:.1f}mm)")
-
-            if te_balsa_pts is not None and len(te_balsa_pts) > 0 and not getattr(self, 'user_zoomed', False):
-                bx = np.array(te_balsa_pts)[:, 0]
-                by = np.array(te_balsa_pts)[:, 1]
-                pad_x = max((float(np.max(bx)) - float(np.min(bx))) * 0.15, 10.0)
-                pad_y = max((float(np.max(by)) - float(np.min(by))) * 0.25, 10.0)
-                self.ax.set_xlim([float(np.min(bx)) - pad_x, float(np.max(bx)) + pad_x])
-                self.ax.set_ylim([float(np.min(by)) - pad_y, float(np.max(by)) + pad_y])
+                    self.cad_view.add_marker(tx + origin_pt[0], ty + origin_pt[1], shape='s', color='#f59e0b', fill_color='#d97706', size=7,
+                                             label=f"Tabs (w={cam_data['tab_width']:.1f}mm, t={cam_data['tab_thickness']:.1f}mm)")
 
             tab_stat = "ENABLED" if p.get('tabs_active', True) else "DISABLED"
             title = f"{item['label']} - TE Balsa Tabs & Supports [{tab_stat}] (1mm Balsa, ø2mm Tool)"
@@ -2088,17 +1949,16 @@ class PySideBatchWindow(QMainWindow):
 
             if wing_pts is not None and len(wing_pts) > 0:
                 w_arr = np.array(wing_pts)
-                self.ax.plot(w_arr[:, 0], w_arr[:, 1], color='steelblue', linestyle='--', linewidth=1.2, alpha=0.5, label="Wing Shape (Ref)")
+                self.cad_view.add_polyline(w_arr, "#38bdf8", width=1.2, style=Qt.DashLine, alpha=0.5, label="Wing Shape (Ref)")
 
             if jig_pts and len(jig_pts) > 0:
                 j_arr = np.array(jig_pts)
-                self.ax.plot(j_arr[:, 0], j_arr[:, 1], color='navy', linestyle='-', linewidth=2.5, label="Jig Outline")
+                self.cad_view.add_polyline(j_arr, "#2563eb", width=2.5, label="Jig Outline")
 
             if cam_data and cam_data.get('outer_tab_centers'):
                 for tx, ty in cam_data['outer_tab_centers']:
-                    self.ax.plot(tx + origin_pt[0], ty + origin_pt[1], marker='s', markersize=8,
-                                 color='gold', markeredgecolor='darkorange', markeredgewidth=1.5, linestyle='None',
-                                 label=f"Outer Tabs (w={cam_data['outer_tab_w']:.1f}mm)")
+                    self.cad_view.add_marker(tx + origin_pt[0], ty + origin_pt[1], shape='s', color='#f59e0b', fill_color='#d97706', size=7,
+                                             label=f"Outer Tabs (w={cam_data['outer_tab_w']:.1f}mm)")
 
             tab_stat = "ENABLED" if p.get('tabs_active', True) else "DISABLED"
             title = f"{item['label']} - Jig Tabs & Supports [{tab_stat}]"
@@ -2113,102 +1973,89 @@ class PySideBatchWindow(QMainWindow):
             origin_pt = cam_data['origin_pt']
 
             if res.final_rib_orig is not None and len(res.final_rib_orig) > 0:
-                le = res.final_rib_orig[np.argmin(res.final_rib_orig[:, 0])]
+                le = res.final_rib_orig[np.argmin(final_rib_orig[:, 0])] if 'final_rib_orig' in locals() else res.final_rib_orig[np.argmin(res.final_rib_orig[:, 0])]
                 te = res.final_rib_orig[0]
-                self.ax.plot([le[0], te[0]], [le[1], te[1]], 'k-.', linewidth=0.8, alpha=0.5, label="Chord Line")
+                self.cad_view.add_polyline(np.array([le, te]), "#71717a", width=0.8, style=Qt.DashDotLine, label="Chord Line")
 
             if res.final_rib_mod is not None and len(res.final_rib_mod) > 0:
-                self.ax.plot(res.final_rib_mod[:, 0], res.final_rib_mod[:, 1], color='cornflowerblue',
-                             linestyle=':', linewidth=1.2, alpha=0.7, label="Original Rib Profile")
+                self.cad_view.add_polyline(res.final_rib_mod, "#60a5fa", width=1.2, style=Qt.DotLine, alpha=0.7, label="Original Rib Profile")
 
             poly_supp = cam_data.get('poly_rib_with_supports')
             if poly_supp and not poly_supp.is_empty:
                 for g in (poly_supp.geoms if poly_supp.geom_type == 'MultiPolygon' else [poly_supp]):
                     ext_coords = np.array(g.exterior.coords) + origin_pt
-                    self.ax.plot(ext_coords[:, 0], ext_coords[:, 1], color='navy', linewidth=2.2, label="Supported Rib Contour")
+                    self.cad_view.add_polyline(ext_coords, "#2563eb", width=2.2, label="Supported Rib Contour")
                     for interior in g.interiors:
                         int_coords = np.array(interior.coords) + origin_pt
-                        self.ax.plot(int_coords[:, 0], int_coords[:, 1], color='navy', linestyle='--', linewidth=1.2, label="Support Gap Cutout")
+                        self.cad_view.add_polyline(int_coords, "#2563eb", width=1.2, style=Qt.DashLine, label="Support Gap Cutout")
 
             if cam_data.get('snap_lines'):
                 for s_line in cam_data['snap_lines']:
                     line_coords = np.array(s_line) + origin_pt
-                    self.ax.plot(line_coords[:, 0], line_coords[:, 1], color='magenta', linestyle='--', linewidth=2.0, label="Support Snap Grooves")
+                    self.cad_view.add_polyline(line_coords, "#ec4899", width=2.0, style=Qt.DashLine, label="Support Snap Grooves")
 
             c_m = res.c_m
             d_m = float(p.get('spar_hole_dia', 0.0))
             if d_m > 0:
                 ang = np.linspace(0, 2*np.pi, 60)
                 hm = np.column_stack((c_m[0] + (d_m/2)*np.cos(ang), c_m[1] + (d_m/2)*np.sin(ang)))
-                self.ax.plot(c_m[0], c_m[1], 'kx', markersize=6, label="Main Spar (CNC Origin)")
-                self.ax.plot(hm[:, 0], hm[:, 1], 'r-', linewidth=1.5)
+                self.cad_view.add_marker(c_m[0], c_m[1], shape='x', color="#ef4444", size=5, label="Main Spar (CNC Origin)")
+                self.cad_view.add_polyline(hm, "#ef4444", width=1.5)
 
             d_f = float(p.get('front_spar_dia', 0.0))
             if d_f > 0 and len(res.hole_f) > 0:
-                self.ax.plot(res.c_f[0], res.c_f[1], 'cx', markersize=6)
-                self.ax.plot(res.hole_f[:, 0], res.hole_f[:, 1], 'c-', linewidth=1.5, label="Front Spar")
+                self.cad_view.add_marker(res.c_f[0], res.c_f[1], shape='x', color="#06b6d4", size=5)
+                self.cad_view.add_polyline(res.hole_f, "#06b6d4", width=1.5, label="Front Spar")
 
             d_r = float(p.get('rear_spar_dia', 0.0))
             if d_r > 0 and len(res.hole_r) > 0:
-                self.ax.plot(res.c_r[0], res.c_r[1], 'mx', markersize=6)
-                self.ax.plot(res.hole_r[:, 0], res.hole_r[:, 1], 'm-', linewidth=1.5, label="Rear Spar")
+                self.cad_view.add_marker(res.c_r[0], res.c_r[1], shape='x', color="#d946ef", size=5)
+                self.cad_view.add_polyline(res.hole_r, "#d946ef", width=1.5, label="Rear Spar")
 
             if len(res.hole_b1) > 0:
-                self.ax.plot(res.c_b1[0], res.c_b1[1], 'kx', markersize=4)
-                self.ax.plot(res.hole_b1[:, 0], hole_b1[:, 1], 'r-', linewidth=1.5)
+                self.cad_view.add_marker(res.c_b1[0], res.c_b1[1], shape='x', color="#ef4444", size=4)
+                self.cad_view.add_polyline(res.hole_b1, "#ef4444", width=1.5)
             if len(res.hole_b2) > 0:
-                self.ax.plot(res.c_b2[0], res.c_b2[1], 'kx', markersize=4)
-                self.ax.plot(res.hole_b2[:, 0], hole_b2[:, 1], 'r-', linewidth=1.5)
+                self.cad_view.add_marker(res.c_b2[0], res.c_b2[1], shape='x', color="#ef4444", size=4)
+                self.cad_view.add_polyline(res.hole_b2, "#ef4444", width=1.5)
 
             for diag_pts in res.diag_poly_pts_list:
                 if len(diag_pts) > 0:
-                    self.ax.plot(diag_pts[:, 0], diag_pts[:, 1], color='purple', linestyle='-', linewidth=1.8, label="Diagonal Spar")
+                    self.cad_view.add_polyline(diag_pts, "#a855f7", width=1.8, label="Diagonal Spar")
             for xb in res.xb_r_active:
-                self.ax.plot(xb[:, 0], xb[:, 1], color='orange', linestyle='-', linewidth=1.5)
+                self.cad_view.add_polyline(xb, "#f97316", width=1.5)
             for c in res.active_xb_centers:
-                self.ax.plot(c[0], c[1], marker='x', color='orange', markersize=6, label="X-Brace")
+                self.cad_view.add_marker(c[0], c[1], shape='x', color="#f97316", size=5, label="X-Brace")
 
             for h in res.final_truss_holes:
                 if len(h) > 0:
-                    self.ax.plot(h[:, 0], h[:, 1], color='darkorange', linestyle='-', linewidth=1.5, label="Truss Holes")
+                    self.cad_view.add_polyline(h, "#f97316", width=1.5, label="Truss Holes")
 
             if cam_data.get('outer_tab_centers'):
                 for tx, ty in cam_data['outer_tab_centers']:
-                    self.ax.plot(tx + origin_pt[0], ty + origin_pt[1], marker='s', markersize=8,
-                                 color='gold', markeredgecolor='darkorange', markeredgewidth=1.5, linestyle='None',
-                                 label=f"Outer Tabs (w={cam_data['outer_tab_w']:.1f}mm)")
+                    self.cad_view.add_marker(tx + origin_pt[0], ty + origin_pt[1], shape='s', color='#f59e0b', fill_color='#d97706', size=7,
+                                             label=f"Outer Tabs (w={cam_data['outer_tab_w']:.1f}mm)")
 
             if cam_data.get('shifted_tab_centers'):
                 for tx, ty in cam_data['shifted_tab_centers']:
-                    self.ax.plot(tx + origin_pt[0], ty + origin_pt[1], marker='o', markersize=6,
-                                 color='gold', markeredgecolor='crimson', markeredgewidth=1.2, linestyle='None',
-                                 label=f"Truss Tabs (w={cam_data['tab_width']:.1f}mm)")
+                    self.cad_view.add_marker(tx + origin_pt[0], ty + origin_pt[1], shape='o', color='#eab308', fill_color='#ca8a04', size=5,
+                                             label=f"Truss Tabs (w={cam_data['tab_width']:.1f}mm)")
 
             tab_stat = "ENABLED" if p.get('tabs_active', True) else "DISABLED"
             title = f"{item['label']} - Tabs & Supports [{tab_stat}] (Outer: {cam_data['outer_tab_w']:.1f}mm, Truss: {cam_data['tab_width']:.1f}mm)"
             warnings_list = cam_data.get('warnings', [])
 
-        if warnings_list:
-            self.ax.text(
-                0.5, 0.95, "⚠️ " + " / ".join(warnings_list), transform=self.ax.transAxes,
-                color='white', fontsize=12, fontweight='bold', ha='center', va='top',
-                bbox=dict(facecolor='red', alpha=0.8, edgecolor='none', pad=5)
-            )
+        self.cad_view.set_title(title)
+        self.cad_view.set_warnings(warnings_list)
 
-        self.ax.set_title(title)
-        self.ax.set_xlabel("X (mm)")
-        self.ax.set_ylabel("Y (mm)")
-        handles, labels = self.ax.get_legend_handles_labels()
-        by_label = dict(zip(labels, handles))
-        self.ax.legend(by_label.values(), by_label.keys(), loc='upper right')
-        self._apply_view_limits()
-        self.canvas.draw()
+        if not getattr(self.cad_view, 'user_zoomed', False):
+            self.cad_view.fit_to_data()
+        else:
+            self.cad_view.update()
 
     def draw_cnc_plot(self, item, y_local, idx, is_carbon, te_cut_val, t_rib, p, fast_mode=False):
         cam = SpindleCAMEngine()
-        self.ax.clear()
-        self.ax.grid(True, linestyle='--', alpha=0.7)
-        self.ax.set_aspect('equal', adjustable='datalim')
+        self.cad_view.clear()
 
         if item.get('type') == 'te_balsa':
             res = self.engine.generate_rib_at_y(p, y_local, idx, t_rib, is_carbon=is_carbon, te_cut_override=te_cut_val)
@@ -2232,8 +2079,8 @@ class PySideBatchWindow(QMainWindow):
             title_prefix = f"{item['label']}"
 
         if not cam_data:
-            self.ax.text(0.5, 0.5, "No CAM data available", transform=self.ax.transAxes, ha='center')
-            self.canvas.draw()
+            self.cad_view.set_title("No CAM data available")
+            self.cad_view.update()
             return
 
         tool_dia = cam_data['tool_dia']
@@ -2243,9 +2090,7 @@ class PySideBatchWindow(QMainWindow):
         safe_z = cam_data['safe_z']
 
         # WCS Origin Crosshairs
-        self.ax.axhline(0, color='gray', linestyle=':', linewidth=0.7, alpha=0.6)
-        self.ax.axvline(0, color='gray', linestyle=':', linewidth=0.7, alpha=0.6)
-        self.ax.plot(0, 0, marker='+', markersize=14, color='red', markeredgewidth=2.0, label="CNC Origin (0,0)")
+        self.cad_view.add_marker(0, 0, shape='+', color='#ef4444', size=12, width=2.0, label="CNC Origin (0,0)")
 
         # Part silhouette
         if item.get('type') == 'te_balsa':
@@ -2258,15 +2103,15 @@ class PySideBatchWindow(QMainWindow):
         if poly_part and not poly_part.is_empty:
             for g in (poly_part.geoms if poly_part.geom_type == 'MultiPolygon' else [poly_part]):
                 ext = np.array(g.exterior.coords)
-                self.ax.plot(ext[:, 0], ext[:, 1], color='steelblue', linestyle='--', linewidth=1.0, alpha=0.5, label="Part Outline (Ref)")
+                self.cad_view.add_polyline(ext, "#38bdf8", width=1.0, style=Qt.DashLine, alpha=0.5, label="Part Outline (Ref)")
                 for interior in g.interiors:
                     inte = np.array(interior.coords)
-                    self.ax.plot(inte[:, 0], inte[:, 1], color='steelblue', linestyle=':', linewidth=0.8, alpha=0.4)
+                    self.cad_view.add_polyline(inte, "#38bdf8", width=0.8, style=Qt.DotLine, alpha=0.4)
 
         if item.get('type') == 'te_balsa' and cam_data.get('wcs_holes'):
             for wh in cam_data['wcs_holes']:
                 wh_arr = np.array(wh)
-                self.ax.plot(wh_arr[:, 0], wh_arr[:, 1], color='crimson', linestyle=':', linewidth=0.9, alpha=0.6)
+                self.cad_view.add_polyline(wh_arr, "#ef4444", width=0.9, style=Qt.DotLine, alpha=0.6)
 
         from shapely.geometry import LineString
         curr_pos = (0.0, 0.0)
@@ -2278,12 +2123,11 @@ class PySideBatchWindow(QMainWindow):
                 continue
             start_pt = path_3d[0]
 
-            self.ax.plot([curr_pos[0], start_pt[0]], [curr_pos[1], start_pt[1]],
-                         color='deepskyblue', linestyle=':', linewidth=1.2, alpha=0.85, label="Rapid Move (G0)")
+            self.cad_view.add_polyline([[curr_pos[0], curr_pos[1]], [start_pt[0], start_pt[1]]],
+                                      "#38bdf8", width=1.2, style=Qt.DotLine, alpha=0.85, label="Rapid Move (G0)")
 
-            self.ax.plot(start_pt[0], start_pt[1], marker='o', markersize=5,
-                         color='limegreen', markeredgecolor='darkgreen', markeredgewidth=1.2,
-                         linestyle='None', label="Plunge Point (G1)")
+            self.cad_view.add_marker(start_pt[0], start_pt[1], shape='o',
+                                     color='#22c55e', fill_color='#15803d', size=5, label="Plunge Point (G1)")
 
             pts_xy = np.array([[pt[0], pt[1]] for pt in path_3d])
             try:
@@ -2291,11 +2135,11 @@ class PySideBatchWindow(QMainWindow):
                 swath = ls.buffer(tool_radius, cap_style=1)
                 if getattr(swath, 'geom_type', '') == 'Polygon':
                     sw_c = np.array(swath.exterior.coords)
-                    self.ax.fill(sw_c[:, 0], sw_c[:, 1], color='powderblue', alpha=0.25, label=f"Cut Swath (ø{tool_dia:.1f}mm)")
+                    self.cad_view.add_polygon(sw_c, fill_color="#38bdf8", alpha=0.25, label=f"Cut Swath (ø{tool_dia:.1f}mm)")
                 elif getattr(swath, 'geom_type', '') == 'MultiPolygon':
                     for sg in swath.geoms:
                         sw_c = np.array(sg.exterior.coords)
-                        self.ax.fill(sw_c[:, 0], sw_c[:, 1], color='powderblue', alpha=0.25, label=f"Cut Swath (ø{tool_dia:.1f}mm)")
+                        self.cad_view.add_polygon(sw_c, fill_color="#38bdf8", alpha=0.25, label=f"Cut Swath (ø{tool_dia:.1f}mm)")
             except Exception:
                 pass
 
@@ -2303,15 +2147,13 @@ class PySideBatchWindow(QMainWindow):
                 p1 = path_3d[k]
                 p2 = path_3d[k+1]
                 avg_z = (p1[2] + p2[2]) / 2.0
-                x_seg = [p1[0], p2[0]]
-                y_seg = [p1[1], p2[1]]
 
                 if tp.get('specific_z') is not None:
-                    self.ax.plot(x_seg, y_seg, color='magenta', linestyle='--', linewidth=2.0, label="Snap Groove Cut")
+                    self.cad_view.add_polyline([[p1[0], p1[1]], [p2[0], p2[1]]], color='#d946ef', style=Qt.DashLine, width=2.0, label="Snap Groove Cut")
                 elif avg_z > cut_z + 0.1:
-                    self.ax.plot(x_seg, y_seg, color='orangered', linewidth=2.6, label=f"Tab Ramp Cut (Z={tab_z:.1f})")
+                    self.cad_view.add_polyline([[p1[0], p1[1]], [p2[0], p2[1]]], color='#f97316', width=2.6, label=f"Tab Ramp Cut (Z={tab_z:.1f})")
                 else:
-                    self.ax.plot(x_seg, y_seg, color='navy', linewidth=1.8, label=f"Full Cut (Z={cut_z:.1f})")
+                    self.cad_view.add_polyline([[p1[0], p1[1]], [p2[0], p2[1]]], color='#2563eb', width=1.8, label=f"Full Cut (Z={cut_z:.1f})")
 
             num_arrows = 3 if tp['is_outer'] and len(path_3d) > 20 else 1
             step = len(path_3d) // (num_arrows + 1)
@@ -2322,28 +2164,19 @@ class PySideBatchWindow(QMainWindow):
                     p_curr = path_3d[idx_a]
                     dx, dy = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
                     if np.hypot(dx, dy) > 1e-3:
-                        self.ax.annotate('', xy=(p_curr[0], p_curr[1]), xytext=(p_prev[0], p_prev[1]),
-                                         arrowprops=dict(arrowstyle="-|>", color='crimson', lw=1.5, mutation_scale=12))
+                        self.cad_view.add_arrow(p_prev, p_curr, color='#ef4444', head_size=10)
 
             end_pt = path_3d[-1]
-            self.ax.plot(end_pt[0], end_pt[1], marker='x', markersize=5,
-                         color='red', markeredgewidth=1.6, linestyle='None', label="Retract Point (G0)")
-
+            self.cad_view.add_marker(end_pt[0], end_pt[1], shape='x', color='#ef4444', size=5, width=1.6, label="Retract Point (G0)")
             curr_pos = (end_pt[0], end_pt[1])
 
         title = f"{title_prefix} - CNC Toolpath [Tool: ø{tool_dia:.1f}mm | Feed: {cam_data['feed_rate']:.0f} mm/min | {cam_data['milling_dir']}]"
-        if cam_data.get('warnings'):
-            self.ax.text(
-                0.5, 0.95, "⚠️ " + " / ".join(cam_data['warnings']), transform=self.ax.transAxes,
-                color='white', fontsize=12, fontweight='bold', ha='center', va='top',
-                bbox=dict(facecolor='red', alpha=0.8, edgecolor='none', pad=5)
-            )
+        self.cad_view.set_title(title)
+        self.cad_view.set_warnings(cam_data.get('warnings', []))
 
-        self.ax.set_title(title)
         if item.get('type') == 'te_balsa':
-            self.ax.set_xlabel("X relative to Stock Origin (mm)")
-            self.ax.set_ylabel("Y relative to Stock Origin (mm)")
-            if not getattr(self, 'user_zoomed', False):
+            self.cad_view.set_labels("X rel to Stock Origin (mm)", "Y rel to Stock Origin (mm)")
+            if not getattr(self.cad_view, 'user_zoomed', False):
                 all_tp_pts = []
                 for tp in cam_data.get('toolpaths', []):
                     all_tp_pts.extend([[pt[0], pt[1]] for pt in tp.get('path_3d', [])])
@@ -2351,17 +2184,17 @@ class PySideBatchWindow(QMainWindow):
                     tp_arr = np.array(all_tp_pts)
                     pad_x = max((float(np.max(tp_arr[:, 0])) - float(np.min(tp_arr[:, 0]))) * 0.15, 10.0)
                     pad_y = max((float(np.max(tp_arr[:, 1])) - float(np.min(tp_arr[:, 1]))) * 0.25, 10.0)
-                    self.ax.set_xlim([float(np.min(tp_arr[:, 0])) - pad_x, float(np.max(tp_arr[:, 0])) + pad_x])
-                    self.ax.set_ylim([float(np.min(tp_arr[:, 1])) - pad_y, float(np.max(tp_arr[:, 1])) + pad_y])
+                    self.cad_view.set_custom_limits(
+                        (float(np.min(tp_arr[:, 0])) - pad_x, float(np.max(tp_arr[:, 0])) + pad_x),
+                        (float(np.min(tp_arr[:, 1])) - pad_y, float(np.max(tp_arr[:, 1])) + pad_y)
+                    )
         else:
-            self.ax.set_xlabel("X relative to Main Spar (mm)")
-            self.ax.set_ylabel("Y relative to Main Spar (mm)")
+            self.cad_view.set_labels("X rel to Main Spar (mm)", "Y rel to Main Spar (mm)")
 
-        handles, labels = self.ax.get_legend_handles_labels()
-        by_label = dict(zip(labels, handles))
-        self.ax.legend(by_label.values(), by_label.keys(), loc='upper right')
-        self._apply_view_limits()
-        self.canvas.draw()
+        if not getattr(self.cad_view, 'user_zoomed', False):
+            self.cad_view.fit_to_data()
+        else:
+            self.cad_view.update()
 
     # ==========================================
     # エクスポート & サブウィンドウ連携
