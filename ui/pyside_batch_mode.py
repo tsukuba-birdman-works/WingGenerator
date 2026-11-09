@@ -955,15 +955,17 @@ class PySideBatchWindow(QMainWindow):
 
         grp_preview = QGroupBox("Preview & CAD Viewport")
         preview_layout = QVBoxLayout(grp_preview)
-        preview_layout.setContentsMargins(6, 12, 6, 6)
-        preview_layout.setSpacing(4)
+        preview_layout.setContentsMargins(4, 4, 4, 4)
+        preview_layout.setSpacing(2)
 
-        # コントロール行 1: プレビューモード & アイテム選択
+        # 超コンパクト・スリム 1行コントロールバー (高さ28pxに完全集約)
         ctrl_frame = QWidget()
+        ctrl_frame.setFixedHeight(28)
         ctrl_lay = QHBoxLayout(ctrl_frame)
         ctrl_lay.setContentsMargins(0, 0, 0, 0)
-        ctrl_lay.setSpacing(6)
+        ctrl_lay.setSpacing(4)
 
+        # 1. プレビューモード選択
         ctrl_lay.addWidget(QLabel("Mode:"))
         self.combo_main_view_mode = QComboBox()
         self.combo_main_view_mode.addItems([
@@ -975,23 +977,96 @@ class PySideBatchWindow(QMainWindow):
         self.combo_main_view_mode.currentIndexChanged.connect(self._on_main_view_mode_changed)
         ctrl_lay.addWidget(self.combo_main_view_mode)
 
-        self.lbl_select_rib = QLabel("Select Rib:")
+        # 2. リブ選択 (2D / 3D Single 時)
+        self.lbl_select_rib = QLabel("Rib:")
         ctrl_lay.addWidget(self.lbl_select_rib)
         self.combo_rib = QComboBox()
         self.combo_rib.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_rib.currentIndexChanged.connect(self.on_rib_select_fast)
         ctrl_lay.addWidget(self.combo_rib)
 
-        self.lbl_view_style = QLabel("2D Style:")
+        # 3. 2D スタイル選択 (2D 時)
+        self.lbl_view_style = QLabel("Style:")
         ctrl_lay.addWidget(self.lbl_view_style)
         self.combo_preview_mode = QComboBox()
         self.combo_preview_mode.addItems(["Auto (Tab)", "Standard", "Tabs & Supports", "CNC Toolpath"])
         self.combo_preview_mode.currentIndexChanged.connect(lambda idx: self.update_preview_full())
         ctrl_lay.addWidget(self.combo_preview_mode)
 
-        btn_gen_all = QPushButton("Generate ALL")
-        btn_gen_all.clicked.connect(lambda: self.update_preview_full())
-        ctrl_lay.addWidget(btn_gen_all)
+        # 4. モード別インラインコントロール (QStackedWidget - 1行に埋め込み)
+        self.mode_ctrl_stack = QStackedWidget()
+        self.mode_ctrl_stack.setFixedHeight(28)
+
+        # --- 2D用: Local Angle ---
+        self.frame_2d_ctrl = QWidget()
+        lay_2d = QHBoxLayout(self.frame_2d_ctrl)
+        lay_2d.setContentsMargins(0, 0, 0, 0)
+        lay_2d.setSpacing(3)
+        lay_2d.addWidget(QLabel("Angle:"))
+        self.txt_local_angle = QLineEdit("60.0")
+        self.txt_local_angle.setFixedWidth(45)
+        self.local_truss_angle.attach_widget(self.txt_local_angle)
+        lay_2d.addWidget(self.txt_local_angle)
+        btn_apply_angle = QPushButton("Set")
+        btn_apply_angle.setFixedWidth(36)
+        btn_apply_angle.clicked.connect(self.apply_local_angle_full)
+        lay_2d.addWidget(btn_apply_angle)
+        self.mode_ctrl_stack.addWidget(self.frame_2d_ctrl)
+
+        # --- 3D Single用: Cam & Wire ---
+        self.frame_3d_single = QWidget()
+        lay_3d_s = QHBoxLayout(self.frame_3d_single)
+        lay_3d_s.setContentsMargins(0, 0, 0, 0)
+        lay_3d_s.setSpacing(4)
+        lay_3d_s.addWidget(QLabel("Cam:"))
+        self.combo_cam_single = QComboBox()
+        self.combo_cam_single.addItems(["Iso", "Top", "Front", "Side", "Fit"])
+        self.combo_cam_single.currentIndexChanged.connect(self._on_cam_preset_selected)
+        lay_3d_s.addWidget(self.combo_cam_single)
+        self.chk_3d_wire = QCheckBox("Wire")
+        self.chk_3d_wire.setChecked(False)
+        self.chk_3d_wire.toggled.connect(lambda val: self.cad_3d_view.set_show_wireframe(val))
+        lay_3d_s.addWidget(self.chk_3d_wire)
+        self.mode_ctrl_stack.addWidget(self.frame_3d_single)
+
+        # --- 3D Full Wing用: Cam, Toggles & Update ---
+        self.frame_3d_full = QWidget()
+        lay_3d_f = QHBoxLayout(self.frame_3d_full)
+        lay_3d_f.setContentsMargins(0, 0, 0, 0)
+        lay_3d_f.setSpacing(4)
+        lay_3d_f.addWidget(QLabel("Cam:"))
+        self.combo_cam_full = QComboBox()
+        self.combo_cam_full.addItems(["Iso", "Top", "Front", "Side", "Fit"])
+        self.combo_cam_full.currentIndexChanged.connect(self._on_cam_preset_selected)
+        lay_3d_f.addWidget(self.combo_cam_full)
+
+        self.chk_3d_ribs = QCheckBox("Ribs")
+        self.chk_3d_ribs.setChecked(True)
+        self.chk_3d_ribs.toggled.connect(lambda val: self.cad_3d_view.set_show_ribs(val))
+        lay_3d_f.addWidget(self.chk_3d_ribs)
+
+        self.chk_3d_spars = QCheckBox("Spars")
+        self.chk_3d_spars.setChecked(True)
+        self.chk_3d_spars.toggled.connect(lambda val: self.cad_3d_view.set_show_spars(val))
+        lay_3d_f.addWidget(self.chk_3d_spars)
+
+        self.chk_3d_skins = QCheckBox("Skins")
+        self.chk_3d_skins.setChecked(False)
+        self.chk_3d_skins.toggled.connect(lambda val: self.cad_3d_view.set_show_skins(val))
+        lay_3d_f.addWidget(self.chk_3d_skins)
+
+        self.btn_update_wing_3d = QPushButton("Update")
+        self.btn_update_wing_3d.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold;")
+        self.btn_update_wing_3d.clicked.connect(lambda: self.draw_3d_full_wing(force_rebuild=True))
+        lay_3d_f.addWidget(self.btn_update_wing_3d)
+
+        self.mode_ctrl_stack.addWidget(self.frame_3d_full)
+        ctrl_lay.addWidget(self.mode_ctrl_stack)
+
+        # 5. 右端アクション
+        self.btn_gen_all = QPushButton("Gen ALL")
+        self.btn_gen_all.clicked.connect(lambda: self.update_preview_full())
+        ctrl_lay.addWidget(self.btn_gen_all)
 
         btn_fea = QPushButton("Run FEA")
         btn_fea.setStyleSheet("background-color: #7c3aed; color: white; font-weight: bold;")
@@ -999,131 +1074,6 @@ class PySideBatchWindow(QMainWindow):
         ctrl_lay.addWidget(btn_fea)
 
         preview_layout.addWidget(ctrl_frame)
-
-        # コントロール行 2 (QStackedWidget): 2D用操作ツールバー vs 3D用操作ツールバー
-        self.toolbar_stack = QStackedWidget()
-
-        # Page 0: 2D 操作ツールバー (局所角度調整 & 2Dズーム)
-        self.frame_ctrl_2d = QWidget()
-        lay_2d = QHBoxLayout(self.frame_ctrl_2d)
-        lay_2d.setContentsMargins(0, 0, 0, 0)
-        lay_2d.setSpacing(6)
-
-        lay_2d.addWidget(QLabel("Local Angle Override:"))
-        self.txt_local_angle = QLineEdit("60.0")
-        self.txt_local_angle.setFixedWidth(70)
-        self.local_truss_angle.attach_widget(self.txt_local_angle)
-        lay_2d.addWidget(self.txt_local_angle)
-
-        btn_apply_angle = QPushButton("Apply Local Angle")
-        btn_apply_angle.clicked.connect(self.apply_local_angle_full)
-        lay_2d.addWidget(btn_apply_angle)
-
-        line = QFrame()
-        line.setFrameShape(QFrame.VLine)
-        line.setFrameShadow(QFrame.Sunken)
-        lay_2d.addWidget(line)
-
-        lay_2d.addWidget(QLabel("Zoom:"))
-        btn_zin = QPushButton("＋")
-        btn_zin.setFixedWidth(28)
-        btn_zin.clicked.connect(self.zoom_in)
-        lay_2d.addWidget(btn_zin)
-
-        btn_zout = QPushButton("－")
-        btn_zout.setFixedWidth(28)
-        btn_zout.clicked.connect(self.zoom_out)
-        lay_2d.addWidget(btn_zout)
-
-        btn_reset = QPushButton("Reset View")
-        btn_reset.clicked.connect(self.reset_view)
-        lay_2d.addWidget(btn_reset)
-
-        lbl_hint = QLabel("(Wheel: Zoom | Middle/Right Drag: Pan | Dbl-click: Reset)")
-        lbl_hint.setStyleSheet("color: #64748b; font-size: 10px;")
-        lay_2d.addWidget(lbl_hint)
-        lay_2d.addStretch()
-
-        self.toolbar_stack.addWidget(self.frame_ctrl_2d)
-
-        # Page 1: 3D 操作ツールバー (視点プリセット & 表示トグル)
-        self.frame_ctrl_3d = QWidget()
-        lay_3d = QHBoxLayout(self.frame_ctrl_3d)
-        lay_3d.setContentsMargins(0, 0, 0, 0)
-        lay_3d.setSpacing(6)
-
-        lay_3d.addWidget(QLabel("Camera:"))
-        btn_iso = QPushButton("Iso")
-        btn_iso.setFixedWidth(40)
-        btn_iso.clicked.connect(lambda: self.cad_3d_view.set_isometric_view())
-        lay_3d.addWidget(btn_iso)
-
-        btn_top = QPushButton("Top")
-        btn_top.setFixedWidth(40)
-        btn_top.clicked.connect(lambda: self.cad_3d_view.set_top_view())
-        lay_3d.addWidget(btn_top)
-
-        btn_front = QPushButton("Front")
-        btn_front.setFixedWidth(46)
-        btn_front.clicked.connect(lambda: self.cad_3d_view.set_front_view())
-        lay_3d.addWidget(btn_front)
-
-        btn_side = QPushButton("Side")
-        btn_side.setFixedWidth(44)
-        btn_side.clicked.connect(lambda: self.cad_3d_view.set_side_view())
-        lay_3d.addWidget(btn_side)
-
-        btn_reset_3d = QPushButton("Fit")
-        btn_reset_3d.setFixedWidth(40)
-        btn_reset_3d.clicked.connect(lambda: self.cad_3d_view.fit_to_content())
-        lay_3d.addWidget(btn_reset_3d)
-
-        line3 = QFrame()
-        line3.setFrameShape(QFrame.VLine)
-        line3.setFrameShadow(QFrame.Sunken)
-        lay_3d.addWidget(line3)
-
-        self.chk_3d_solid = QCheckBox("Solid")
-        self.chk_3d_solid.setChecked(True)
-        self.chk_3d_solid.toggled.connect(lambda val: self.cad_3d_view.set_show_solid(val))
-        lay_3d.addWidget(self.chk_3d_solid)
-
-        self.chk_3d_wire = QCheckBox("Wire")
-        self.chk_3d_wire.setChecked(False)
-        self.chk_3d_wire.toggled.connect(lambda val: self.cad_3d_view.set_show_wireframe(val))
-        lay_3d.addWidget(self.chk_3d_wire)
-
-        # 翼全体用トグル
-        line4 = QFrame()
-        line4.setFrameShape(QFrame.VLine)
-        line4.setFrameShadow(QFrame.Sunken)
-        lay_3d.addWidget(line4)
-
-        self.chk_3d_ribs = QCheckBox("Ribs")
-        self.chk_3d_ribs.setChecked(True)
-        self.chk_3d_ribs.toggled.connect(lambda val: self.cad_3d_view.set_show_ribs(val))
-        lay_3d.addWidget(self.chk_3d_ribs)
-
-        self.chk_3d_spars = QCheckBox("Spars")
-        self.chk_3d_spars.setChecked(True)
-        self.chk_3d_spars.toggled.connect(lambda val: self.cad_3d_view.set_show_spars(val))
-        lay_3d.addWidget(self.chk_3d_spars)
-
-        self.chk_3d_skins = QCheckBox("Skins")
-        self.chk_3d_skins.setChecked(False)
-        self.chk_3d_skins.toggled.connect(lambda val: self.cad_3d_view.set_show_skins(val))
-        lay_3d.addWidget(self.chk_3d_skins)
-
-        self.btn_update_wing_3d = QPushButton("Update Full Wing")
-        self.btn_update_wing_3d.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold;")
-        self.btn_update_wing_3d.clicked.connect(lambda: self.draw_3d_full_wing(force_rebuild=True))
-        lay_3d.addWidget(self.btn_update_wing_3d)
-
-        lay_3d.addStretch()
-
-        self.toolbar_stack.addWidget(self.frame_ctrl_2d)
-        self.toolbar_stack.addWidget(self.frame_ctrl_3d)
-        preview_layout.addWidget(self.toolbar_stack)
 
         # ビューポート (QStackedWidget): 2D CAD vs 3D CAD
         self.preview_stack = QStackedWidget()
@@ -1817,42 +1767,50 @@ class PySideBatchWindow(QMainWindow):
         return self.engine.get_local_params(p, y_local)
 
     # --- プレビュー更新ルーチン ---
+    def _on_cam_preset_selected(self, idx):
+        """カメラプリセットコンボボックスの選択イベント"""
+        sender = self.sender()
+        text = sender.currentText() if sender else "Iso"
+        if text == "Iso":
+            self.cad_3d_view.set_isometric_view()
+        elif text == "Top":
+            self.cad_3d_view.set_top_view()
+        elif text == "Front":
+            self.cad_3d_view.set_front_view()
+        elif text == "Side":
+            self.cad_3d_view.set_side_view()
+        elif text == "Fit":
+            self.cad_3d_view.fit_to_content()
+
     def _on_main_view_mode_changed(self, idx):
         """プレビュー表示モード（2D / 3D Single / 3D Full Wing）の切り替え"""
         mode = self.combo_main_view_mode.currentText()
         if mode == "2D Preview":
             self.preview_stack.setCurrentIndex(0)
-            self.toolbar_stack.setCurrentIndex(0)
+            self.mode_ctrl_stack.setCurrentIndex(0)
             self.lbl_select_rib.show()
             self.combo_rib.show()
             self.lbl_view_style.show()
             self.combo_preview_mode.show()
+            self.btn_gen_all.show()
             self.update_preview_full()
         elif mode == "3D Single Model":
             self.preview_stack.setCurrentIndex(1)
-            self.toolbar_stack.setCurrentIndex(1)
+            self.mode_ctrl_stack.setCurrentIndex(1)
             self.lbl_select_rib.show()
             self.combo_rib.show()
             self.lbl_view_style.show()
             self.combo_preview_mode.show()
-            # 翼全体用トグルは隠す
-            self.chk_3d_ribs.hide()
-            self.chk_3d_spars.hide()
-            self.chk_3d_skins.hide()
-            self.btn_update_wing_3d.hide()
+            self.btn_gen_all.hide()
             self.update_preview_full()
         elif mode == "3D Full Wing":
             self.preview_stack.setCurrentIndex(1)
-            self.toolbar_stack.setCurrentIndex(1)
+            self.mode_ctrl_stack.setCurrentIndex(2)
             self.lbl_select_rib.hide()
             self.combo_rib.hide()
             self.lbl_view_style.hide()
             self.combo_preview_mode.hide()
-            # 翼全体用トグルを表示
-            self.chk_3d_ribs.show()
-            self.chk_3d_spars.show()
-            self.chk_3d_skins.show()
-            self.btn_update_wing_3d.show()
+            self.btn_gen_all.hide()
             self.update_preview_full()
 
     def update_preview_fast(self, *args):
