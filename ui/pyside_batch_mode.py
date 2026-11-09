@@ -19,10 +19,12 @@ try:
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QGridLayout, QFormLayout, QTabWidget, QScrollArea, QGroupBox,
         QLabel, QLineEdit, QCheckBox, QComboBox, QPushButton,
-        QSplitter, QFileDialog, QMessageBox, QFrame, QSizePolicy
+        QSplitter, QFileDialog, QMessageBox, QFrame, QSizePolicy,
+        QStackedWidget
     )
     from PySide6.QtGui import QFont, QColor
     from ui.rib_cad_2d_widget import RibCAD2DWidget
+    from ui.rib_cad_3d_widget import RibCAD3DWidget
     PYSIDE6_AVAILABLE = True
 except ImportError:
     PYSIDE6_AVAILABLE = False
@@ -951,24 +953,37 @@ class PySideBatchWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(4)
 
-        grp_preview = QGroupBox("Rib Preview")
+        grp_preview = QGroupBox("Preview & CAD Viewport")
         preview_layout = QVBoxLayout(grp_preview)
         preview_layout.setContentsMargins(6, 12, 6, 6)
         preview_layout.setSpacing(4)
 
-        # コントロール行
+        # コントロール行 1: プレビューモード & アイテム選択
         ctrl_frame = QWidget()
         ctrl_lay = QHBoxLayout(ctrl_frame)
         ctrl_lay.setContentsMargins(0, 0, 0, 0)
         ctrl_lay.setSpacing(6)
 
-        ctrl_lay.addWidget(QLabel("Select Rib:"))
+        ctrl_lay.addWidget(QLabel("Mode:"))
+        self.combo_main_view_mode = QComboBox()
+        self.combo_main_view_mode.addItems([
+            "2D Preview",
+            "3D Single Model",
+            "3D Full Wing"
+        ])
+        self.combo_main_view_mode.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        self.combo_main_view_mode.currentIndexChanged.connect(self._on_main_view_mode_changed)
+        ctrl_lay.addWidget(self.combo_main_view_mode)
+
+        self.lbl_select_rib = QLabel("Select Rib:")
+        ctrl_lay.addWidget(self.lbl_select_rib)
         self.combo_rib = QComboBox()
         self.combo_rib.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_rib.currentIndexChanged.connect(self.on_rib_select_fast)
         ctrl_lay.addWidget(self.combo_rib)
 
-        ctrl_lay.addWidget(QLabel("View:"))
+        self.lbl_view_style = QLabel("2D Style:")
+        ctrl_lay.addWidget(self.lbl_view_style)
         self.combo_preview_mode = QComboBox()
         self.combo_preview_mode.addItems(["Auto (Tab)", "Standard", "Tabs & Supports", "CNC Toolpath"])
         self.combo_preview_mode.currentIndexChanged.connect(lambda idx: self.update_preview_full())
@@ -985,54 +1000,142 @@ class PySideBatchWindow(QMainWindow):
 
         preview_layout.addWidget(ctrl_frame)
 
-        # 局所角度調整 & ズーム操作行
-        angle_frame = QWidget()
-        angle_lay = QHBoxLayout(angle_frame)
-        angle_lay.setContentsMargins(0, 0, 0, 0)
-        angle_lay.setSpacing(6)
+        # コントロール行 2 (QStackedWidget): 2D用操作ツールバー vs 3D用操作ツールバー
+        self.toolbar_stack = QStackedWidget()
 
-        angle_lay.addWidget(QLabel("Local Angle Override:"))
+        # Page 0: 2D 操作ツールバー (局所角度調整 & 2Dズーム)
+        self.frame_ctrl_2d = QWidget()
+        lay_2d = QHBoxLayout(self.frame_ctrl_2d)
+        lay_2d.setContentsMargins(0, 0, 0, 0)
+        lay_2d.setSpacing(6)
+
+        lay_2d.addWidget(QLabel("Local Angle Override:"))
         self.txt_local_angle = QLineEdit("60.0")
         self.txt_local_angle.setFixedWidth(70)
         self.local_truss_angle.attach_widget(self.txt_local_angle)
-        angle_lay.addWidget(self.txt_local_angle)
+        lay_2d.addWidget(self.txt_local_angle)
 
         btn_apply_angle = QPushButton("Apply Local Angle")
         btn_apply_angle.clicked.connect(self.apply_local_angle_full)
-        angle_lay.addWidget(btn_apply_angle)
+        lay_2d.addWidget(btn_apply_angle)
 
-        # 縦セパレータ
         line = QFrame()
         line.setFrameShape(QFrame.VLine)
         line.setFrameShadow(QFrame.Sunken)
-        angle_lay.addWidget(line)
+        lay_2d.addWidget(line)
 
-        angle_lay.addWidget(QLabel("Zoom:"))
+        lay_2d.addWidget(QLabel("Zoom:"))
         btn_zin = QPushButton("＋")
         btn_zin.setFixedWidth(28)
         btn_zin.clicked.connect(self.zoom_in)
-        angle_lay.addWidget(btn_zin)
+        lay_2d.addWidget(btn_zin)
 
         btn_zout = QPushButton("－")
         btn_zout.setFixedWidth(28)
         btn_zout.clicked.connect(self.zoom_out)
-        angle_lay.addWidget(btn_zout)
+        lay_2d.addWidget(btn_zout)
 
         btn_reset = QPushButton("Reset View")
         btn_reset.clicked.connect(self.reset_view)
-        angle_lay.addWidget(btn_reset)
+        lay_2d.addWidget(btn_reset)
 
         lbl_hint = QLabel("(Wheel: Zoom | Middle/Right Drag: Pan | Dbl-click: Reset)")
         lbl_hint.setStyleSheet("color: #64748b; font-size: 10px;")
-        angle_lay.addWidget(lbl_hint)
-        angle_lay.addStretch()
+        lay_2d.addWidget(lbl_hint)
+        lay_2d.addStretch()
 
-        preview_layout.addWidget(angle_frame)
+        self.toolbar_stack.addWidget(self.frame_ctrl_2d)
 
-        # QPainter ベースの超軽量 2D CAD キャンバス
+        # Page 1: 3D 操作ツールバー (視点プリセット & 表示トグル)
+        self.frame_ctrl_3d = QWidget()
+        lay_3d = QHBoxLayout(self.frame_ctrl_3d)
+        lay_3d.setContentsMargins(0, 0, 0, 0)
+        lay_3d.setSpacing(6)
+
+        lay_3d.addWidget(QLabel("Camera:"))
+        btn_iso = QPushButton("Iso")
+        btn_iso.setFixedWidth(40)
+        btn_iso.clicked.connect(lambda: self.cad_3d_view.set_isometric_view())
+        lay_3d.addWidget(btn_iso)
+
+        btn_top = QPushButton("Top")
+        btn_top.setFixedWidth(40)
+        btn_top.clicked.connect(lambda: self.cad_3d_view.set_top_view())
+        lay_3d.addWidget(btn_top)
+
+        btn_front = QPushButton("Front")
+        btn_front.setFixedWidth(46)
+        btn_front.clicked.connect(lambda: self.cad_3d_view.set_front_view())
+        lay_3d.addWidget(btn_front)
+
+        btn_side = QPushButton("Side")
+        btn_side.setFixedWidth(44)
+        btn_side.clicked.connect(lambda: self.cad_3d_view.set_side_view())
+        lay_3d.addWidget(btn_side)
+
+        btn_reset_3d = QPushButton("Fit")
+        btn_reset_3d.setFixedWidth(40)
+        btn_reset_3d.clicked.connect(lambda: self.cad_3d_view.fit_to_content())
+        lay_3d.addWidget(btn_reset_3d)
+
+        line3 = QFrame()
+        line3.setFrameShape(QFrame.VLine)
+        line3.setFrameShadow(QFrame.Sunken)
+        lay_3d.addWidget(line3)
+
+        self.chk_3d_solid = QCheckBox("Solid")
+        self.chk_3d_solid.setChecked(True)
+        self.chk_3d_solid.toggled.connect(lambda val: self.cad_3d_view.set_show_solid(val))
+        lay_3d.addWidget(self.chk_3d_solid)
+
+        self.chk_3d_wire = QCheckBox("Wire")
+        self.chk_3d_wire.setChecked(False)
+        self.chk_3d_wire.toggled.connect(lambda val: self.cad_3d_view.set_show_wireframe(val))
+        lay_3d.addWidget(self.chk_3d_wire)
+
+        # 翼全体用トグル
+        line4 = QFrame()
+        line4.setFrameShape(QFrame.VLine)
+        line4.setFrameShadow(QFrame.Sunken)
+        lay_3d.addWidget(line4)
+
+        self.chk_3d_ribs = QCheckBox("Ribs")
+        self.chk_3d_ribs.setChecked(True)
+        self.chk_3d_ribs.toggled.connect(lambda val: self.cad_3d_view.set_show_ribs(val))
+        lay_3d.addWidget(self.chk_3d_ribs)
+
+        self.chk_3d_spars = QCheckBox("Spars")
+        self.chk_3d_spars.setChecked(True)
+        self.chk_3d_spars.toggled.connect(lambda val: self.cad_3d_view.set_show_spars(val))
+        lay_3d.addWidget(self.chk_3d_spars)
+
+        self.chk_3d_skins = QCheckBox("Skins")
+        self.chk_3d_skins.setChecked(False)
+        self.chk_3d_skins.toggled.connect(lambda val: self.cad_3d_view.set_show_skins(val))
+        lay_3d.addWidget(self.chk_3d_skins)
+
+        self.btn_update_wing_3d = QPushButton("Update Full Wing")
+        self.btn_update_wing_3d.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold;")
+        self.btn_update_wing_3d.clicked.connect(lambda: self.draw_3d_full_wing(force_rebuild=True))
+        lay_3d.addWidget(self.btn_update_wing_3d)
+
+        lay_3d.addStretch()
+
+        self.toolbar_stack.addWidget(self.frame_ctrl_2d)
+        self.toolbar_stack.addWidget(self.frame_ctrl_3d)
+        preview_layout.addWidget(self.toolbar_stack)
+
+        # ビューポート (QStackedWidget): 2D CAD vs 3D CAD
+        self.preview_stack = QStackedWidget()
         self.cad_view = RibCAD2DWidget()
         self.cad_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        preview_layout.addWidget(self.cad_view)
+        self.preview_stack.addWidget(self.cad_view)
+
+        self.cad_3d_view = RibCAD3DWidget()
+        self.cad_3d_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.preview_stack.addWidget(self.cad_3d_view)
+
+        preview_layout.addWidget(self.preview_stack)
         self.canvas = self.cad_view  # エイリアス互換
 
         right_layout.addWidget(grp_preview)
@@ -1500,6 +1603,7 @@ class PySideBatchWindow(QMainWindow):
     def calculate_y_positions(self):
         if getattr(self, 'is_updating_ui', False):
             return
+        self._cached_full_wing_key = None
         try:
             span = self.safe_float(self.wing_span)
             interval = self.safe_float(self.rib_interval)
@@ -1679,19 +1783,30 @@ class PySideBatchWindow(QMainWindow):
             self.cad_view.user_zoomed = val
 
     def zoom_in(self):
-        if hasattr(self, 'cad_view'):
+        if hasattr(self, 'preview_stack') and self.preview_stack.currentIndex() == 1:
+            if hasattr(self, 'cad_3d_view'):
+                self.cad_3d_view.dist = float(np.clip(self.cad_3d_view.dist * 0.85, 20.0, 50000.0))
+                self.cad_3d_view.update()
+        elif hasattr(self, 'cad_view'):
             self.cad_view.scale = min(self.cad_view.scale * 1.25, 150.0)
             self.cad_view.user_zoomed = True
             self.cad_view.update()
 
     def zoom_out(self):
-        if hasattr(self, 'cad_view'):
+        if hasattr(self, 'preview_stack') and self.preview_stack.currentIndex() == 1:
+            if hasattr(self, 'cad_3d_view'):
+                self.cad_3d_view.dist = float(np.clip(self.cad_3d_view.dist * 1.18, 20.0, 50000.0))
+                self.cad_3d_view.update()
+        elif hasattr(self, 'cad_view'):
             self.cad_view.scale = max(self.cad_view.scale / 1.25, 0.005)
             self.cad_view.user_zoomed = True
             self.cad_view.update()
 
     def reset_view(self):
-        if hasattr(self, 'cad_view'):
+        if hasattr(self, 'preview_stack') and self.preview_stack.currentIndex() == 1:
+            if hasattr(self, 'cad_3d_view'):
+                self.cad_3d_view.fit_to_content()
+        elif hasattr(self, 'cad_view'):
             self.cad_view.reset_view()
 
     def _apply_view_limits(self):
@@ -1702,6 +1817,44 @@ class PySideBatchWindow(QMainWindow):
         return self.engine.get_local_params(p, y_local)
 
     # --- プレビュー更新ルーチン ---
+    def _on_main_view_mode_changed(self, idx):
+        """プレビュー表示モード（2D / 3D Single / 3D Full Wing）の切り替え"""
+        mode = self.combo_main_view_mode.currentText()
+        if mode == "2D Preview":
+            self.preview_stack.setCurrentIndex(0)
+            self.toolbar_stack.setCurrentIndex(0)
+            self.lbl_select_rib.show()
+            self.combo_rib.show()
+            self.lbl_view_style.show()
+            self.combo_preview_mode.show()
+            self.update_preview_full()
+        elif mode == "3D Single Model":
+            self.preview_stack.setCurrentIndex(1)
+            self.toolbar_stack.setCurrentIndex(1)
+            self.lbl_select_rib.show()
+            self.combo_rib.show()
+            self.lbl_view_style.show()
+            self.combo_preview_mode.show()
+            # 翼全体用トグルは隠す
+            self.chk_3d_ribs.hide()
+            self.chk_3d_spars.hide()
+            self.chk_3d_skins.hide()
+            self.btn_update_wing_3d.hide()
+            self.update_preview_full()
+        elif mode == "3D Full Wing":
+            self.preview_stack.setCurrentIndex(1)
+            self.toolbar_stack.setCurrentIndex(1)
+            self.lbl_select_rib.hide()
+            self.combo_rib.hide()
+            self.lbl_view_style.hide()
+            self.combo_preview_mode.hide()
+            # 翼全体用トグルを表示
+            self.chk_3d_ribs.show()
+            self.chk_3d_spars.show()
+            self.chk_3d_skins.show()
+            self.btn_update_wing_3d.show()
+            self.update_preview_full()
+
     def update_preview_fast(self, *args):
         self.update_preview(fast_mode=True)
 
@@ -1711,7 +1864,23 @@ class PySideBatchWindow(QMainWindow):
     def update_preview(self, fast_mode=False):
         if getattr(self, 'is_updating_ui', False):
             return
-        if not self.file1_path.get() or not self.file2_path.get() or not hasattr(self, 'preview_items'):
+        if not self.file1_path.get() or not self.file2_path.get():
+            return
+
+        main_mode = getattr(self, 'combo_main_view_mode', None)
+        mode_text = main_mode.currentText() if main_mode is not None else "2D Preview"
+
+        # 3D Full Wing モードの場合はリブ選択なしで即実行
+        if mode_text == "3D Full Wing":
+            try:
+                p = self._get_builder_params()
+                p['fast_mode'] = fast_mode
+                self.draw_3d_full_wing(p, fast_mode=fast_mode)
+            except Exception as e:
+                logging.exception(f"3D Full Wing build error: {e}")
+            return
+
+        if not hasattr(self, 'preview_items'):
             return
 
         item_idx = self.current_rib_idx.get()
@@ -1752,6 +1921,12 @@ class PySideBatchWindow(QMainWindow):
         try:
             p = self._get_builder_params()
             p['fast_mode'] = fast_mode
+
+            # 3D Single Model モードのルーティング
+            if mode_text == "3D Single Model":
+                self.draw_3d_single_model(item, y_local, idx, is_carbon, te_cut_val, t_rib, p,
+                                          effective_mode=effective_mode, fast_mode=fast_mode)
+                return
 
             if effective_mode == "tabs_supports":
                 self.draw_tabs_supports_plot(item, y_local, idx, is_carbon, te_cut_val, t_rib, p, fast_mode=fast_mode)
@@ -2195,6 +2370,165 @@ class PySideBatchWindow(QMainWindow):
             self.cad_view.fit_to_data()
         else:
             self.cad_view.update()
+
+    def draw_3d_single_model(self, item, y_local, idx, is_carbon, te_cut_val, t_rib, p, effective_mode="standard", fast_mode=False):
+        """普段の2Dプレビューのモデルを 3D 表示"""
+        import trimesh
+        from shapely.geometry import Polygon
+
+        # 1. リブまたはパーツの生成
+        if item.get('type') == 'te_balsa':
+            res = self.engine.generate_rib_at_y(p, y_local, idx, t_rib, is_carbon=is_carbon, te_cut_override=te_cut_val)
+            self._cached_single_result = res
+            self._cached_single_params = p
+            te_balsa_pts = getattr(res, 'te_balsa_pts', None)
+            te_balsa_holes = getattr(res, 'te_balsa_holes', None) or []
+            if te_balsa_pts is None or len(te_balsa_pts) < 3:
+                self.cad_3d_view.clear()
+                return
+
+            holes = [h for h in te_balsa_holes if h is not None and len(h) >= 3]
+            poly = Polygon(te_balsa_pts, holes=holes)
+            mesh = trimesh.creation.extrude_polygon(poly, height=1.0)
+            v = mesh.vertices.copy()
+            mesh.vertices = np.column_stack([v[:, 0], v[:, 2] - 0.5, v[:, 1]])
+            title = f"{item['label']} - 3D TE Balsa (t=1.0mm)"
+            self.cad_3d_view.set_single_model(mesh, color_rgba=[234, 179, 8, 255], title=title)
+            return
+
+        elif item.get('type') == 'jig':
+            c_m = item.get('c_m', [0, 0])
+            h_m = p.get('main_spar_h', 20.0)
+            c_r = item.get('c_r', [0, 0])
+            h_r = p.get('rear_spar_h', 15.0)
+            res_jig = self.engine.generate_jig_at_y(p, y_local, c_m, h_m, c_r, h_r, idx)
+            jig_pts = res_jig.get('jig_pts', []) if res_jig else []
+            if not jig_pts or len(jig_pts) < 3:
+                self.cad_3d_view.clear()
+                return
+            poly = Polygon(jig_pts)
+            mesh = trimesh.creation.extrude_polygon(poly, height=5.0)
+            v = mesh.vertices.copy()
+            mesh.vertices = np.column_stack([v[:, 0], v[:, 2] - 2.5, v[:, 1]])
+            title = f"{item['label']} - 3D Jig (t=5.0mm)"
+            self.cad_3d_view.set_single_model(mesh, color_rgba=[37, 99, 235, 255], title=title)
+            return
+
+        else:
+            # 通常リブ / カーボンリブ
+            res = self.engine.generate_rib_at_y(p, y_local, idx, t_rib, is_carbon=is_carbon, te_cut_override=te_cut_val)
+            self._cached_single_result = res
+            self._cached_single_params = p
+
+            if effective_mode == "tabs_supports":
+                cam = SpindleCAMEngine()
+                cam_data = cam.compute_rib_cam_data(res, p)
+                poly_sup = cam_data.get('poly_rib_with_supports')
+                if poly_sup is not None and getattr(poly_sup, 'geom_type', '') == 'Polygon':
+                    poly = poly_sup
+                else:
+                    poly = Polygon(res.final_rib_mod)
+            else:
+                pts = res.final_rib_mod if len(res.final_rib_mod) > 0 else res.final_rib_orig
+                if pts is None or len(pts) < 3:
+                    self.cad_3d_view.clear()
+                    return
+                holes = []
+                for h in [res.hole_m, res.hole_r, res.hole_f, res.hole_b1, res.hole_b2]:
+                    if h is not None and len(h) >= 3:
+                        holes.append(h)
+                for h in (res.final_truss_holes or []):
+                    if h is not None and len(h) >= 3:
+                        holes.append(h)
+                for h in (res.diag_poly_pts_list or []):
+                    if h is not None and len(h) >= 3:
+                        holes.append(h)
+                poly = Polygon(pts, holes=holes)
+
+            mesh = trimesh.creation.extrude_polygon(poly, height=t_rib)
+            v = mesh.vertices.copy()
+            mesh.vertices = np.column_stack([v[:, 0], v[:, 2] - t_rib / 2.0, v[:, 1]])
+
+            # スパー貫通パイプの配置 (aux_meshes)
+            aux_meshes = []
+            pipe_len = max(60.0, t_rib * 8.0)
+            R = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
+
+            spar_dia = p.get('spar_hole_dia', 40.0)
+            if res.c_m is not None and spar_dia > 0:
+                cyl_m = trimesh.creation.cylinder(radius=spar_dia / 2.0, height=pipe_len, sections=24)
+                cyl_m.apply_transform(R)
+                cyl_m.apply_translation([res.c_m[0], 0.0, res.c_m[1]])
+                aux_meshes.append((cyl_m, np.array([100, 116, 139]), 220))
+
+            f_dia = p.get('front_spar_dia', 0.0)
+            if res.c_f is not None and f_dia > 0:
+                cyl_f = trimesh.creation.cylinder(radius=f_dia / 2.0, height=pipe_len, sections=20)
+                cyl_f.apply_transform(R)
+                cyl_f.apply_translation([res.c_f[0], 0.0, res.c_f[1]])
+                aux_meshes.append((cyl_f, np.array([245, 158, 11]), 220))
+
+            r_dia = p.get('rear_spar_dia', 0.0)
+            if res.c_r is not None and r_dia > 0:
+                cyl_r = trimesh.creation.cylinder(radius=r_dia / 2.0, height=pipe_len, sections=20)
+                cyl_r.apply_transform(R)
+                cyl_r.apply_translation([res.c_r[0], 0.0, res.c_r[1]])
+                aux_meshes.append((cyl_r, np.array([59, 130, 246]), 220))
+
+            # 補助線 (Chord line)
+            aux_lines = []
+            if res.final_rib_orig is not None and len(res.final_rib_orig) > 0:
+                le = res.final_rib_orig[np.argmin(res.final_rib_orig[:, 0])]
+                te = res.final_rib_orig[0]
+                line_pts = np.array([
+                    [le[0], 0.0, le[1]],
+                    [te[0], 0.0, te[1]]
+                ])
+                aux_lines.append((line_pts, "#71717a", 1.2, Qt.DashDotLine))
+
+            color = [34, 197, 94, 255] if is_carbon else [56, 189, 248, 255]
+            tab_info = " [With Tabs]" if effective_mode == "tabs_supports" else ""
+            title = f"{item['label']} - 3D Solid Model (t={t_rib:.1f}mm){tab_info}"
+            self.cad_3d_view.set_single_model(mesh, color_rgba=color, title=title,
+                                              aux_meshes=aux_meshes, aux_lines=aux_lines)
+
+    def draw_3d_full_wing(self, p=None, force_rebuild=False, fast_mode=False):
+        """設計中の翼全体を 3D プレビュー"""
+        if p is None:
+            p = self._get_builder_params()
+        p['fast_mode'] = fast_mode
+
+        # パラメータのキャッシュキー
+        cache_key = (
+            p.get('wing_span', 0), p.get('joint_length', 0), p.get('rib_thick', 0),
+            p.get('spar_pos_root', 0), p.get('spar_pos_tip', 0),
+            tuple(p.get('y_positions', [])), p.get('wing_type', 'Right'),
+            p.get('te_cut', 0)
+        )
+
+        if not force_rebuild and hasattr(self, '_cached_full_wing_geoms') and getattr(self, '_cached_full_wing_key', None) == cache_key:
+            scene_geoms = self._cached_full_wing_geoms
+            analytics = getattr(self, '_cached_full_wing_analytics', {})
+        else:
+            builder = Wing3DBuilder(self.engine, p)
+            scene_geoms, analytics = builder.build_geometry()
+            self._cached_full_wing_geoms = scene_geoms
+            self._cached_full_wing_analytics = analytics
+            self._cached_full_wing_key = cache_key
+
+        span_len = analytics.get('main_spar_span_mm', p.get('wing_span', 0))
+        wing_type = p.get('wing_type', 'Right')
+        title = f"Full Wing 3D Assembly ({wing_type} Wing, Span={span_len:.1f}mm)"
+
+        # スパー中心線等の補助線
+        aux_lines = []
+        if 'Main_Spar' in scene_geoms and hasattr(scene_geoms['Main_Spar'], 'bounds'):
+            b = scene_geoms['Main_Spar'].bounds
+            y0, y1 = b[0][1], b[1][1]
+            spar_axis = np.array([[0.0, y0, 0.0], [0.0, y1, 0.0]])
+            aux_lines.append((spar_axis, "#f59e0b", 2.0, Qt.DashLine))
+
+        self.cad_3d_view.set_full_wing_models(scene_geoms, title=title, aux_lines=aux_lines)
 
     # ==========================================
     # エクスポート & サブウィンドウ連携
