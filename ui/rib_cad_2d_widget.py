@@ -53,12 +53,64 @@ class RibCAD2DWidget(QWidget):
         self.show_ruler = True
 
         # カラーパレット (ダークCADスタイル)
+        self.bg_theme = 'dark'
         self.bg_color = QColor("#18181b")        # zinc-900
         self.grid_color = QColor(255, 255, 255, 18)
         self.axis_color = QColor(148, 163, 184, 90) # slate-400
         self.origin_color = QColor("#ef4444")     # red-500
         self.text_color = QColor("#e2e8f0")       # slate-200
         self.subtext_color = QColor("#94a3b8")    # slate-400
+
+    def set_background_theme(self, theme: str, custom_color=None):
+        """
+        2Dビューポートの背景色・グリッド色・テキスト色をテーマに合わせて更新:
+        - 'dark'   : ダークスレート (#18181b)
+        - 'gray'   : ニュートラルCADグレー (#374151)
+        - 'light'  : スタジオライトホワイト (#f8fafc)
+        - 'navy'   : ブループリント紺 (#0d1b2a)
+        - 'custom' : 任意色
+        """
+        self.bg_theme = str(theme).lower()
+        if self.bg_theme == 'gray':
+            self.bg_color = QColor("#374151")
+            self.grid_color = QColor(255, 255, 255, 25)
+            self.axis_color = QColor(203, 213, 225, 120)
+            self.text_color = QColor("#f9fafb")
+            self.subtext_color = QColor("#d1d5db")
+        elif self.bg_theme == 'light':
+            self.bg_color = QColor("#f8fafc")
+            self.grid_color = QColor(0, 0, 0, 18)
+            self.axis_color = QColor(71, 85, 105, 120)
+            self.text_color = QColor("#0f172a")
+            self.subtext_color = QColor("#475569")
+        elif self.bg_theme == 'navy':
+            self.bg_color = QColor("#0d1b2a")
+            self.grid_color = QColor(255, 255, 255, 20)
+            self.axis_color = QColor(148, 163, 184, 90)
+            self.text_color = QColor("#e2e8f0")
+            self.subtext_color = QColor("#94a3b8")
+        elif self.bg_theme == 'custom' and custom_color is not None:
+            c = QColor(custom_color)
+            self.bg_color = c
+            is_dark = (c.red() * 0.299 + c.green() * 0.587 + c.blue() * 0.114) < 130
+            if is_dark:
+                self.grid_color = QColor(255, 255, 255, 25)
+                self.axis_color = QColor(203, 213, 225, 100)
+                self.text_color = QColor("#f8fafc")
+                self.subtext_color = QColor("#cbd5e1")
+            else:
+                self.grid_color = QColor(0, 0, 0, 20)
+                self.axis_color = QColor(51, 65, 85, 120)
+                self.text_color = QColor("#0f172a")
+                self.subtext_color = QColor("#475569")
+        else:
+            # dark (デフォルト)
+            self.bg_color = QColor("#18181b")
+            self.grid_color = QColor(255, 255, 255, 18)
+            self.axis_color = QColor(148, 163, 184, 90)
+            self.text_color = QColor("#e2e8f0")
+            self.subtext_color = QColor("#94a3b8")
+        self.update()
 
     # ==========================================
     # 座標変換 (World <-> Screen)

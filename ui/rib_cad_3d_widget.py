@@ -8,7 +8,7 @@ OpenGL等の外部依存なしに、単体リブの 3D 押し出しモデルお�
 
 import numpy as np
 import trimesh
-from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer
+from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer, Signal
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QPolygonF,
     QLinearGradient
@@ -21,6 +21,8 @@ class RibCAD3DWidget(QWidget):
     Foam CAM / Fin CAD と完全に同一の操作体系を持つ
     Qtネイティブ QPainter 3D CAD メッシュビューポート。
     """
+    bg_theme_changed = Signal(str, object)  # (theme_name, custom_color)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
@@ -34,6 +36,10 @@ class RibCAD3DWidget(QWidget):
         self.pan_x = 0.0        # スクリーンパン X (px)
         self.pan_y = 0.0        # スクリーンパン Y (px)
         self.center = np.array([0.0, 0.0, 0.0])  # 注視中心点 (mm)
+
+        # 背景テーマ: 'dark' (デフォルト), 'gray' (CADグレー), 'light' (スタジオホワイト), 'navy' (設計紺), 'custom'
+        self.bg_theme = 'dark'
+        self.custom_bg_color = None
 
         # 表示フラグ
         self.show_solid = True
@@ -133,6 +139,47 @@ class RibCAD3DWidget(QWidget):
 
     def get_render_style(self) -> str:
         return self.render_style
+
+    # --- 背景テーマ切り替え API ---
+
+    def set_background_theme(self, theme: str, custom_color=None):
+        """
+        背景テーマの切り替え:
+        - 'dark'   : ダークスレート (デフォルト)
+        - 'gray'   : ニュートラルCADグレー (黒いカーボンパーツも水色パーツも最も見やすい推奨色)
+        - 'light'  : スタジオライトホワイト (カーボンパーツが最高コントラストで明瞭に見える)
+        - 'navy'   : ブループリント紺
+        - 'custom' : 任意色 (custom_color で指定)
+        """
+        self.bg_theme = str(theme).lower()
+        if custom_color is not None:
+            self.custom_bg_color = QColor(custom_color)
+        self.update()
+
+    def get_background_theme(self) -> str:
+        return self.bg_theme
+
+    def _get_bg_colors(self):
+        """現在の背景テーマに応じたグラデーション色 (top_color, bottom_color, is_dark) を返却"""
+        th = getattr(self, 'bg_theme', 'dark')
+        if th == 'gray':
+            # ニュートラルCADグレー: 黒いカーボン材と淡色リブの両方が最高に見やすい
+            return QColor(82, 88, 102), QColor(48, 54, 64), True
+        elif th == 'light':
+            # スタジオライトホワイト: 黒いカーボン材が最大コントラストで明瞭に見える
+            return QColor(248, 250, 252), QColor(226, 232, 240), False
+        elif th == 'navy':
+            # ブループリント紺
+            return QColor(30, 58, 95), QColor(15, 30, 50), True
+        elif th == 'custom' and getattr(self, 'custom_bg_color', None) is not None:
+            c = self.custom_bg_color
+            top = c.lighter(115)
+            bot = c.darker(125)
+            is_dark = (c.red() * 0.299 + c.green() * 0.587 + c.blue() * 0.114) < 130
+            return top, bot, is_dark
+        else:
+            # dark (デフォルト: ダークスレートCAD)
+            return QColor(15, 23, 42), QColor(3, 7, 18), True
 
     # --- データ設定 API ---
 
@@ -545,6 +592,13 @@ class RibCAD3DWidget(QWidget):
             curr_idx = styles.index(self.render_style) if self.render_style in styles else 0
             self.set_render_style(styles[(curr_idx + 1) % len(styles)])
             event.accept()
+        elif key == Qt.Key_B:
+            themes = ['dark', 'gray', 'light', 'navy']
+            curr_th = self.bg_theme if self.bg_theme in themes else 'dark'
+            next_th = themes[(themes.index(curr_th) + 1) % len(themes)]
+            self.set_background_theme(next_th)
+            self.bg_theme_changed.emit(next_th, None)
+            event.accept()
         elif key in (Qt.Key_Plus, Qt.Key_Equal):
             self.dist = float(np.clip(self.dist * 0.88, 20.0, 50000.0))
             self._start_interaction(180)
@@ -597,10 +651,11 @@ class RibCAD3DWidget(QWidget):
     def draw(self, painter: QPainter, w: int, h: int):
         painter.setRenderHint(QPainter.Antialiasing, True)
 
-        # 1. 背景グラデーション (Dark Slate CAD Theme)
+        # 1. 背景グラデーション (テーマ適応型)
+        top_c, bot_c, is_dark = self._get_bg_colors()
         grad = QLinearGradient(0, 0, 0, h)
-        grad.setColorAt(0.0, QColor(15, 23, 42))   # #0f172a
-        grad.setColorAt(1.0, QColor(3, 7, 18))     # #030712
+        grad.setColorAt(0.0, top_c)
+        grad.setColorAt(1.0, bot_c)
         painter.fillRect(0, 0, w, h, grad)
 
         # 収集する描画パーツリスト: [(mesh, base_col, alpha, edges, depth_bias), ...]
@@ -633,7 +688,7 @@ class RibCAD3DWidget(QWidget):
                     mesh_parts.append((item['mesh'], base_c, alp, item['edges'], item.get('depth_bias', 0.0)))
 
         if not mesh_parts and not self.aux_lines:
-            painter.setPen(QColor(148, 163, 184))
+            painter.setPen(QColor(148, 163, 184) if is_dark else QColor(71, 85, 105))
             painter.setFont(QFont('Sans-serif', 11))
             msg = '3Dモデルが生成されていません\nリブを選択するか「Update 3D」を押してください' if self.view_mode == 'single' else '翼全体の3Dモデルが生成されていません\n「Update Full Wing」を押してください'
             painter.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, msg)
@@ -745,7 +800,9 @@ class RibCAD3DWidget(QWidget):
 
         # 3. ワイヤーフレーム描画 (個別トグル または 操作時ファストパス または ワイヤーフレームスタイル)
         if should_render_wire:
-            if self.render_style == 'wireframe':
+            if not is_dark:
+                wire_pen = QPen(QColor(30, 41, 59, 220), 0.9, Qt.SolidLine)
+            elif self.render_style == 'wireframe':
                 wire_pen = QPen(QColor(203, 213, 225, 220), 0.9, Qt.SolidLine)
             else:
                 wire_pen = QPen(QColor(148, 163, 184, 180), 0.9, Qt.SolidLine)
@@ -809,14 +866,18 @@ class RibCAD3DWidget(QWidget):
 
     def _draw_hud(self, painter: QPainter, w: int, h: int, n_verts: int, n_faces: int):
         """左上と右上にモデル情報およびショートカットヒントを描画"""
+        _, _, is_dark = self._get_bg_colors()
+        title_col = QColor(248, 250, 252) if is_dark else QColor(15, 23, 42)
+        sub_col = QColor(148, 163, 184) if is_dark else QColor(71, 85, 105)
+
         # 左上: タイトル & メッシュ統計
-        painter.setPen(QColor(248, 250, 252))
+        painter.setPen(title_col)
         painter.setFont(QFont('Sans-serif', 10, QFont.Bold))
         painter.drawText(14, 24, self.model_title)
 
         if n_faces > 0:
             painter.setFont(QFont('Monospace', 8))
-            painter.setPen(QColor(148, 163, 184))
+            painter.setPen(sub_col)
             status_tag = " [FAST 60+ FPS]" if (self._is_interacting or self._is_dragging) and n_faces > 8000 else ""
             style_labels = {
                 'category': '1. Part Colors',
@@ -830,6 +891,6 @@ class RibCAD3DWidget(QWidget):
 
         # 右上: 操作案内
         painter.setFont(QFont('Sans-serif', 8))
-        painter.setPen(QColor(148, 163, 184))
-        hint = "Left-drag: Orbit | Middle/Right-drag: Pan | Wheel: Zoom | Dbl-click / R: Fit | 1-4: Views | C: Style Cycle"
-        painter.drawText(QRectF(w - 650, 10, 636, 20), Qt.AlignRight, hint)
+        painter.setPen(sub_col)
+        hint = "Left-drag: Orbit | Middle/Right-drag: Pan | Wheel: Zoom | Dbl-click / R: Fit | 1-4: Views | C: Style | B: BG Cycle"
+        painter.drawText(QRectF(w - 710, 10, 696, 20), Qt.AlignRight, hint)

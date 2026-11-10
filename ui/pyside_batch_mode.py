@@ -20,7 +20,7 @@ try:
         QGridLayout, QFormLayout, QTabWidget, QScrollArea, QGroupBox,
         QLabel, QLineEdit, QCheckBox, QComboBox, QPushButton,
         QSplitter, QFileDialog, QMessageBox, QFrame, QSizePolicy,
-        QStackedWidget
+        QStackedWidget, QColorDialog
     )
     from PySide6.QtGui import QFont, QColor
     from ui.rib_cad_2d_widget import RibCAD2DWidget
@@ -1080,7 +1080,16 @@ class PySideBatchWindow(QMainWindow):
         self.mode_ctrl_stack.addWidget(self.frame_3d_full)
         ctrl_lay.addWidget(self.mode_ctrl_stack)
 
-        # 5. 右端アクション
+        # 5. 背景色選択 (Dark / Gray / Light / Navy / Custom...)
+        self.lbl_bg = QLabel("BG:")
+        self.combo_bg = QComboBox()
+        self.combo_bg.addItems(["Dark", "Gray (CAD)", "Light (White)", "Navy", "Custom..."])
+        self.combo_bg.setToolTip("プレビュー背景色を変更 (ショートカット: B)\n黒いカーボン材が見やすい Gray / Light 推奨")
+        self.combo_bg.currentIndexChanged.connect(self._on_bg_theme_changed)
+        ctrl_lay.addWidget(self.lbl_bg)
+        ctrl_lay.addWidget(self.combo_bg)
+
+        # 6. 右端アクション
         self.btn_gen_all = QPushButton("Gen ALL")
         self.btn_gen_all.clicked.connect(lambda: self.update_preview_full())
         ctrl_lay.addWidget(self.btn_gen_all)
@@ -1100,6 +1109,7 @@ class PySideBatchWindow(QMainWindow):
 
         self.cad_3d_view = RibCAD3DWidget()
         self.cad_3d_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.cad_3d_view.bg_theme_changed.connect(self._sync_bg_theme_combo)
         self.preview_stack.addWidget(self.cad_3d_view)
 
         preview_layout.addWidget(self.preview_stack)
@@ -1804,6 +1814,38 @@ class PySideBatchWindow(QMainWindow):
         styles = ['category', 'realistic', 'gray', 'wireframe']
         if 0 <= idx < len(styles):
             self.cad_3d_view.set_render_style(styles[idx])
+
+    def _on_bg_theme_changed(self, idx):
+        """プレビュー背景色の変更ハンドラ"""
+        themes = ['dark', 'gray', 'light', 'navy', 'custom']
+        if not (0 <= idx < len(themes)):
+            return
+        theme = themes[idx]
+        if theme == 'custom':
+            c = QColorDialog.getColor(QColor(60, 60, 60), self, "プレビュー背景色を選択")
+            if c.isValid():
+                self.cad_3d_view.set_background_theme('custom', c)
+                self.cad_view.set_background_theme('custom', c)
+            else:
+                # キャンセル時は現在のテーマに戻す
+                curr_th = getattr(self.cad_3d_view, 'bg_theme', 'dark')
+                revert_idx = themes.index(curr_th) if curr_th in themes else 0
+                self.combo_bg.blockSignals(True)
+                self.combo_bg.setCurrentIndex(revert_idx)
+                self.combo_bg.blockSignals(False)
+        else:
+            self.cad_3d_view.set_background_theme(theme)
+            self.cad_view.set_background_theme(theme)
+
+    def _sync_bg_theme_combo(self, theme, custom_color):
+        """3Dビューポートでのキー操作等による背景変更をコンボボックスに同期"""
+        themes = ['dark', 'gray', 'light', 'navy', 'custom']
+        if theme in themes:
+            idx = themes.index(theme)
+            self.combo_bg.blockSignals(True)
+            self.combo_bg.setCurrentIndex(idx)
+            self.combo_bg.blockSignals(False)
+            self.cad_view.set_background_theme(theme, custom_color)
 
     def _on_main_view_mode_changed(self, idx):
         """プレビュー表示モード（2D / 3D Single / 3D Full Wing）の切り替え"""
