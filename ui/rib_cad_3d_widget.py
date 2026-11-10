@@ -490,14 +490,11 @@ class RibCAD3DWidget(QWidget):
                     all_rendered_faces.append((f_zc[i], poly_pts, base_col, alpha, diffuse[i]))
 
             if all_rendered_faces:
-                # 遠い順 (大 -> 小) にソートして奥から描画
+                # 遠い順 (大 -> 小) にソートして奥から描画 (画家のアルゴリズム)
                 all_rendered_faces.sort(key=lambda item: item[0], reverse=True)
 
-                # 最大描画数制限（万が一の過負荷防止）
-                max_faces = 15000 if not self._is_dragging else 6000
-                faces_to_draw = all_rendered_faces if len(all_rendered_faces) <= max_faces else all_rendered_faces[-max_faces:]
-
-                for _, poly_pts, base_col, alpha, val in faces_to_draw:
+                # 全ポリゴンを奥から手前まで完全に描画 (カメラに近いところだけでなく全域を描画)
+                for _, poly_pts, base_col, alpha, val in all_rendered_faces:
                     poly = QPolygonF([
                         QPointF(poly_pts[0][0], poly_pts[0][1]),
                         QPointF(poly_pts[1][0], poly_pts[1][1]),
@@ -517,19 +514,18 @@ class RibCAD3DWidget(QWidget):
 
             for m, base_col, _, edges in mesh_parts:
                 if edges is None:
-                    # エッジ未キャッシュの場合は faces から抽出
                     if hasattr(m, 'faces') and len(m.faces) > 0:
                         edges = m.edges_unique
                 if edges is None or len(edges) == 0:
                     continue
 
-                # 巨大メッシュの場合は間引き
+                # ドラッグ中のみ巨大メッシュを間引いて 60FPS 確保、静止時は全エッジ描画
                 step = 1
-                if len(edges) > 8000:
+                if self._is_dragging and len(edges) > 8000:
                     step = 2 if len(edges) < 20000 else 3
 
                 s_pts, _ = self._project(m.vertices, w, h, cam_u, cam_v, cam_w)
-                e_sub = edges[::step]
+                e_sub = edges[::step] if step > 1 else edges
                 p0 = s_pts[e_sub[:, 0]]
                 p1 = s_pts[e_sub[:, 1]]
                 lines = [QLineF(p0[i, 0], p0[i, 1], p1[i, 0], p1[i, 1]) for i in range(len(e_sub))]
