@@ -2460,6 +2460,85 @@ class PySideBatchWindow(QMainWindow):
                 cyl_r.apply_translation([res.c_r[0], 0.0, res.c_r[1]])
                 aux_meshes.append((cyl_r, np.array([59, 130, 246]), 220))
 
+            # 重なるパーツの少しずらした描画 (カーボンキャップ、後縁バルサ、隣接カーボンリブ)
+            # 1. カーボンキャップ (Rib Caps: 上下面から 1.2mm オフセット)
+            if p.get('export_rib_caps', True) and len(res) > 23 and res[23]:
+                rc1_pts, rc2_pts = res[23]
+                if p.get('rc1_act', False) and p.get('rc1_width', 0) > 0:
+                    w1 = float(p.get('rc1_width', 6.0))
+                    for cp in rc1_pts:
+                        if len(cp) >= 3:
+                            cp_s = cp.copy()
+                            cp_s[:, 1] += 1.2  # 上面キャップを +1.2mm 上昇
+                            p_c = Polygon(cp_s)
+                            if not p_c.is_empty and getattr(p_c, 'geom_type', '') == 'Polygon':
+                                mc = trimesh.creation.extrude_polygon(p_c, height=w1)
+                                vc = mc.vertices.copy()
+                                mc.vertices = np.column_stack([vc[:, 0], vc[:, 2] - w1 / 2.0, vc[:, 1]])
+                                aux_meshes.append((mc, np.array([30, 30, 30]), 255))
+                if p.get('rc2_act', False) and p.get('rc2_width', 0) > 0:
+                    w2 = float(p.get('rc2_width', 6.0))
+                    for cp in rc2_pts:
+                        if len(cp) >= 3:
+                            cp_s = cp.copy()
+                            cp_s[:, 1] -= 1.2  # 下面キャップを -1.2mm 下降
+                            p_c = Polygon(cp_s)
+                            if not p_c.is_empty and getattr(p_c, 'geom_type', '') == 'Polygon':
+                                mc = trimesh.creation.extrude_polygon(p_c, height=w2)
+                                vc = mc.vertices.copy()
+                                mc.vertices = np.column_stack([vc[:, 0], vc[:, 2] - w2 / 2.0, vc[:, 1]])
+                                aux_meshes.append((mc, np.array([30, 30, 30]), 255))
+
+            # 2. 後縁バルサ (TE Balsa: リブ両面から Y方向 1.5mm オフセット)
+            if p.get('export_te_balsa', True) and p.get('te_balsa_act', False):
+                te_balsa_pts = getattr(res, 'te_balsa_pts', None)
+                if te_balsa_pts is not None and len(te_balsa_pts) >= 3:
+                    te_balsa_holes = getattr(res, 'te_balsa_holes', None) or []
+                    bh_list = [h for h in te_balsa_holes if h is not None and len(h) >= 3]
+                    poly_b = Polygon(te_balsa_pts, holes=bh_list)
+                    if not poly_b.is_empty and getattr(poly_b, 'geom_type', '') == 'Polygon':
+                        b_thick = float(p.get('te_balsa_thick', 1.0))
+                        mb = trimesh.creation.extrude_polygon(poly_b, height=b_thick)
+                        v_b = mb.vertices.copy()
+                        # 左側プレート (Y -1.5mm オフセット)
+                        mb_left = mb.copy()
+                        mb_left.vertices = np.column_stack([v_b[:, 0], v_b[:, 2] - t_rib / 2.0 - b_thick - 1.5, v_b[:, 1]])
+                        aux_meshes.append((mb_left, np.array([217, 119, 6]), 255))
+                        # 右側プレート (Y +1.5mm オフセット)
+                        mb_right = mb.copy()
+                        mb_right.vertices = np.column_stack([v_b[:, 0], v_b[:, 2] + t_rib / 2.0 + 1.5, v_b[:, 1]])
+                        aux_meshes.append((mb_right, np.array([217, 119, 6]), 255))
+
+            # 3. 隣接カーボンリブ (Carbon Ribs: ルート/翼端で Y方向 2.5mm オフセット)
+            if not is_carbon and p.get('export_carbon_ribs', True):
+                y_pos_list = p.get('y_positions', [])
+                is_root_rib = (idx == 0)
+                is_tip_rib = (len(y_pos_list) > 0 and idx == len(y_pos_list) - 1)
+                cr_out = (is_root_rib and getattr(self, 'cr_root_out_act', PyVar(False)).get()) or (is_tip_rib and getattr(self, 'cr_tip_out_act', PyVar(False)).get())
+                cr_in = (is_root_rib and getattr(self, 'cr_root_in_act', PyVar(False)).get()) or (is_tip_rib and getattr(self, 'cr_tip_in_act', PyVar(False)).get())
+
+                c_thick = float(p.get('cr_thick', 0.3))
+                if cr_out:
+                    res_cr = self.engine.generate_rib_at_y(p, y_local, idx, c_thick, is_carbon=True, te_cut_override=p.get('te_cut', 0.0))
+                    pts_cr = res_cr.final_rib_mod if len(res_cr.final_rib_mod) > 0 else res_cr.final_rib_orig
+                    if pts_cr is not None and len(pts_cr) >= 3:
+                        h_cr = [h for h in [res_cr.hole_m, res_cr.hole_r, res_cr.hole_f, res_cr.hole_b1, res_cr.hole_b2] + (res_cr.final_truss_holes or []) + (res_cr.diag_poly_pts_list or []) if h is not None and len(h) >= 3]
+                        poly_cr = Polygon(pts_cr, holes=h_cr)
+                        m_cr = trimesh.creation.extrude_polygon(poly_cr, height=c_thick)
+                        vcr = m_cr.vertices.copy()
+                        m_cr.vertices = np.column_stack([vcr[:, 0], vcr[:, 2] - t_rib / 2.0 - c_thick - 2.5, vcr[:, 1]])
+                        aux_meshes.append((m_cr, np.array([34, 197, 94]), 255))
+                if cr_in:
+                    res_cr = self.engine.generate_rib_at_y(p, y_local, idx, c_thick, is_carbon=True, te_cut_override=p.get('te_cut', 0.0))
+                    pts_cr = res_cr.final_rib_mod if len(res_cr.final_rib_mod) > 0 else res_cr.final_rib_orig
+                    if pts_cr is not None and len(pts_cr) >= 3:
+                        h_cr = [h for h in [res_cr.hole_m, res_cr.hole_r, res_cr.hole_f, res_cr.hole_b1, res_cr.hole_b2] + (res_cr.final_truss_holes or []) + (res_cr.diag_poly_pts_list or []) if h is not None and len(h) >= 3]
+                        poly_cr = Polygon(pts_cr, holes=h_cr)
+                        m_cr = trimesh.creation.extrude_polygon(poly_cr, height=c_thick)
+                        vcr = m_cr.vertices.copy()
+                        m_cr.vertices = np.column_stack([vcr[:, 0], vcr[:, 2] + t_rib / 2.0 + 2.5, vcr[:, 1]])
+                        aux_meshes.append((m_cr, np.array([34, 197, 94]), 255))
+
             # 補助線 (Chord line)
             aux_lines = []
             if res.final_rib_orig is not None and len(res.final_rib_orig) > 0:

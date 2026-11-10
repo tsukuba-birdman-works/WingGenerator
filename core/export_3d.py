@@ -8,7 +8,7 @@ class Wing3DBuilder:
         self.engine = engine
         self.p = params
 
-    def _collect_geometry_data(self):
+    def _collect_geometry_data(self, visual_offset=False):
         """
         3Dジオメトリデータを収集する共通処理。
         戻り値: (scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm)
@@ -96,7 +96,12 @@ class Wing3DBuilder:
             # TE Caps
             if not te_cap_curves: te_cap_curves = [[] for _ in res[22]]
             for idx, cap_pts in enumerate(res[22]):
-                if idx < len(te_cap_curves): te_cap_curves[idx].append(np.insert(self._to_rel(cap_pts, c_m), 1, y_ext, axis=1))
+                if idx < len(te_cap_curves):
+                    rel_cap = self._to_rel(cap_pts, c_m).copy()
+                    if visual_offset:
+                        shift_z = 1.2 if idx in [0, 1] else -1.2
+                        rel_cap[:, 1] += shift_z
+                    te_cap_curves[idx].append(np.insert(rel_cap, 1, y_ext, axis=1))
 
             # Rib Caps
             if self.p['export_rib_caps']:
@@ -104,10 +109,18 @@ class Wing3DBuilder:
                 rc1_pts, rc2_pts = res[23]
                 if self.p['rc1_act'] and self.p['rc1_width'] > 0:
                     y_start = y_global + self.p['rib_thick']/2.0 - self.p['rc1_width']/2.0
-                    for pts in rc1_pts: scene_rib_data.append((y_start, self.p['rc1_width'], self._to_rel(pts, c_m), [], 'Rib_Cap'))
+                    for pts in rc1_pts:
+                        rel_p = self._to_rel(pts, c_m).copy()
+                        if visual_offset:
+                            rel_p[:, 1] += 1.2
+                        scene_rib_data.append((y_start, self.p['rc1_width'], rel_p, [], 'Rib_Cap'))
                 if self.p['rc2_act'] and self.p['rc2_width'] > 0:
                     y_start = y_global + self.p['rib_thick']/2.0 - self.p['rc2_width']/2.0
-                    for pts in rc2_pts: scene_rib_data.append((y_start, self.p['rc2_width'], self._to_rel(pts, c_m), [], 'Rib_Cap'))
+                    for pts in rc2_pts:
+                        rel_p = self._to_rel(pts, c_m).copy()
+                        if visual_offset:
+                            rel_p[:, 1] -= 1.2
+                        scene_rib_data.append((y_start, self.p['rc2_width'], rel_p, [], 'Rib_Cap'))
 
             # TE Balsa
             if self.p.get('export_te_balsa', True) and self.p.get('te_balsa_act', False):
@@ -118,13 +131,14 @@ class Wing3DBuilder:
                     rel_balsa = self._to_rel(te_balsa_pts, c_m)
                     te_balsa_holes = getattr(res, 'te_balsa_holes', None) or []
                     rel_balsa_holes = [self._to_rel(bh, c_m) for bh in te_balsa_holes if len(bh) >= 3]
-                    # Sandwich: 2 plates on both sides of the rib
-                    scene_rib_data.append((y_global - balsa_thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
-                    scene_rib_data.append((y_global + self.p['rib_thick'], balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
+                    # Sandwich: 2 plates on both sides of the rib (with visual offset for preview)
+                    offset_y = 1.5 if visual_offset else 0.0
+                    scene_rib_data.append((y_global - balsa_thick - offset_y, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
+                    scene_rib_data.append((y_global + self.p['rib_thick'] + offset_y, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
 
         # 2. カーボンリブのジオメトリ情報を生成
         if self.p['export_carbon_ribs']:
-            self._generate_carbon_ribs_data(scene_rib_data)
+            self._generate_carbon_ribs_data(scene_rib_data, visual_offset=visual_offset)
 
         # 3. 各パーツのメッシュを生成
         if self.p['joint_length'] > 0: main_spar_centers.insert(0, [0.0, 0.0, 0.0])
@@ -189,10 +203,16 @@ class Wing3DBuilder:
         te_span_mm = self.p.get('wing_span', 0.0)
         return scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm
 
-    def build_geometry(self):
+    def build_geometry(self, visual_offset=True):
         """
         3Dジオメトリを構築し、メモリ上の辞書形式で返す。
         ファイルへの書き出しは行わない。
+
+        Parameters
+        ----------
+        visual_offset : bool
+            重なるパーツ（カーボンキャップ、後縁バルサ、カーボンリブ等）を
+            視認性向上のために少しずらして生成するかどうか（3Dプレビュー用）。
 
         Returns
         -------
@@ -203,7 +223,7 @@ class Wing3DBuilder:
             'main_spar_span_mm': float,        主桦スパン長 [mm]
         }
         """
-        scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm = self._collect_geometry_data()
+        scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm = self._collect_geometry_data(visual_offset=visual_offset)
         is_left = self.p['wing_type'] == "Left"
         rib_data_to_export = [d for d in scene_rib_data if d[-1] != 'Ribs' or self.p.get('export_ribs', True)]
 
@@ -237,7 +257,8 @@ class Wing3DBuilder:
 
     def build_and_export(self, filepath):
         import trimesh
-        scene_rib_data, other_meshes, part_colors, _rib_orig, _te_span = self._collect_geometry_data()
+        # ファイル出力時は実寸精度維持のため視覚的オフセットは適用しない (visual_offset=False)
+        scene_rib_data, other_meshes, part_colors, _rib_orig, _te_span = self._collect_geometry_data(visual_offset=False)
         is_left = self.p['wing_type'] == "Left"
         rib_data_to_export = [d for d in scene_rib_data if d[-1] != 'Ribs' or self.p.get('export_ribs', True)]
         Wing3DExporter.export_3d_scene(filepath, rib_data_to_export, other_meshes, is_left_wing=is_left, part_colors=part_colors, params=self.p)
@@ -249,16 +270,19 @@ class Wing3DBuilder:
         y_ext = y_global + thickness if is_tip else y_global
         return res, res.c_m, y_ext
 
-    def _generate_carbon_ribs_data(self, scene_rib_data):
+    def _generate_carbon_ribs_data(self, scene_rib_data, visual_offset=False):
         c_thick, t_rib = self.p['cr_thick'], self.p['rib_thick']
+        offset_y = 2.5 if visual_offset else 0.0
         for cconf in self.p['carbon_rib_configs']:
             if not cconf['act']: continue
             idx, y_local = cconf['idx'], self.p['y_positions'][cconf['idx']]
             y_global = y_local + self.p['joint_length']
             
             y_3d = y_global
-            if cconf['loc'] == 'root': y_3d = y_global + t_rib if cconf['pos'] == 'inner' else y_global - c_thick
-            elif cconf['loc'] == 'tip': y_3d = y_global - c_thick if cconf['pos'] == 'inner' else y_global + t_rib
+            if cconf['loc'] == 'root':
+                y_3d = (y_global + t_rib + offset_y) if cconf['pos'] == 'inner' else (y_global - c_thick - offset_y)
+            elif cconf['loc'] == 'tip':
+                y_3d = (y_global - c_thick - offset_y) if cconf['pos'] == 'inner' else (y_global + t_rib + offset_y)
 
             te_cut_override = self.p['te_cut'] if cconf['te'] else 0.0
             res, c_m, _ = self._generate_rib_at_y(y_local, idx, c_thick, is_carbon=True, te_cut_override=te_cut_override)

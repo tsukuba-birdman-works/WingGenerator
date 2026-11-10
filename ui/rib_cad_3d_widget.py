@@ -233,14 +233,41 @@ class RibCAD3DWidget(QWidget):
             edges = mesh.edges_unique if hasattr(mesh, 'edges_unique') else None
             lower_name = name.lower()
 
+            # 後縁材 (TE) の判定:
+            # TE_Skin や TE_Part はスキン(外皮)ではなく通常パーツ(構造部材)として常時描画する
+            is_te_part = (lower_name == 'te_skin') or ('te_part' in lower_name) or (lower_name.startswith('te') and 'cap' not in lower_name and 'balsa' not in lower_name)
+
+            # 実際の外皮スキン（プランク外皮、フィルム）
+            is_actual_skin = ('skin' in lower_name or 'plank' in lower_name or 'film' in lower_name) and not is_te_part
+
             # --- 1. カテゴリ別カラー (Style 1: 高コントラストCAD色分け) ---
-            if 'carbon' in lower_name:
-                col_cat = np.array([34, 197, 94])   # Emerald Green
+            if is_te_part:
+                col_cat = np.array([14, 165, 233])   # Vivid Sky Blue (後縁材: 通常パーツとして常時描画)
                 cat = 'ribs'
                 alp_cat = 255
-            elif 'rib' in lower_name or 'balsa' in lower_name:
-                col_cat = np.array([56, 189, 248])  # Electric Cyan
+            elif 'balsa' in lower_name:
+                col_cat = np.array([217, 119, 6])    # Wood Amber (後縁バルサ)
                 cat = 'ribs'
+                alp_cat = 255
+            elif 'carbon' in lower_name:
+                col_cat = np.array([34, 197, 94])    # Emerald Green (カーボンリブ)
+                cat = 'ribs'
+                alp_cat = 255
+            elif 'rib' in lower_name:
+                col_cat = np.array([56, 189, 248])   # Electric Cyan (通常リブ)
+                cat = 'ribs'
+                alp_cat = 255
+            elif 'cap' in lower_name:
+                col_cat = np.array([75, 85, 99])     # Slate Charcoal Carbon (カーボンキャップ)
+                cat = 'stringers'
+                alp_cat = 255
+            elif 'stringer' in lower_name:
+                col_cat = np.array([217, 119, 6])    # Wood Amber (ストリンガー)
+                cat = 'stringers'
+                alp_cat = 255
+            elif 'wire' in lower_name or 'xbrace' in lower_name:
+                col_cat = np.array([239, 68, 68])    # Red (Xブレース)
+                cat = 'stringers'
                 alp_cat = 255
             elif 'spar' in lower_name or 'pipe' in lower_name or 'bolt' in lower_name or 'sleeve' in lower_name or 'connector' in lower_name:
                 if 'main' in lower_name:
@@ -255,18 +282,10 @@ class RibCAD3DWidget(QWidget):
                     col_cat = np.array([148, 163, 184])  # Silver Slate
                 cat = 'spars'
                 alp_cat = 255
-            elif 'skin' in lower_name or 'plank' in lower_name or 'film' in lower_name:
-                col_cat = np.array([241, 245, 249])      # Semi-transparent White
+            elif is_actual_skin:
+                col_cat = np.array([241, 245, 249])      # Semi-transparent White (外皮スキン)
                 cat = 'skins'
                 alp_cat = 120
-            elif 'stringer' in lower_name or 'cap' in lower_name:
-                col_cat = np.array([217, 119, 6])        # Wood Amber
-                cat = 'stringers'
-                alp_cat = 255
-            elif 'wire' in lower_name or 'xbrace' in lower_name:
-                col_cat = np.array([239, 68, 68])        # Red
-                cat = 'stringers'
-                alp_cat = 255
             else:
                 col_cat = np.array([148, 163, 184])
                 cat = 'spars'
@@ -282,12 +301,12 @@ class RibCAD3DWidget(QWidget):
                 col_real = np.array([200, 200, 200], dtype=np.int32)
                 alp_real = 255
 
-            # スキン・フィルム類の透過処理 (内部の骨組みが見えるように)
-            if ('skin' in lower_name or 'plank' in lower_name or 'film' in lower_name) and alp_real > 140:
+            # スキン・フィルム類の透過処理 (内部の骨組みが見えるように。後縁材は通常パーツなので完全不透明)
+            if is_actual_skin and alp_real > 140:
                 alp_real = 120
 
             # --- 3. テクニカルCADグレー (Style 3: 統一されたマットクレイ) ---
-            if 'skin' in lower_name or 'plank' in lower_name or 'film' in lower_name:
+            if is_actual_skin:
                 col_gray = np.array([220, 225, 235], dtype=np.int32)
                 alp_gray = 110
             else:
