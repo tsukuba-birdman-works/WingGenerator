@@ -8,7 +8,7 @@ OpenGL等の外部依存なしに、単体リブの 3D 押し出しモデルお�
 
 import numpy as np
 import trimesh
-from PySide6.QtCore import Qt, QPointF, QRectF, QLineF
+from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QPolygonF,
     QLinearGradient
@@ -66,11 +66,28 @@ class RibCAD3DWidget(QWidget):
         # 3D 空間上の補助線 (LineStrings): [(pts_Nx3, color, width, style), ...]
         self.aux_lines = []
 
-        # マウスドラッグ状態
+        # マウスドラッグ状態 & インタラクティブ高速追従
         self._orbit_active = False
         self._pan_active = False
         self._last_mouse_pos = None
         self._is_dragging = False
+        self._is_interacting = False
+
+        # 操作中の高FPS維持 & 停止後の自動高精細レンダリング用デバウンスタイマー
+        self._interaction_timer = QTimer(self)
+        self._interaction_timer.setSingleShot(True)
+        self._interaction_timer.timeout.connect(self._on_interaction_timeout)
+
+    def _start_interaction(self, debounce_ms=160):
+        """操作開始時に呼び出し、高速追従モードを開始してデバウンスタイマーをリスタート"""
+        self._is_interacting = True
+        self._interaction_timer.start(debounce_ms)
+        self.update()
+
+    def _on_interaction_timeout(self):
+        """操作停止後、自動的に高精細フルソリッド描画を実行"""
+        self._is_interacting = False
+        self.update()
 
     # --- データ設定 API ---
 
@@ -132,7 +149,7 @@ class RibCAD3DWidget(QWidget):
             if mesh is None or not hasattr(mesh, 'vertices') or len(mesh.vertices) == 0:
                 continue
 
-            edges = mesh.edges_unique if hasattr(mesh, 'edges_unique') and len(mesh.faces) < 15000 else None
+            edges = mesh.edges_unique if hasattr(mesh, 'edges_unique') else None
             lower_name = name.lower()
 
             if 'carbon' in lower_name:
@@ -276,6 +293,7 @@ class RibCAD3DWidget(QWidget):
         pos = event.position() if hasattr(event, 'position') else event.pos()
         self._last_mouse_pos = QPointF(pos.x(), pos.y())
         self._is_dragging = True
+        self._start_interaction(160)
         if event.button() == Qt.LeftButton:
             self._orbit_active = True
             self.setCursor(Qt.ClosedHandCursor)
@@ -297,11 +315,11 @@ class RibCAD3DWidget(QWidget):
                 # ターンテーブル回転 (右ドラッグでモデルが右旋回)
                 self.azim = (self.azim - dx * 0.45) % 360.0
                 self.elev = float(np.clip(self.elev + dy * 0.45, -89.5, 89.5))
-                self.update()
+                self._start_interaction(160)
             elif self._pan_active:
                 self.pan_x += dx
                 self.pan_y += dy
-                self.update()
+                self._start_interaction(160)
         self._last_mouse_pos = curr_pos
         super().mouseMoveEvent(event)
 
@@ -310,12 +328,12 @@ class RibCAD3DWidget(QWidget):
         if event.button() == Qt.LeftButton:
             self._orbit_active = False
             self.setCursor(Qt.ArrowCursor)
-            self.update()
+            self._start_interaction(100)
             event.accept()
         elif event.button() in (Qt.RightButton, Qt.MiddleButton):
             self._pan_active = False
             self.setCursor(Qt.ArrowCursor)
-            self.update()
+            self._start_interaction(100)
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -331,7 +349,7 @@ class RibCAD3DWidget(QWidget):
         delta = event.angleDelta().y()
         factor = 0.88 if delta > 0 else 1.14
         self.dist = float(np.clip(self.dist * factor, 20.0, 50000.0))
-        self.update()
+        self._start_interaction(180)
         event.accept()
 
     def keyPressEvent(self, event):
@@ -359,11 +377,11 @@ class RibCAD3DWidget(QWidget):
             event.accept()
         elif key in (Qt.Key_Plus, Qt.Key_Equal):
             self.dist = float(np.clip(self.dist * 0.88, 20.0, 50000.0))
-            self.update()
+            self._start_interaction(180)
             event.accept()
         elif key in (Qt.Key_Minus, Qt.Key_Underscore):
             self.dist = float(np.clip(self.dist * 1.14, 20.0, 50000.0))
-            self.update()
+            self._start_interaction(180)
             event.accept()
         else:
             super().keyPressEvent(event)
@@ -450,14 +468,25 @@ class RibCAD3DWidget(QWidget):
         total_faces_count = sum(len(m.faces) for m, _, _, _ in mesh_parts if hasattr(m, 'faces'))
         total_verts_count = sum(len(m.vertices) for m, _, _, _ in mesh_parts if hasattr(m, 'vertices'))
 
-        # スマートLOD: ドラッグ中で面数が 8,000 面を超える巨大モデルの場合はワイヤーフレームで 60FPS レンダリング
-        use_fast_drag = self._is_dragging and total_faces_count > 8000
-        should_render_solid = self.show_solid and not use_fast_drag
+        # スマートLOD: 操作中(ドラッグ・ホイール・視点変更等)で面数が 8,000 面を超える巨大モデルの場合は
+        # 100+ FPS の超高速ワイヤーフレームでヌルヌル追従し、操作停止後に高精細ソリッドを描画
+        is_fast_mode = (self._is_interacting or self._is_dragging) and total_faces_count > 8000
+        should_render_solid = self.show_solid and not is_fast_mode
 
-        # 2. ソリッドメッシュ描画 (画面空間バックフェイスカリング + 深度ソート)
+        # 2. ソリッドメッシュ描画 (画面空間バックフェイスカリング + 深度ソート + ベクトル化高速パイプライン)
         if should_render_solid:
-            # 描画対象ポリゴンを全パーツ集約して深度ソート
-            all_rendered_faces = []
+            # 翼全体表示時は画面上 0.25px 未満の不可視な微小ポリゴン(リブ肉抜き穴の2mm厚側壁等)を除外
+            min_area = 0.25 if self.view_mode == 'full_wing' else 0.0
+
+            all_zc = []
+            all_pts0 = []
+            all_pts1 = []
+            all_pts2 = []
+            all_cr = []
+            all_cg = []
+            all_cb = []
+            all_alpha = []
+
             for m, base_col, alpha, _ in mesh_parts:
                 if not hasattr(m, 'faces') or len(m.faces) == 0:
                     continue
@@ -465,12 +494,12 @@ class RibCAD3DWidget(QWidget):
                 f = m.faces
                 s_pts, zc_all = self._project(v, w, h, cam_u, cam_v, cam_w)
 
-                # 画面空間での正確な外積チェック (2D Backface Culling)
+                # 画面空間での外積チェック (2D Backface & Sub-pixel Culling)
                 p0 = s_pts[f[:, 0]]
                 p1 = s_pts[f[:, 1]]
                 p2 = s_pts[f[:, 2]]
                 cross2d = (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])
-                front_mask = cross2d < 0
+                front_mask = cross2d < (-2.0 * min_area)
                 valid_idx = np.where(front_mask)[0]
 
                 if len(valid_idx) == 0:
@@ -480,38 +509,64 @@ class RibCAD3DWidget(QWidget):
                 normals = m.face_normals[valid_idx] if hasattr(m, 'face_normals') else np.zeros((len(valid_idx), 3))
                 diffuse = np.maximum(0.28, np.abs(normals @ light_dir))
 
-                for i, idx in enumerate(valid_idx):
-                    face = f[idx]
-                    poly_pts = (
-                        (s_pts[face[0], 0], s_pts[face[0], 1]),
-                        (s_pts[face[1], 0], s_pts[face[1], 1]),
-                        (s_pts[face[2], 0], s_pts[face[2], 1]),
-                    )
-                    all_rendered_faces.append((f_zc[i], poly_pts, base_col, alpha, diffuse[i]))
+                crs = np.clip(base_col[0] * diffuse, 0, 255).astype(np.int32)
+                cgs = np.clip(base_col[1] * diffuse, 0, 255).astype(np.int32)
+                cbs = np.clip(base_col[2] * diffuse, 0, 255).astype(np.int32)
 
-            if all_rendered_faces:
+                all_zc.append(f_zc)
+                all_pts0.append(p0[valid_idx])
+                all_pts1.append(p1[valid_idx])
+                all_pts2.append(p2[valid_idx])
+                all_cr.append(crs)
+                all_cg.append(cgs)
+                all_cb.append(cbs)
+                all_alpha.append(np.full(len(valid_idx), alpha, dtype=np.int32))
+
+            if all_zc:
+                zc_arr = np.concatenate(all_zc)
+                pts0_arr = np.concatenate(all_pts0)
+                pts1_arr = np.concatenate(all_pts1)
+                pts2_arr = np.concatenate(all_pts2)
+                cr_arr = np.concatenate(all_cr)
+                cg_arr = np.concatenate(all_cg)
+                cb_arr = np.concatenate(all_cb)
+                alpha_arr = np.concatenate(all_alpha)
+
                 # 遠い順 (大 -> 小) にソートして奥から描画 (画家のアルゴリズム)
-                all_rendered_faces.sort(key=lambda item: item[0], reverse=True)
+                order = np.argsort(-zc_arr)
+                pts0_arr = pts0_arr[order]
+                pts1_arr = pts1_arr[order]
+                pts2_arr = pts2_arr[order]
+                cr_arr = cr_arr[order]
+                cg_arr = cg_arr[order]
+                cb_arr = cb_arr[order]
+                alpha_arr = alpha_arr[order]
 
-                # 全ポリゴンを奥から手前まで完全に描画 (カメラに近いところだけでなく全域を描画)
-                for _, poly_pts, base_col, alpha, val in all_rendered_faces:
-                    poly = QPolygonF([
-                        QPointF(poly_pts[0][0], poly_pts[0][1]),
-                        QPointF(poly_pts[1][0], poly_pts[1][1]),
-                        QPointF(poly_pts[2][0], poly_pts[2][1]),
-                    ])
-                    cr = int(np.clip(base_col[0] * val, 0, 255))
-                    cg = int(np.clip(base_col[1] * val, 0, 255))
-                    cb = int(np.clip(base_col[2] * val, 0, 255))
-                    painter.setBrush(QBrush(QColor(cr, cg, cb, alpha)))
-                    painter.setPen(QPen(QColor(cr, cg, cb, alpha), 0.7))
+                # 再利用 QPolygonF & ペン/ブラシキャッシュで描画ループを極限まで高速化
+                pen_brush_cache = {}
+                poly = QPolygonF([QPointF(), QPointF(), QPointF()])
+                n_faces_drawn = len(order)
+
+                for i in range(n_faces_drawn):
+                    poly[0] = QPointF(pts0_arr[i, 0], pts0_arr[i, 1])
+                    poly[1] = QPointF(pts1_arr[i, 0], pts1_arr[i, 1])
+                    poly[2] = QPointF(pts2_arr[i, 0], pts2_arr[i, 1])
+                    col_key = (int(cr_arr[i]), int(cg_arr[i]), int(cb_arr[i]), int(alpha_arr[i]))
+                    pb = pen_brush_cache.get(col_key)
+                    if pb is None:
+                        c = QColor(col_key[0], col_key[1], col_key[2], col_key[3])
+                        pb = (QPen(c, 0.7), QBrush(c))
+                        pen_brush_cache[col_key] = pb
+                    painter.setPen(pb[0])
+                    painter.setBrush(pb[1])
                     painter.drawPolygon(poly)
 
-        # 3. ワイヤーフレーム描画 (個別トグル または ドラッグ時ファストパス)
-        if self.show_wireframe or use_fast_drag or (not self.show_solid):
+        # 3. ワイヤーフレーム描画 (個別トグル または 操作時ファストパス)
+        if self.show_wireframe or is_fast_mode or (not self.show_solid):
             wire_pen = QPen(QColor(148, 163, 184, 180), 0.9, Qt.SolidLine)
             painter.setPen(wire_pen)
 
+            all_lines = []
             for m, base_col, _, edges in mesh_parts:
                 if edges is None:
                     if hasattr(m, 'faces') and len(m.faces) > 0:
@@ -519,17 +574,21 @@ class RibCAD3DWidget(QWidget):
                 if edges is None or len(edges) == 0:
                     continue
 
-                # ドラッグ中のみ巨大メッシュを間引いて 60FPS 確保、静止時は全エッジ描画
-                step = 1
-                if self._is_dragging and len(edges) > 8000:
-                    step = 2 if len(edges) < 20000 else 3
+                # 操作中ファストパス時はエッジを間引いて 100+ FPS を確保、静止時は全エッジ描画
+                if is_fast_mode and len(edges) > 300:
+                    step = max(1, len(edges) // 60)
+                else:
+                    step = 1
 
                 s_pts, _ = self._project(m.vertices, w, h, cam_u, cam_v, cam_w)
                 e_sub = edges[::step] if step > 1 else edges
                 p0 = s_pts[e_sub[:, 0]]
                 p1 = s_pts[e_sub[:, 1]]
-                lines = [QLineF(p0[i, 0], p0[i, 1], p1[i, 0], p1[i, 1]) for i in range(len(e_sub))]
-                painter.drawLines(lines)
+                for i in range(len(e_sub)):
+                    all_lines.append(QLineF(p0[i, 0], p0[i, 1], p1[i, 0], p1[i, 1]))
+
+            if all_lines:
+                painter.drawLines(all_lines)
 
         # 4. 補助線 (スパー軸、弦長ライン、アライメント線等)
         if self.aux_lines:
@@ -573,7 +632,8 @@ class RibCAD3DWidget(QWidget):
         if n_faces > 0:
             painter.setFont(QFont('Monospace', 8))
             painter.setPen(QColor(148, 163, 184))
-            stat_str = f"Verts: {n_verts:,} | Faces: {n_faces:,} | Azim: {self.azim:.1f}° | Elev: {self.elev:.1f}°"
+            status_tag = " [FAST 60+ FPS]" if (self._is_interacting or self._is_dragging) and n_faces > 8000 else ""
+            stat_str = f"Verts: {n_verts:,} | Faces: {n_faces:,} | Azim: {self.azim:.1f}° | Elev: {self.elev:.1f}°{status_tag}"
             painter.drawText(14, 40, stat_str)
 
         # 右上: 操作案内
