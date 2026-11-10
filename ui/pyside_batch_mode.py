@@ -2410,9 +2410,11 @@ class PySideBatchWindow(QMainWindow):
                 cam_data = cam.compute_rib_cam_data(res, p)
                 poly_sup = cam_data.get('poly_rib_with_supports')
                 if poly_sup is not None and getattr(poly_sup, 'geom_type', '') == 'Polygon':
-                    poly = poly_sup
+                    pts = np.array(poly_sup.exterior.coords)
+                    holes = [np.array(h.coords) for h in poly_sup.interiors]
                 else:
-                    poly = Polygon(res.final_rib_mod)
+                    pts = res.final_rib_mod if len(res.final_rib_mod) > 0 else res.final_rib_orig
+                    holes = [h for h in [res.hole_m, res.hole_r, res.hole_f, res.hole_b1, res.hole_b2] + (res.final_truss_holes or []) + (res.diag_poly_pts_list or []) if h is not None and len(h) >= 3]
             else:
                 pts = res.final_rib_mod if len(res.final_rib_mod) > 0 else res.final_rib_orig
                 if pts is None or len(pts) < 3:
@@ -2428,88 +2430,33 @@ class PySideBatchWindow(QMainWindow):
                 for h in (res.diag_poly_pts_list or []):
                     if h is not None and len(h) >= 3:
                         holes.append(h)
-                poly = Polygon(pts, holes=holes)
 
-            mesh = trimesh.creation.extrude_polygon(poly, height=t_rib)
-            v = mesh.vertices.copy()
-            mesh.vertices = np.column_stack([v[:, 0], v[:, 2] - t_rib / 2.0, v[:, 1]])
+            scene_rib_data = [(0.0, t_rib, pts, holes, 'CarbonRibs' if is_carbon else 'Ribs')]
 
-            # スパー貫通パイプの配置 (aux_meshes)
-            aux_meshes = []
-            pipe_len = max(60.0, t_rib * 8.0)
-            R = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
-
-            spar_dia = p.get('spar_hole_dia', 40.0)
-            if res.c_m is not None and spar_dia > 0:
-                cyl_m = trimesh.creation.cylinder(radius=spar_dia / 2.0, height=pipe_len, sections=24)
-                cyl_m.apply_transform(R)
-                cyl_m.apply_translation([res.c_m[0], 0.0, res.c_m[1]])
-                aux_meshes.append((cyl_m, np.array([100, 116, 139]), 220))
-
-            f_dia = p.get('front_spar_dia', 0.0)
-            if res.c_f is not None and f_dia > 0:
-                cyl_f = trimesh.creation.cylinder(radius=f_dia / 2.0, height=pipe_len, sections=20)
-                cyl_f.apply_transform(R)
-                cyl_f.apply_translation([res.c_f[0], 0.0, res.c_f[1]])
-                aux_meshes.append((cyl_f, np.array([245, 158, 11]), 220))
-
-            r_dia = p.get('rear_spar_dia', 0.0)
-            if res.c_r is not None and r_dia > 0:
-                cyl_r = trimesh.creation.cylinder(radius=r_dia / 2.0, height=pipe_len, sections=20)
-                cyl_r.apply_transform(R)
-                cyl_r.apply_translation([res.c_r[0], 0.0, res.c_r[1]])
-                aux_meshes.append((cyl_r, np.array([59, 130, 246]), 220))
-
-            # 重なるパーツの少しずらした描画 (カーボンキャップ、後縁バルサ、隣接カーボンリブ)
-            # 1. カーボンキャップ (Rib Caps: 上下面から 1.2mm オフセット)
+            # 1. カーボンキャップ (Rib Caps) - 3Dエクスポートと同一の幾何座標
             if p.get('export_rib_caps', True) and len(res) > 23 and res[23]:
                 rc1_pts, rc2_pts = res[23]
                 if p.get('rc1_act', False) and p.get('rc1_width', 0) > 0:
                     w1 = float(p.get('rc1_width', 6.0))
                     for cp in rc1_pts:
                         if len(cp) >= 3:
-                            cp_s = cp.copy()
-                            cp_s[:, 1] += 1.2  # 上面キャップを +1.2mm 上昇
-                            p_c = Polygon(cp_s)
-                            if not p_c.is_empty and getattr(p_c, 'geom_type', '') == 'Polygon':
-                                mc = trimesh.creation.extrude_polygon(p_c, height=w1)
-                                vc = mc.vertices.copy()
-                                mc.vertices = np.column_stack([vc[:, 0], vc[:, 2] - w1 / 2.0, vc[:, 1]])
-                                aux_meshes.append((mc, np.array([30, 30, 30]), 255))
+                            scene_rib_data.append((t_rib / 2.0 - w1 / 2.0, w1, cp, [], 'Rib_Cap'))
                 if p.get('rc2_act', False) and p.get('rc2_width', 0) > 0:
                     w2 = float(p.get('rc2_width', 6.0))
                     for cp in rc2_pts:
                         if len(cp) >= 3:
-                            cp_s = cp.copy()
-                            cp_s[:, 1] -= 1.2  # 下面キャップを -1.2mm 下降
-                            p_c = Polygon(cp_s)
-                            if not p_c.is_empty and getattr(p_c, 'geom_type', '') == 'Polygon':
-                                mc = trimesh.creation.extrude_polygon(p_c, height=w2)
-                                vc = mc.vertices.copy()
-                                mc.vertices = np.column_stack([vc[:, 0], vc[:, 2] - w2 / 2.0, vc[:, 1]])
-                                aux_meshes.append((mc, np.array([30, 30, 30]), 255))
+                            scene_rib_data.append((t_rib / 2.0 - w2 / 2.0, w2, cp, [], 'Rib_Cap'))
 
-            # 2. 後縁バルサ (TE Balsa: リブ両面から Y方向 1.5mm オフセット)
-            if p.get('export_te_balsa', True) and p.get('te_balsa_act', False):
+            # 2. 後縁バルサ (TE Balsa) - リブ両面にサンドイッチ配置
+            if p.get('export_te_balsa', True) and p.get('te_balsa_act', False) and not is_carbon:
                 te_balsa_pts = getattr(res, 'te_balsa_pts', None)
                 if te_balsa_pts is not None and len(te_balsa_pts) >= 3:
-                    te_balsa_holes = getattr(res, 'te_balsa_holes', None) or []
-                    bh_list = [h for h in te_balsa_holes if h is not None and len(h) >= 3]
-                    poly_b = Polygon(te_balsa_pts, holes=bh_list)
-                    if not poly_b.is_empty and getattr(poly_b, 'geom_type', '') == 'Polygon':
-                        b_thick = float(p.get('te_balsa_thick', 1.0))
-                        mb = trimesh.creation.extrude_polygon(poly_b, height=b_thick)
-                        v_b = mb.vertices.copy()
-                        # 左側プレート (Y -1.5mm オフセット)
-                        mb_left = mb.copy()
-                        mb_left.vertices = np.column_stack([v_b[:, 0], v_b[:, 2] - t_rib / 2.0 - b_thick - 1.5, v_b[:, 1]])
-                        aux_meshes.append((mb_left, np.array([217, 119, 6]), 255))
-                        # 右側プレート (Y +1.5mm オフセット)
-                        mb_right = mb.copy()
-                        mb_right.vertices = np.column_stack([v_b[:, 0], v_b[:, 2] + t_rib / 2.0 + 1.5, v_b[:, 1]])
-                        aux_meshes.append((mb_right, np.array([217, 119, 6]), 255))
+                    b_thick = float(p.get('te_balsa_thick', 1.0))
+                    bh_list = [h for h in (getattr(res, 'te_balsa_holes', None) or []) if len(h) >= 3]
+                    scene_rib_data.append((-b_thick, b_thick, te_balsa_pts, bh_list, 'TE_Balsa'))
+                    scene_rib_data.append((t_rib, b_thick, te_balsa_pts, bh_list, 'TE_Balsa'))
 
-            # 3. 隣接カーボンリブ (Carbon Ribs: ルート/翼端で Y方向 2.5mm オフセット)
+            # 3. 隣接カーボンリブ (Carbon Ribs: ルート/翼端で外側/内側に積層)
             if not is_carbon and p.get('export_carbon_ribs', True):
                 y_pos_list = p.get('y_positions', [])
                 is_root_rib = (idx == 0)
@@ -2523,21 +2470,54 @@ class PySideBatchWindow(QMainWindow):
                     pts_cr = res_cr.final_rib_mod if len(res_cr.final_rib_mod) > 0 else res_cr.final_rib_orig
                     if pts_cr is not None and len(pts_cr) >= 3:
                         h_cr = [h for h in [res_cr.hole_m, res_cr.hole_r, res_cr.hole_f, res_cr.hole_b1, res_cr.hole_b2] + (res_cr.final_truss_holes or []) + (res_cr.diag_poly_pts_list or []) if h is not None and len(h) >= 3]
-                        poly_cr = Polygon(pts_cr, holes=h_cr)
-                        m_cr = trimesh.creation.extrude_polygon(poly_cr, height=c_thick)
-                        vcr = m_cr.vertices.copy()
-                        m_cr.vertices = np.column_stack([vcr[:, 0], vcr[:, 2] - t_rib / 2.0 - c_thick - 2.5, vcr[:, 1]])
-                        aux_meshes.append((m_cr, np.array([34, 197, 94]), 255))
+                        scene_rib_data.append((-c_thick, c_thick, pts_cr, h_cr, 'CarbonRibs'))
                 if cr_in:
                     res_cr = self.engine.generate_rib_at_y(p, y_local, idx, c_thick, is_carbon=True, te_cut_override=p.get('te_cut', 0.0))
                     pts_cr = res_cr.final_rib_mod if len(res_cr.final_rib_mod) > 0 else res_cr.final_rib_orig
                     if pts_cr is not None and len(pts_cr) >= 3:
                         h_cr = [h for h in [res_cr.hole_m, res_cr.hole_r, res_cr.hole_f, res_cr.hole_b1, res_cr.hole_b2] + (res_cr.final_truss_holes or []) + (res_cr.diag_poly_pts_list or []) if h is not None and len(h) >= 3]
-                        poly_cr = Polygon(pts_cr, holes=h_cr)
-                        m_cr = trimesh.creation.extrude_polygon(poly_cr, height=c_thick)
-                        vcr = m_cr.vertices.copy()
-                        m_cr.vertices = np.column_stack([vcr[:, 0], vcr[:, 2] + t_rib / 2.0 + 2.5, vcr[:, 1]])
-                        aux_meshes.append((m_cr, np.array([34, 197, 94]), 255))
+                        scene_rib_data.append((t_rib, c_thick, pts_cr, h_cr, 'CarbonRibs'))
+
+            # スパーパイプ（リブを貫通する円筒）
+            other_meshes = {}
+            from core.export_3d import Wing3DExporter
+            pipe_len = max(80.0, t_rib * 4.0)
+            y_pipe_start = t_rib / 2.0 - pipe_len / 2.0
+            y_pipe_end = t_rib / 2.0 + pipe_len / 2.0
+
+            spar_dia = p.get('spar_hole_dia', 40.0)
+            if res.c_m is not None and spar_dia > 0:
+                p_m = [[res.c_m[0], y_pipe_start, res.c_m[1]], [res.c_m[0], y_pipe_end, res.c_m[1]]]
+                other_meshes['Main_Spar'] = Wing3DExporter.generate_pipe_mesh(p_m, spar_dia / 2.0, max(0.1, spar_dia / 2.0 - 1.5))
+
+            f_dia = p.get('front_spar_dia', 0.0)
+            if res.c_f is not None and f_dia > 0:
+                p_f = [[res.c_f[0], y_pipe_start, res.c_f[1]], [res.c_f[0], y_pipe_end, res.c_f[1]]]
+                other_meshes['Front_Spar'] = Wing3DExporter.generate_pipe_mesh(p_f, f_dia / 2.0, max(0.1, f_dia / 2.0 - 1.0))
+
+            r_dia = p.get('rear_spar_dia', 0.0)
+            if res.c_r is not None and r_dia > 0:
+                p_r = [[res.c_r[0], y_pipe_start, res.c_r[1]], [res.c_r[0], y_pipe_end, res.c_r[1]]]
+                other_meshes['Rear_Spar'] = Wing3DExporter.generate_pipe_mesh(p_r, r_dia / 2.0, max(0.1, r_dia / 2.0 - 1.0))
+
+            from core.materials import AVAILABLE_MATERIALS, MATERIAL_PBR_PROPERTIES
+            def get_mat_props(mat_key, default_rgba=[200, 200, 200, 255]):
+                mat_name = p.get(mat_key, '')
+                rgba = AVAILABLE_MATERIALS.get(mat_name, default_rgba)
+                pbr = MATERIAL_PBR_PROPERTIES.get(mat_name, (0.1, 0.5))
+                return (rgba, pbr[0], pbr[1])
+
+            part_colors = {
+                'Ribs': get_mat_props('mat_ribs', [135, 206, 235, 255]),
+                'Main_Spar': get_mat_props('mat_main_spar', [30, 30, 30, 255]),
+                'Front_Spar': get_mat_props('mat_front_spar', [30, 30, 30, 255]),
+                'Rear_Spar': get_mat_props('mat_rear_spar', [30, 30, 30, 255]),
+                'Rib_Cap': get_mat_props('mat_rib_caps', [30, 30, 30, 255]),
+                'TE_Balsa': get_mat_props('mat_te_balsa', [205, 170, 125, 255]),
+                'CarbonRibs': get_mat_props('mat_carbon_ribs', [30, 30, 30, 255]),
+            }
+
+            single_geoms = Wing3DExporter.build_scene_geoms(scene_rib_data, other_meshes, is_left_wing=False, part_colors=part_colors, params=p)
 
             # 補助線 (Chord line)
             aux_lines = []
@@ -2545,18 +2525,14 @@ class PySideBatchWindow(QMainWindow):
                 le = res.final_rib_orig[np.argmin(res.final_rib_orig[:, 0])]
                 te = res.final_rib_orig[0]
                 line_pts = np.array([
-                    [le[0], 0.0, le[1]],
-                    [te[0], 0.0, te[1]]
+                    [le[0], t_rib / 2.0, le[1]],
+                    [te[0], t_rib / 2.0, te[1]]
                 ])
                 aux_lines.append((line_pts, "#71717a", 1.2, Qt.DashDotLine))
 
-            color = [34, 197, 94, 255] if is_carbon else [56, 189, 248, 255]
             tab_info = " [With Tabs]" if effective_mode == "tabs_supports" else ""
             title = f"{item['label']} - 3D Solid Model (t={t_rib:.1f}mm){tab_info}"
-            mat_name = p.get('mat_carbon_ribs', 'Carbon (Gloss)') if is_carbon else p.get('mat_ribs', 'Styrofoam (Blue)')
-            self.cad_3d_view.set_single_model(mesh, color_rgba=color, title=title,
-                                              aux_meshes=aux_meshes, aux_lines=aux_lines,
-                                              material_name=mat_name)
+            self.cad_3d_view.set_single_model(single_geoms, title=title, aux_lines=aux_lines)
 
     def draw_3d_full_wing(self, p=None, force_rebuild=False, fast_mode=False):
         """設計中の翼全体を 3D プレビュー"""

@@ -56,6 +56,7 @@ class RibCAD3DWidget(QWidget):
         self.render_style = 'category'
 
         # 単体パーツデータ
+        self.single_parts = []       # list of dict (複数パーツ構成モデル用)
         self.single_mesh = None
         self.single_color = QColor(56, 189, 248)  # エレクトリックシアン
         self.single_colors = {}
@@ -146,67 +147,184 @@ class RibCAD3DWidget(QWidget):
         self.aux_lines = []
         self.update()
 
-    def set_single_model(self, mesh: trimesh.Trimesh, color_rgba=None, title="Single Model",
-                         aux_meshes=None, aux_lines=None, material_name=None):
+    @staticmethod
+    def _classify_mesh_part(name: str, mesh):
         """
-        普段の2Dプレビューのモデルを 3D 表示するためのデータを設定。
+        パーツ名とメッシュから、表示カテゴリ、各スタイルの色、および深度バイアスを判定する。
         """
-        self.view_mode = 'single'
-        self.model_title = title
-        self.single_mesh = mesh
-        # 1. カテゴリ別カラー (Style 1)
-        col_cat = np.array([56, 189, 248]) if color_rgba is None else np.array(color_rgba[:3], dtype=np.int32)
-        alp_cat = 255 if color_rgba is None else int(color_rgba[3]) if len(color_rgba) > 3 else 255
-        self.single_color = QColor(int(col_cat[0]), int(col_cat[1]), int(col_cat[2]))
+        edges = mesh.edges_unique if hasattr(mesh, 'edges_unique') else None
+        lower_name = name.lower()
 
-        # 2. 実機マテリアル色 (3D output参照) (Style 2)
-        from core.materials import AVAILABLE_MATERIALS
-        if material_name and material_name in AVAILABLE_MATERIALS:
-            mat_rgba = AVAILABLE_MATERIALS[material_name]
-            col_real = np.array(mat_rgba[:3], dtype=np.int32)
-            alp_real = int(mat_rgba[3])
-        elif color_rgba is not None:
-            col_real = np.array(color_rgba[:3], dtype=np.int32)
-            alp_real = alp_cat
+        # 後縁材 (TE) の判定:
+        # TE_Skin や TE_Part はスキン(外皮)ではなく通常パーツ(構造部材)として常時描画する
+        is_te_part = (lower_name == 'te_skin') or ('te_part' in lower_name) or (lower_name.startswith('te') and 'cap' not in lower_name and 'balsa' not in lower_name)
+
+        # 実際の外皮スキン（プランク外皮、フィルム）
+        is_actual_skin = ('skin' in lower_name or 'plank' in lower_name or 'film' in lower_name) and not is_te_part
+
+        # 表面積層パーツへの Depth Bias（描画深度バイアス）:
+        # 画家のアルゴリズム（画素単位Zバッファを持たないQPainter）において、
+        # リブ本体の大きなポリゴンが表面の薄い部材（キャップ・バルサ等）の上に誤って覆い被さるのを防止する
+        depth_bias = 0.0
+
+        # --- 1. カテゴリ別カラー (Style 1: 高コントラストCAD色分け) ---
+        if is_te_part:
+            col_cat = np.array([14, 165, 233])   # Vivid Sky Blue (後縁材: 通常パーツとして常時描画)
+            cat = 'ribs'
+            alp_cat = 255
+        elif 'balsa' in lower_name:
+            col_cat = np.array([217, 119, 6])    # Wood Amber (後縁バルサ)
+            cat = 'ribs'
+            alp_cat = 255
+            depth_bias = 8.0
+        elif 'cap' in lower_name:
+            col_cat = np.array([30, 30, 30])     # Carbon Black (リブキャップ / TEキャップ)
+            cat = 'ribs'
+            alp_cat = 255
+            depth_bias = 12.0
+        elif 'carbon' in lower_name:
+            col_cat = np.array([34, 197, 94])    # Emerald Green (カーボンリブ)
+            cat = 'ribs'
+            alp_cat = 255
+            depth_bias = 6.0
+        elif 'rib' in lower_name:
+            col_cat = np.array([56, 189, 248])   # Electric Cyan (通常リブ)
+            cat = 'ribs'
+            alp_cat = 255
+        elif 'stringer' in lower_name:
+            col_cat = np.array([217, 119, 6])    # Wood Amber (ストリンガー)
+            cat = 'stringers'
+            alp_cat = 255
+        elif 'wire' in lower_name or 'xbrace' in lower_name:
+            col_cat = np.array([239, 68, 68])    # Red (Xブレース)
+            cat = 'stringers'
+            alp_cat = 255
+        elif 'spar' in lower_name or 'pipe' in lower_name or 'bolt' in lower_name or 'sleeve' in lower_name or 'connector' in lower_name:
+            if 'main' in lower_name:
+                col_cat = np.array([100, 116, 139])  # Slate Carbon
+            elif 'front' in lower_name:
+                col_cat = np.array([245, 158, 11])   # Amber / Gold
+            elif 'rear' in lower_name:
+                col_cat = np.array([59, 130, 246])   # Royal Blue
+            elif 'diag' in lower_name:
+                col_cat = np.array([168, 85, 247])   # Violet
+            else:
+                col_cat = np.array([148, 163, 184])  # Silver Slate
+            cat = 'spars'
+            alp_cat = 255
+        elif is_actual_skin:
+            col_cat = np.array([241, 245, 249])      # Semi-transparent White (外皮スキン)
+            cat = 'skins'
+            alp_cat = 120
         else:
-            col_real = np.array([135, 206, 235], dtype=np.int32)
+            col_cat = np.array([148, 163, 184])
+            cat = 'spars'
+            alp_cat = 255
+
+        # --- 2. 実機マテリアル色 (Style 2: 3D output定義の正確な色) ---
+        has_fc = hasattr(mesh, 'visual') and hasattr(mesh.visual, 'face_colors') and mesh.visual.face_colors is not None and len(mesh.visual.face_colors) > 0
+        if has_fc:
+            fc0 = mesh.visual.face_colors[0]
+            col_real = np.array(fc0[:3], dtype=np.int32)
+            alp_real = int(fc0[3])
+        else:
+            col_real = col_cat.copy()
             alp_real = 255
 
-        # 3. テクニカルCADグレー (Style 3)
-        col_gray = np.array([185, 190, 200], dtype=np.int32)
-        alp_gray = 255
+        # スキン・フィルム類の透過処理 (内部の骨組みが見えるように。後縁材は通常パーツなので完全不透明)
+        if is_actual_skin and alp_real > 140:
+            alp_real = 120
 
-        self.single_colors = {
+        # --- 3. テクニカルCADグレー (Style 3: 統一されたマットクレイ) ---
+        if is_actual_skin:
+            col_gray = np.array([220, 225, 235], dtype=np.int32)
+            alp_gray = 110
+        else:
+            col_gray = np.array([185, 190, 200], dtype=np.int32)
+            alp_gray = 255
+
+        return {
+            'name': name,
+            'cat': cat,
+            'mesh': mesh,
+            'edges': edges,
+            'depth_bias': depth_bias,
             'category': (col_cat, alp_cat),
             'realistic': (col_real, alp_real),
             'gray': (col_gray, alp_gray)
         }
 
-        if mesh is not None and hasattr(mesh, 'edges_unique'):
-            self.single_edges = mesh.edges_unique
-        else:
-            self.single_edges = None
-
-        self.single_aux_meshes = []
-        if aux_meshes:
-            for item in aux_meshes:
-                m = item[0]
-                edges = m.edges_unique if hasattr(m, 'edges_unique') else None
-                c_cat = np.array(item[1][:3], dtype=np.int32)
-                a_cat = int(item[2])
-                c_real = np.array([32, 34, 38], dtype=np.int32)
-                a_real = 255
-                c_gray = np.array([160, 165, 175], dtype=np.int32)
-                a_gray = 255
-                self.single_aux_meshes.append({
-                    'mesh': m,
-                    'edges': edges,
-                    'category': (c_cat, a_cat),
-                    'realistic': (c_real, a_real),
-                    'gray': (c_gray, a_gray)
-                })
-
+    def set_single_model(self, model_or_geoms, color_rgba=None, title="Single Model",
+                         aux_meshes=None, aux_lines=None, material_name=None):
+        """
+        普段の2Dプレビューのモデルを 3D 表示するためのデータを設定。
+        model_or_geoms: ジオメトリ辞書 dict {name: trimesh.Trimesh} または 単体 trimesh.Trimesh
+        """
+        self.view_mode = 'single'
+        self.model_title = title
         self.aux_lines = aux_lines or []
+        self.single_parts = []
+        self.single_mesh = None
+        self.single_aux_meshes = []
+
+        if isinstance(model_or_geoms, dict):
+            for name, mesh in model_or_geoms.items():
+                if mesh is None or not hasattr(mesh, 'vertices') or len(mesh.vertices) == 0:
+                    continue
+                part_item = self._classify_mesh_part(name, mesh)
+                self.single_parts.append(part_item)
+        else:
+            self.single_mesh = model_or_geoms
+            col_cat = np.array([56, 189, 248]) if color_rgba is None else np.array(color_rgba[:3], dtype=np.int32)
+            alp_cat = 255 if color_rgba is None else int(color_rgba[3]) if len(color_rgba) > 3 else 255
+            self.single_color = QColor(int(col_cat[0]), int(col_cat[1]), int(col_cat[2]))
+
+            from core.materials import AVAILABLE_MATERIALS
+            if material_name and material_name in AVAILABLE_MATERIALS:
+                mat_rgba = AVAILABLE_MATERIALS[material_name]
+                col_real = np.array(mat_rgba[:3], dtype=np.int32)
+                alp_real = int(mat_rgba[3])
+            elif color_rgba is not None:
+                col_real = np.array(color_rgba[:3], dtype=np.int32)
+                alp_real = alp_cat
+            else:
+                col_real = np.array([135, 206, 235], dtype=np.int32)
+                alp_real = 255
+
+            col_gray = np.array([185, 190, 200], dtype=np.int32)
+            alp_gray = 255
+
+            self.single_colors = {
+                'category': (col_cat, alp_cat),
+                'realistic': (col_real, alp_real),
+                'gray': (col_gray, alp_gray)
+            }
+
+            if model_or_geoms is not None and hasattr(model_or_geoms, 'edges_unique'):
+                self.single_edges = model_or_geoms.edges_unique
+            else:
+                self.single_edges = None
+
+            if aux_meshes:
+                for item in aux_meshes:
+                    m = item[0]
+                    edges = m.edges_unique if hasattr(m, 'edges_unique') else None
+                    c_cat = np.array(item[1][:3], dtype=np.int32)
+                    a_cat = int(item[2])
+                    c_real = np.array(item[4][:3], dtype=np.int32) if len(item) > 4 else np.array([32, 34, 38], dtype=np.int32)
+                    a_real = 255
+                    c_gray = np.array([160, 165, 175], dtype=np.int32)
+                    a_gray = 255
+                    bias = float(item[3]) if len(item) > 3 else 0.0
+                    self.single_aux_meshes.append({
+                        'mesh': m,
+                        'edges': edges,
+                        'depth_bias': bias,
+                        'category': (c_cat, a_cat),
+                        'realistic': (c_real, a_real),
+                        'gray': (c_gray, a_gray)
+                    })
+
         self._recompute_bounds_and_fit()
         self.update()
 
@@ -230,98 +348,8 @@ class RibCAD3DWidget(QWidget):
             if mesh is None or not hasattr(mesh, 'vertices') or len(mesh.vertices) == 0:
                 continue
 
-            edges = mesh.edges_unique if hasattr(mesh, 'edges_unique') else None
-            lower_name = name.lower()
-
-            # 後縁材 (TE) の判定:
-            # TE_Skin や TE_Part はスキン(外皮)ではなく通常パーツ(構造部材)として常時描画する
-            is_te_part = (lower_name == 'te_skin') or ('te_part' in lower_name) or (lower_name.startswith('te') and 'cap' not in lower_name and 'balsa' not in lower_name)
-
-            # 実際の外皮スキン（プランク外皮、フィルム）
-            is_actual_skin = ('skin' in lower_name or 'plank' in lower_name or 'film' in lower_name) and not is_te_part
-
-            # --- 1. カテゴリ別カラー (Style 1: 高コントラストCAD色分け) ---
-            if is_te_part:
-                col_cat = np.array([14, 165, 233])   # Vivid Sky Blue (後縁材: 通常パーツとして常時描画)
-                cat = 'ribs'
-                alp_cat = 255
-            elif 'balsa' in lower_name:
-                col_cat = np.array([217, 119, 6])    # Wood Amber (後縁バルサ)
-                cat = 'ribs'
-                alp_cat = 255
-            elif 'carbon' in lower_name:
-                col_cat = np.array([34, 197, 94])    # Emerald Green (カーボンリブ)
-                cat = 'ribs'
-                alp_cat = 255
-            elif 'rib' in lower_name:
-                col_cat = np.array([56, 189, 248])   # Electric Cyan (通常リブ)
-                cat = 'ribs'
-                alp_cat = 255
-            elif 'cap' in lower_name:
-                col_cat = np.array([75, 85, 99])     # Slate Charcoal Carbon (カーボンキャップ)
-                cat = 'stringers'
-                alp_cat = 255
-            elif 'stringer' in lower_name:
-                col_cat = np.array([217, 119, 6])    # Wood Amber (ストリンガー)
-                cat = 'stringers'
-                alp_cat = 255
-            elif 'wire' in lower_name or 'xbrace' in lower_name:
-                col_cat = np.array([239, 68, 68])    # Red (Xブレース)
-                cat = 'stringers'
-                alp_cat = 255
-            elif 'spar' in lower_name or 'pipe' in lower_name or 'bolt' in lower_name or 'sleeve' in lower_name or 'connector' in lower_name:
-                if 'main' in lower_name:
-                    col_cat = np.array([100, 116, 139])  # Slate Carbon
-                elif 'front' in lower_name:
-                    col_cat = np.array([245, 158, 11])   # Amber / Gold
-                elif 'rear' in lower_name:
-                    col_cat = np.array([59, 130, 246])   # Royal Blue
-                elif 'diag' in lower_name:
-                    col_cat = np.array([168, 85, 247])   # Violet
-                else:
-                    col_cat = np.array([148, 163, 184])  # Silver Slate
-                cat = 'spars'
-                alp_cat = 255
-            elif is_actual_skin:
-                col_cat = np.array([241, 245, 249])      # Semi-transparent White (外皮スキン)
-                cat = 'skins'
-                alp_cat = 120
-            else:
-                col_cat = np.array([148, 163, 184])
-                cat = 'spars'
-                alp_cat = 255
-
-            # --- 2. 実機マテリアル色 (Style 2: 3D output定義の正確な色) ---
-            has_fc = hasattr(mesh, 'visual') and hasattr(mesh.visual, 'face_colors') and mesh.visual.face_colors is not None and len(mesh.visual.face_colors) > 0
-            if has_fc:
-                fc0 = mesh.visual.face_colors[0]
-                col_real = np.array(fc0[:3], dtype=np.int32)
-                alp_real = int(fc0[3])
-            else:
-                col_real = np.array([200, 200, 200], dtype=np.int32)
-                alp_real = 255
-
-            # スキン・フィルム類の透過処理 (内部の骨組みが見えるように。後縁材は通常パーツなので完全不透明)
-            if is_actual_skin and alp_real > 140:
-                alp_real = 120
-
-            # --- 3. テクニカルCADグレー (Style 3: 統一されたマットクレイ) ---
-            if is_actual_skin:
-                col_gray = np.array([220, 225, 235], dtype=np.int32)
-                alp_gray = 110
-            else:
-                col_gray = np.array([185, 190, 200], dtype=np.int32)
-                alp_gray = 255
-
-            part_item = {
-                'name': name,
-                'mesh': mesh,
-                'edges': edges,
-                'category': (col_cat, alp_cat),
-                'realistic': (col_real, alp_real),
-                'gray': (col_gray, alp_gray)
-            }
-            self.full_wing_parts[cat].append(part_item)
+            part_item = self._classify_mesh_part(name, mesh)
+            self.full_wing_parts[part_item['cat']].append(part_item)
 
         self._recompute_bounds_and_fit()
         self.update()
@@ -330,10 +358,14 @@ class RibCAD3DWidget(QWidget):
         """注視点中心とカメラ距離を自動フィット"""
         all_verts = []
         if self.view_mode == 'single':
-            if self.single_mesh is not None:
-                all_verts.append(self.single_mesh.vertices)
-            for item in self.single_aux_meshes:
-                all_verts.append(item['mesh'].vertices)
+            if self.single_parts:
+                for item in self.single_parts:
+                    all_verts.append(item['mesh'].vertices)
+            else:
+                if self.single_mesh is not None:
+                    all_verts.append(self.single_mesh.vertices)
+                for item in self.single_aux_meshes:
+                    all_verts.append(item['mesh'].vertices)
         else:
             for cat, parts in self.full_wing_parts.items():
                 for item in parts:
@@ -571,18 +603,23 @@ class RibCAD3DWidget(QWidget):
         grad.setColorAt(1.0, QColor(3, 7, 18))     # #030712
         painter.fillRect(0, 0, w, h, grad)
 
-        # 収集する描画パーツリスト: [(mesh, base_col, alpha, edges), ...]
+        # 収集する描画パーツリスト: [(mesh, base_col, alpha, edges, depth_bias), ...]
         mesh_parts = []
         style = getattr(self, 'render_style', 'category')
         col_key = 'realistic' if style == 'realistic' else ('gray' if style == 'gray' else 'category')
 
         if self.view_mode == 'single':
-            if self.single_mesh is not None:
-                base_c, alp = self.single_colors.get(col_key, (np.array([56, 189, 248]), 255))
-                mesh_parts.append((self.single_mesh, base_c, alp, self.single_edges))
-            for item in self.single_aux_meshes:
-                base_c, alp = item[col_key]
-                mesh_parts.append((item['mesh'], base_c, alp, item['edges']))
+            if self.single_parts:
+                for item in self.single_parts:
+                    base_c, alp = item[col_key]
+                    mesh_parts.append((item['mesh'], base_c, alp, item['edges'], item.get('depth_bias', 0.0)))
+            else:
+                if self.single_mesh is not None:
+                    base_c, alp = self.single_colors.get(col_key, (np.array([56, 189, 248]), 255))
+                    mesh_parts.append((self.single_mesh, base_c, alp, self.single_edges, 0.0))
+                for item in self.single_aux_meshes:
+                    base_c, alp = item[col_key]
+                    mesh_parts.append((item['mesh'], base_c, alp, item['edges'], item.get('depth_bias', 0.0)))
         else:
             cat_keys = []
             if self.show_ribs: cat_keys.append('ribs')
@@ -593,7 +630,7 @@ class RibCAD3DWidget(QWidget):
             for c_k in cat_keys:
                 for item in self.full_wing_parts[c_k]:
                     base_c, alp = item[col_key]
-                    mesh_parts.append((item['mesh'], base_c, alp, item['edges']))
+                    mesh_parts.append((item['mesh'], base_c, alp, item['edges'], item.get('depth_bias', 0.0)))
 
         if not mesh_parts and not self.aux_lines:
             painter.setPen(QColor(148, 163, 184))
@@ -609,8 +646,8 @@ class RibCAD3DWidget(QWidget):
         light_dir = np.array([0.4, -0.6, 0.7])
         light_dir /= np.linalg.norm(light_dir)
 
-        total_faces_count = sum(len(m.faces) for m, _, _, _ in mesh_parts if hasattr(m, 'faces'))
-        total_verts_count = sum(len(m.vertices) for m, _, _, _ in mesh_parts if hasattr(m, 'vertices'))
+        total_faces_count = sum(len(m.faces) for m, _, _, _, _ in mesh_parts if hasattr(m, 'faces'))
+        total_verts_count = sum(len(m.vertices) for m, _, _, _, _ in mesh_parts if hasattr(m, 'vertices'))
 
         # スマートLOD: 操作中(ドラッグ・ホイール・視点変更等)で面数が 8,000 面を超える巨大モデルの場合は
         # 100+ FPS の超高速ワイヤーフレームでヌルヌル追従し、操作停止後に高精細ソリッドを描画
@@ -632,7 +669,7 @@ class RibCAD3DWidget(QWidget):
             all_cb = []
             all_alpha = []
 
-            for m, base_col, alpha, _ in mesh_parts:
+            for m, base_col, alpha, _, bias in mesh_parts:
                 if not hasattr(m, 'faces') or len(m.faces) == 0:
                     continue
                 v = m.vertices
@@ -650,7 +687,7 @@ class RibCAD3DWidget(QWidget):
                 if len(valid_idx) == 0:
                     continue
 
-                f_zc = (zc_all[f[valid_idx, 0]] + zc_all[f[valid_idx, 1]] + zc_all[f[valid_idx, 2]]) / 3.0
+                f_zc = (zc_all[f[valid_idx, 0]] + zc_all[f[valid_idx, 1]] + zc_all[f[valid_idx, 2]]) / 3.0 - bias
                 normals = m.face_normals[valid_idx] if hasattr(m, 'face_normals') else np.zeros((len(valid_idx), 3))
                 diffuse = np.maximum(0.28, np.abs(normals @ light_dir))
 
@@ -715,7 +752,7 @@ class RibCAD3DWidget(QWidget):
             painter.setPen(wire_pen)
 
             all_lines = []
-            for m, base_col, _, edges in mesh_parts:
+            for m, base_col, _, edges, _ in mesh_parts:
                 if edges is None:
                     if hasattr(m, 'faces') and len(m.faces) > 0:
                         edges = m.edges_unique
