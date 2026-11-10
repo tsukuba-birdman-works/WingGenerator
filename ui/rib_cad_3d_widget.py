@@ -48,13 +48,21 @@ class RibCAD3DWidget(QWidget):
         self.view_mode = 'single'
         self.model_title = "3D Preview"
 
+        # 表示スタイル:
+        # 'category'  : 1. パーツごとにわかりやすい色分け (高コントラストCADカラー)
+        # 'realistic' : 2. 実際のパーツの色 (3D outputのマテリアル定義を参照)
+        # 'gray'      : 3. グレー (統一されたテクニカルCADクレイ)
+        # 'wireframe' : 4. ワイヤーフレームのみ
+        self.render_style = 'category'
+
         # 単体パーツデータ
         self.single_mesh = None
         self.single_color = QColor(56, 189, 248)  # エレクトリックシアン
+        self.single_colors = {}
         self.single_edges = None
-        self.single_aux_meshes = []  # [(mesh, color, alpha, edges), ...] 例: スパーパイプ
+        self.single_aux_meshes = []  # list of dict
 
-        # 翼全体パーツデータ: dict of list of (mesh, color, alpha, edges)
+        # 翼全体パーツデータ: dict of list of dict
         # categories: 'ribs', 'spars', 'skins', 'stringers'
         self.full_wing_parts = {
             'ribs': [],
@@ -89,12 +97,49 @@ class RibCAD3DWidget(QWidget):
         self._is_interacting = False
         self.update()
 
+    # --- スタイル切り替え API ---
+
+    def set_render_style(self, style: str):
+        """
+        表示スタイルの切り替え:
+        1. 'category'   : パーツごとにわかりやすい色分け (高コントラストCADカラー)
+        2. 'realistic'  : 実際のパーツの色 (3D outputのマテリアル定義を参照)
+        3. 'gray'       : グレー (統一されたテクニカルCADクレイ)
+        4. 'wireframe'  : ワイヤーフレームのみ
+        """
+        key = str(style).lower()
+        if 'cat' in key or 'part' in key or 'パーツ' in key or '1' in key:
+            self.render_style = 'category'
+            self.show_solid = True
+            self.show_wireframe = False
+        elif 'real' in key or 'mat' in key or '実' in key or '3d' in key or '2' in key:
+            self.render_style = 'realistic'
+            self.show_solid = True
+            self.show_wireframe = False
+        elif 'gray' in key or 'grey' in key or 'clay' in key or 'グレー' in key or '3' in key:
+            self.render_style = 'gray'
+            self.show_solid = True
+            self.show_wireframe = False
+        elif 'wire' in key or 'ワイヤー' in key or '4' in key:
+            self.render_style = 'wireframe'
+            self.show_solid = False
+            self.show_wireframe = True
+        else:
+            self.render_style = 'category'
+            self.show_solid = True
+            self.show_wireframe = False
+        self.update()
+
+    def get_render_style(self) -> str:
+        return self.render_style
+
     # --- データ設定 API ---
 
     def clear(self):
         """表示データをクリア"""
         self.single_mesh = None
         self.single_edges = None
+        self.single_colors = {}
         self.single_aux_meshes = []
         for cat in self.full_wing_parts:
             self.full_wing_parts[cat] = []
@@ -102,17 +147,40 @@ class RibCAD3DWidget(QWidget):
         self.update()
 
     def set_single_model(self, mesh: trimesh.Trimesh, color_rgba=None, title="Single Model",
-                         aux_meshes=None, aux_lines=None):
+                         aux_meshes=None, aux_lines=None, material_name=None):
         """
         普段の2Dプレビューのモデルを 3D 表示するためのデータを設定。
         """
         self.view_mode = 'single'
         self.model_title = title
         self.single_mesh = mesh
-        if color_rgba is not None:
-            self.single_color = QColor(int(color_rgba[0]), int(color_rgba[1]), int(color_rgba[2]))
+        # 1. カテゴリ別カラー (Style 1)
+        col_cat = np.array([56, 189, 248]) if color_rgba is None else np.array(color_rgba[:3], dtype=np.int32)
+        alp_cat = 255 if color_rgba is None else int(color_rgba[3]) if len(color_rgba) > 3 else 255
+        self.single_color = QColor(int(col_cat[0]), int(col_cat[1]), int(col_cat[2]))
+
+        # 2. 実機マテリアル色 (3D output参照) (Style 2)
+        from core.materials import AVAILABLE_MATERIALS
+        if material_name and material_name in AVAILABLE_MATERIALS:
+            mat_rgba = AVAILABLE_MATERIALS[material_name]
+            col_real = np.array(mat_rgba[:3], dtype=np.int32)
+            alp_real = int(mat_rgba[3])
+        elif color_rgba is not None:
+            col_real = np.array(color_rgba[:3], dtype=np.int32)
+            alp_real = alp_cat
         else:
-            self.single_color = QColor(56, 189, 248)
+            col_real = np.array([135, 206, 235], dtype=np.int32)
+            alp_real = 255
+
+        # 3. テクニカルCADグレー (Style 3)
+        col_gray = np.array([185, 190, 200], dtype=np.int32)
+        alp_gray = 255
+
+        self.single_colors = {
+            'category': (col_cat, alp_cat),
+            'realistic': (col_real, alp_real),
+            'gray': (col_gray, alp_gray)
+        }
 
         if mesh is not None and hasattr(mesh, 'edges_unique'):
             self.single_edges = mesh.edges_unique
@@ -121,9 +189,22 @@ class RibCAD3DWidget(QWidget):
 
         self.single_aux_meshes = []
         if aux_meshes:
-            for m, col, alp in aux_meshes:
+            for item in aux_meshes:
+                m = item[0]
                 edges = m.edges_unique if hasattr(m, 'edges_unique') else None
-                self.single_aux_meshes.append((m, col, alp, edges))
+                c_cat = np.array(item[1][:3], dtype=np.int32)
+                a_cat = int(item[2])
+                c_real = np.array([32, 34, 38], dtype=np.int32)
+                a_real = 255
+                c_gray = np.array([160, 165, 175], dtype=np.int32)
+                a_gray = 255
+                self.single_aux_meshes.append({
+                    'mesh': m,
+                    'edges': edges,
+                    'category': (c_cat, a_cat),
+                    'realistic': (c_real, a_real),
+                    'gray': (c_gray, a_gray)
+                })
 
         self.aux_lines = aux_lines or []
         self._recompute_bounds_and_fit()
@@ -152,43 +233,76 @@ class RibCAD3DWidget(QWidget):
             edges = mesh.edges_unique if hasattr(mesh, 'edges_unique') else None
             lower_name = name.lower()
 
+            # --- 1. カテゴリ別カラー (Style 1: 高コントラストCAD色分け) ---
             if 'carbon' in lower_name:
-                col = np.array([34, 197, 94])   # Emerald Green
+                col_cat = np.array([34, 197, 94])   # Emerald Green
                 cat = 'ribs'
-                alp = 255
+                alp_cat = 255
             elif 'rib' in lower_name or 'balsa' in lower_name:
-                col = np.array([56, 189, 248])  # Electric Cyan
+                col_cat = np.array([56, 189, 248])  # Electric Cyan
                 cat = 'ribs'
-                alp = 255
+                alp_cat = 255
             elif 'spar' in lower_name or 'pipe' in lower_name or 'bolt' in lower_name or 'sleeve' in lower_name or 'connector' in lower_name:
                 if 'main' in lower_name:
-                    col = np.array([100, 116, 139])  # Slate Carbon
+                    col_cat = np.array([100, 116, 139])  # Slate Carbon
                 elif 'front' in lower_name:
-                    col = np.array([245, 158, 11])   # Amber / Gold
+                    col_cat = np.array([245, 158, 11])   # Amber / Gold
                 elif 'rear' in lower_name:
-                    col = np.array([59, 130, 246])   # Royal Blue
+                    col_cat = np.array([59, 130, 246])   # Royal Blue
+                elif 'diag' in lower_name:
+                    col_cat = np.array([168, 85, 247])   # Violet
                 else:
-                    col = np.array([148, 163, 184])  # Silver Slate
+                    col_cat = np.array([148, 163, 184])  # Silver Slate
                 cat = 'spars'
-                alp = 255
+                alp_cat = 255
             elif 'skin' in lower_name or 'plank' in lower_name or 'film' in lower_name:
-                col = np.array([241, 245, 249])      # Semi-transparent White
+                col_cat = np.array([241, 245, 249])      # Semi-transparent White
                 cat = 'skins'
-                alp = 120
+                alp_cat = 120
             elif 'stringer' in lower_name or 'cap' in lower_name:
-                col = np.array([217, 119, 6])        # Wood Amber
+                col_cat = np.array([217, 119, 6])        # Wood Amber
                 cat = 'stringers'
-                alp = 255
+                alp_cat = 255
             elif 'wire' in lower_name or 'xbrace' in lower_name:
-                col = np.array([239, 68, 68])        # Red
+                col_cat = np.array([239, 68, 68])        # Red
                 cat = 'stringers'
-                alp = 255
+                alp_cat = 255
             else:
-                col = np.array([148, 163, 184])
+                col_cat = np.array([148, 163, 184])
                 cat = 'spars'
-                alp = 255
+                alp_cat = 255
 
-            self.full_wing_parts[cat].append((mesh, col, alp, edges))
+            # --- 2. 実機マテリアル色 (Style 2: 3D output定義の正確な色) ---
+            has_fc = hasattr(mesh, 'visual') and hasattr(mesh.visual, 'face_colors') and mesh.visual.face_colors is not None and len(mesh.visual.face_colors) > 0
+            if has_fc:
+                fc0 = mesh.visual.face_colors[0]
+                col_real = np.array(fc0[:3], dtype=np.int32)
+                alp_real = int(fc0[3])
+            else:
+                col_real = np.array([200, 200, 200], dtype=np.int32)
+                alp_real = 255
+
+            # スキン・フィルム類の透過処理 (内部の骨組みが見えるように)
+            if ('skin' in lower_name or 'plank' in lower_name or 'film' in lower_name) and alp_real > 140:
+                alp_real = 120
+
+            # --- 3. テクニカルCADグレー (Style 3: 統一されたマットクレイ) ---
+            if 'skin' in lower_name or 'plank' in lower_name or 'film' in lower_name:
+                col_gray = np.array([220, 225, 235], dtype=np.int32)
+                alp_gray = 110
+            else:
+                col_gray = np.array([185, 190, 200], dtype=np.int32)
+                alp_gray = 255
+
+            part_item = {
+                'name': name,
+                'mesh': mesh,
+                'edges': edges,
+                'category': (col_cat, alp_cat),
+                'realistic': (col_real, alp_real),
+                'gray': (col_gray, alp_gray)
+            }
+            self.full_wing_parts[cat].append(part_item)
 
         self._recompute_bounds_and_fit()
         self.update()
@@ -199,12 +313,12 @@ class RibCAD3DWidget(QWidget):
         if self.view_mode == 'single':
             if self.single_mesh is not None:
                 all_verts.append(self.single_mesh.vertices)
-            for m, _, _, _ in self.single_aux_meshes:
-                all_verts.append(m.vertices)
+            for item in self.single_aux_meshes:
+                all_verts.append(item['mesh'].vertices)
         else:
             for cat, parts in self.full_wing_parts.items():
-                for m, _, _, _ in parts:
-                    all_verts.append(m.vertices)
+                for item in parts:
+                    all_verts.append(item['mesh'].vertices)
 
         if not all_verts:
             self.center = np.array([0.0, 0.0, 0.0])
@@ -375,6 +489,11 @@ class RibCAD3DWidget(QWidget):
         elif key == Qt.Key_W:
             self.set_show_wireframe(not self.show_wireframe)
             event.accept()
+        elif key == Qt.Key_C:
+            styles = ['category', 'realistic', 'gray', 'wireframe']
+            curr_idx = styles.index(self.render_style) if self.render_style in styles else 0
+            self.set_render_style(styles[(curr_idx + 1) % len(styles)])
+            event.accept()
         elif key in (Qt.Key_Plus, Qt.Key_Equal):
             self.dist = float(np.clip(self.dist * 0.88, 20.0, 50000.0))
             self._start_interaction(180)
@@ -435,21 +554,27 @@ class RibCAD3DWidget(QWidget):
 
         # 収集する描画パーツリスト: [(mesh, base_col, alpha, edges), ...]
         mesh_parts = []
+        style = getattr(self, 'render_style', 'category')
+        col_key = 'realistic' if style == 'realistic' else ('gray' if style == 'gray' else 'category')
+
         if self.view_mode == 'single':
             if self.single_mesh is not None:
-                base_c = np.array([self.single_color.red(), self.single_color.green(), self.single_color.blue()])
-                mesh_parts.append((self.single_mesh, base_c, 255, self.single_edges))
-            for m, col, alp, edges in self.single_aux_meshes:
-                mesh_parts.append((m, col, alp, edges))
+                base_c, alp = self.single_colors.get(col_key, (np.array([56, 189, 248]), 255))
+                mesh_parts.append((self.single_mesh, base_c, alp, self.single_edges))
+            for item in self.single_aux_meshes:
+                base_c, alp = item[col_key]
+                mesh_parts.append((item['mesh'], base_c, alp, item['edges']))
         else:
-            if self.show_ribs:
-                mesh_parts.extend(self.full_wing_parts['ribs'])
-            if self.show_spars:
-                mesh_parts.extend(self.full_wing_parts['spars'])
-            if self.show_skins:
-                mesh_parts.extend(self.full_wing_parts['skins'])
-            if self.show_stringers:
-                mesh_parts.extend(self.full_wing_parts['stringers'])
+            cat_keys = []
+            if self.show_ribs: cat_keys.append('ribs')
+            if self.show_spars: cat_keys.append('spars')
+            if self.show_skins: cat_keys.append('skins')
+            if self.show_stringers: cat_keys.append('stringers')
+
+            for c_k in cat_keys:
+                for item in self.full_wing_parts[c_k]:
+                    base_c, alp = item[col_key]
+                    mesh_parts.append((item['mesh'], base_c, alp, item['edges']))
 
         if not mesh_parts and not self.aux_lines:
             painter.setPen(QColor(148, 163, 184))
@@ -471,7 +596,8 @@ class RibCAD3DWidget(QWidget):
         # スマートLOD: 操作中(ドラッグ・ホイール・視点変更等)で面数が 8,000 面を超える巨大モデルの場合は
         # 100+ FPS の超高速ワイヤーフレームでヌルヌル追従し、操作停止後に高精細ソリッドを描画
         is_fast_mode = (self._is_interacting or self._is_dragging) and total_faces_count > 8000
-        should_render_solid = self.show_solid and not is_fast_mode
+        should_render_solid = (self.render_style != 'wireframe') and self.show_solid and not is_fast_mode
+        should_render_wire = (self.render_style == 'wireframe') or self.show_wireframe or is_fast_mode or (not self.show_solid)
 
         # 2. ソリッドメッシュ描画 (画面空間バックフェイスカリング + 深度ソート + ベクトル化高速パイプライン)
         if should_render_solid:
@@ -561,9 +687,12 @@ class RibCAD3DWidget(QWidget):
                     painter.setBrush(pb[1])
                     painter.drawPolygon(poly)
 
-        # 3. ワイヤーフレーム描画 (個別トグル または 操作時ファストパス)
-        if self.show_wireframe or is_fast_mode or (not self.show_solid):
-            wire_pen = QPen(QColor(148, 163, 184, 180), 0.9, Qt.SolidLine)
+        # 3. ワイヤーフレーム描画 (個別トグル または 操作時ファストパス または ワイヤーフレームスタイル)
+        if should_render_wire:
+            if self.render_style == 'wireframe':
+                wire_pen = QPen(QColor(203, 213, 225, 220), 0.9, Qt.SolidLine)
+            else:
+                wire_pen = QPen(QColor(148, 163, 184, 180), 0.9, Qt.SolidLine)
             painter.setPen(wire_pen)
 
             all_lines = []
@@ -633,11 +762,18 @@ class RibCAD3DWidget(QWidget):
             painter.setFont(QFont('Monospace', 8))
             painter.setPen(QColor(148, 163, 184))
             status_tag = " [FAST 60+ FPS]" if (self._is_interacting or self._is_dragging) and n_faces > 8000 else ""
-            stat_str = f"Verts: {n_verts:,} | Faces: {n_faces:,} | Azim: {self.azim:.1f}° | Elev: {self.elev:.1f}°{status_tag}"
+            style_labels = {
+                'category': '1. Part Colors',
+                'realistic': '2. Realistic (3D Output)',
+                'gray': '3. CAD Clay Gray',
+                'wireframe': '4. Wireframe'
+            }
+            lbl_style = style_labels.get(self.render_style, self.render_style)
+            stat_str = f"Verts: {n_verts:,} | Faces: {n_faces:,} | Style: {lbl_style} | Azim: {self.azim:.1f}° | Elev: {self.elev:.1f}°{status_tag}"
             painter.drawText(14, 40, stat_str)
 
         # 右上: 操作案内
         painter.setFont(QFont('Sans-serif', 8))
         painter.setPen(QColor(148, 163, 184))
-        hint = "Left-drag: Orbit | Middle/Right-drag: Pan | Wheel: Zoom | Dbl-click / R: Fit | 1-4: Views | S/W: Solid/Wire"
-        painter.drawText(QRectF(w - 620, 10, 606, 20), Qt.AlignRight, hint)
+        hint = "Left-drag: Orbit | Middle/Right-drag: Pan | Wheel: Zoom | Dbl-click / R: Fit | 1-4: Views | C: Style Cycle"
+        painter.drawText(QRectF(w - 650, 10, 636, 20), Qt.AlignRight, hint)

@@ -239,7 +239,13 @@ class PySideUIBuilder:
             elif wtype == 'combobox':
                 lbl = QLabel(label_text)
                 combo = QComboBox()
-                opts = p.get('values', ['Right', 'Left'])
+                opts = p.get('values', None)
+                if not opts:
+                    if p.get('id', '').startswith('mat_'):
+                        from core.materials import AVAILABLE_MATERIALS
+                        opts = list(AVAILABLE_MATERIALS.keys())
+                    else:
+                        opts = ['Right', 'Left']
                 combo.addItems([str(o) for o in opts])
                 var.attach_widget(combo)
                 grid.addWidget(lbl, r, c, Qt.AlignRight)
@@ -985,13 +991,28 @@ class PySideBatchWindow(QMainWindow):
         self.combo_rib.currentIndexChanged.connect(self.on_rib_select_fast)
         ctrl_lay.addWidget(self.combo_rib)
 
-        # 3. 2D スタイル選択 (2D 時)
+        # 3. 2D / 3D スタイル選択
         self.lbl_view_style = QLabel("Style:")
         ctrl_lay.addWidget(self.lbl_view_style)
+
+        # 2D用スタイル (Auto/Standard/Tabs/CNC)
         self.combo_preview_mode = QComboBox()
         self.combo_preview_mode.addItems(["Auto (Tab)", "Standard", "Tabs & Supports", "CNC Toolpath"])
         self.combo_preview_mode.currentIndexChanged.connect(lambda idx: self.update_preview_full())
         ctrl_lay.addWidget(self.combo_preview_mode)
+
+        # 3D用スタイル (1.パーツ別色分け / 2.実機マテリアル色 / 3.グレー / 4.ワイヤーフレーム)
+        self.combo_3d_style = QComboBox()
+        self.combo_3d_style.addItems([
+            "1. パーツ別色分け",
+            "2. 実機マテリアル色 (3D Output)",
+            "3. グレー",
+            "4. ワイヤーフレーム"
+        ])
+        self.combo_3d_style.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        self.combo_3d_style.currentIndexChanged.connect(self._on_3d_style_changed)
+        ctrl_lay.addWidget(self.combo_3d_style)
+        self.combo_3d_style.hide()
 
         # 4. モード別インラインコントロール (QStackedWidget - 1行に埋め込み)
         self.mode_ctrl_stack = QStackedWidget()
@@ -1013,7 +1034,7 @@ class PySideBatchWindow(QMainWindow):
         lay_2d.addWidget(btn_apply_angle)
         self.mode_ctrl_stack.addWidget(self.frame_2d_ctrl)
 
-        # --- 3D Single用: Cam & Wire ---
+        # --- 3D Single用: Cam ---
         self.frame_3d_single = QWidget()
         lay_3d_s = QHBoxLayout(self.frame_3d_single)
         lay_3d_s.setContentsMargins(0, 0, 0, 0)
@@ -1023,10 +1044,6 @@ class PySideBatchWindow(QMainWindow):
         self.combo_cam_single.addItems(["Iso", "Top", "Front", "Side", "Fit"])
         self.combo_cam_single.currentIndexChanged.connect(self._on_cam_preset_selected)
         lay_3d_s.addWidget(self.combo_cam_single)
-        self.chk_3d_wire = QCheckBox("Wire")
-        self.chk_3d_wire.setChecked(False)
-        self.chk_3d_wire.toggled.connect(lambda val: self.cad_3d_view.set_show_wireframe(val))
-        lay_3d_s.addWidget(self.chk_3d_wire)
         self.mode_ctrl_stack.addWidget(self.frame_3d_single)
 
         # --- 3D Full Wing用: Cam, Toggles & Update ---
@@ -1782,6 +1799,12 @@ class PySideBatchWindow(QMainWindow):
         elif text == "Fit":
             self.cad_3d_view.fit_to_content()
 
+    def _on_3d_style_changed(self, idx):
+        """3D表示スタイル（1.パーツ別色分け / 2.実機マテリアル色 / 3.グレー / 4.ワイヤーフレーム）の切り替え"""
+        styles = ['category', 'realistic', 'gray', 'wireframe']
+        if 0 <= idx < len(styles):
+            self.cad_3d_view.set_render_style(styles[idx])
+
     def _on_main_view_mode_changed(self, idx):
         """プレビュー表示モード（2D / 3D Single / 3D Full Wing）の切り替え"""
         mode = self.combo_main_view_mode.currentText()
@@ -1792,6 +1815,7 @@ class PySideBatchWindow(QMainWindow):
             self.combo_rib.show()
             self.lbl_view_style.show()
             self.combo_preview_mode.show()
+            self.combo_3d_style.hide()
             self.btn_gen_all.show()
             self.update_preview_full()
         elif mode == "3D Single Model":
@@ -1800,7 +1824,8 @@ class PySideBatchWindow(QMainWindow):
             self.lbl_select_rib.show()
             self.combo_rib.show()
             self.lbl_view_style.show()
-            self.combo_preview_mode.show()
+            self.combo_preview_mode.hide()
+            self.combo_3d_style.show()
             self.btn_gen_all.hide()
             self.update_preview_full()
         elif mode == "3D Full Wing":
@@ -1808,8 +1833,9 @@ class PySideBatchWindow(QMainWindow):
             self.mode_ctrl_stack.setCurrentIndex(2)
             self.lbl_select_rib.hide()
             self.combo_rib.hide()
-            self.lbl_view_style.hide()
+            self.lbl_view_style.show()
             self.combo_preview_mode.hide()
+            self.combo_3d_style.show()
             self.btn_gen_all.hide()
             self.update_preview_full()
 
@@ -2351,7 +2377,8 @@ class PySideBatchWindow(QMainWindow):
             v = mesh.vertices.copy()
             mesh.vertices = np.column_stack([v[:, 0], v[:, 2] - 0.5, v[:, 1]])
             title = f"{item['label']} - 3D TE Balsa (t=1.0mm)"
-            self.cad_3d_view.set_single_model(mesh, color_rgba=[234, 179, 8, 255], title=title)
+            mat_name = p.get('mat_te_balsa', 'Wood (Brown)')
+            self.cad_3d_view.set_single_model(mesh, color_rgba=[234, 179, 8, 255], title=title, material_name=mat_name)
             return
 
         elif item.get('type') == 'jig':
@@ -2447,8 +2474,10 @@ class PySideBatchWindow(QMainWindow):
             color = [34, 197, 94, 255] if is_carbon else [56, 189, 248, 255]
             tab_info = " [With Tabs]" if effective_mode == "tabs_supports" else ""
             title = f"{item['label']} - 3D Solid Model (t={t_rib:.1f}mm){tab_info}"
+            mat_name = p.get('mat_carbon_ribs', 'Carbon (Gloss)') if is_carbon else p.get('mat_ribs', 'Styrofoam (Blue)')
             self.cad_3d_view.set_single_model(mesh, color_rgba=color, title=title,
-                                              aux_meshes=aux_meshes, aux_lines=aux_lines)
+                                              aux_meshes=aux_meshes, aux_lines=aux_lines,
+                                              material_name=mat_name)
 
     def draw_3d_full_wing(self, p=None, force_rebuild=False, fast_mode=False):
         """設計中の翼全体を 3D プレビュー"""
