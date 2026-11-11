@@ -27,6 +27,12 @@ except ImportError:
 from core.weight_engine import DEFAULT_MATERIAL_PROPS, WeightCalculator
 from core.export_3d import Wing3DBuilder
 from core.engine import RibGeneratorEngine
+from ui.theme import (
+    apply_app_theme,
+    create_theme_toggle_button,
+    set_button_cta,
+    set_widget_role,
+)
 
 
 class WeightCalcThread(QThread):
@@ -103,6 +109,7 @@ class PySideWeightWindow(QMainWindow):
         self._setup_ui()
 
     def _setup_ui(self):
+        apply_app_theme(widget=self)
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
@@ -191,11 +198,8 @@ class PySideWeightWindow(QMainWindow):
         # 計算実行ボタン
         self.btn_calc = QPushButton("重量を計算 (Calculate Weight)")
         self.btn_calc.setFixedHeight(40)
-        self.btn_calc.setStyleSheet(
-            "QPushButton { background-color: #2b78e4; color: white; font-weight: bold; font-size: 14px; border-radius: 5px; }"
-            "QPushButton:hover { background-color: #1a62cb; }"
-            "QPushButton:disabled { background-color: #a0c1f2; }"
-        )
+        set_button_cta(self.btn_calc, "blue")
+        self.btn_calc.setStyleSheet("font-size: 14px;")
         self.btn_calc.clicked.connect(self.start_calculation)
         left_layout.addWidget(self.btn_calc)
 
@@ -206,7 +210,7 @@ class PySideWeightWindow(QMainWindow):
         left_layout.addWidget(self.progress_bar)
 
         self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #4a5568; font-size: 11px;")
+        set_widget_role(self.lbl_status, "muted")
         left_layout.addWidget(self.lbl_status)
 
         left_widget.setMinimumWidth(380)
@@ -223,14 +227,16 @@ class PySideWeightWindow(QMainWindow):
         # サマリーカード
         summary_card = QFrame()
         summary_card.setFrameShape(QFrame.StyledPanel)
-        summary_card.setStyleSheet("QFrame { background-color: #f7fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; }")
+        set_widget_role(summary_card, "card")
         sc_layout = QHBoxLayout(summary_card)
 
         v_tot = QVBoxLayout()
         lbl_tot_title = QLabel("総推定重量 (Total Estimated Weight)")
-        lbl_tot_title.setStyleSheet("color: #718096; font-size: 12px; font-weight: bold;")
+        set_widget_role(lbl_tot_title, "muted")
+        lbl_tot_title.setStyleSheet("font-size: 12px; font-weight: bold;")
         self.lbl_total_weight = QLabel("0.00 g")
-        self.lbl_total_weight.setStyleSheet("color: #2b6cb0; font-size: 26px; font-weight: bold;")
+        set_widget_role(self.lbl_total_weight, "accent")
+        self.lbl_total_weight.setStyleSheet("font-size: 26px; font-weight: bold;")
         v_tot.addWidget(lbl_tot_title)
         v_tot.addWidget(self.lbl_total_weight)
         sc_layout.addLayout(v_tot)
@@ -239,12 +245,18 @@ class PySideWeightWindow(QMainWindow):
 
         v_cnt = QVBoxLayout()
         lbl_cnt_title = QLabel("集計パーツ数")
-        lbl_cnt_title.setStyleSheet("color: #718096; font-size: 12px; font-weight: bold;")
+        set_widget_role(lbl_cnt_title, "muted")
+        lbl_cnt_title.setStyleSheet("font-size: 12px; font-weight: bold;")
         self.lbl_part_count = QLabel("0 点")
-        self.lbl_part_count.setStyleSheet("color: #2d3748; font-size: 20px; font-weight: bold;")
+        set_widget_role(self.lbl_part_count, "title")
+        self.lbl_part_count.setStyleSheet("font-size: 20px; font-weight: bold;")
         v_cnt.addWidget(lbl_cnt_title)
         v_cnt.addWidget(self.lbl_part_count)
         sc_layout.addLayout(v_cnt)
+
+        btn_theme = create_theme_toggle_button(self, compact=True)
+        btn_theme.setProperty("compact", "true")
+        sc_layout.addWidget(btn_theme, alignment=Qt.AlignTop)
 
         right_layout.addWidget(summary_card)
 

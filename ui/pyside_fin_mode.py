@@ -27,6 +27,12 @@ except ImportError:
     PYSIDE6_AVAILABLE = False
 
 from core.fin_engine import WingtipFinEngine
+from ui.theme import (
+    apply_app_theme,
+    create_theme_toggle_button,
+    set_button_cta,
+    set_widget_role,
+)
 
 
 class FinCAD3DWidget(QWidget):
@@ -433,92 +439,7 @@ class PySideWingtipFinWindow(QMainWindow):
         self.update_preview()
 
     def _setup_ui(self):
-        # ウィンドウ全体に統一ダークモードスタイルシートを適用
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #0b0f19;
-            }
-            QWidget {
-                color: #e2e8f0;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            }
-            QScrollArea {
-                background-color: #0b0f19;
-                border: none;
-            }
-            QGroupBox {
-                background-color: #111827;
-                border: 1px solid #1f2937;
-                border-radius: 6px;
-                margin-top: 14px;
-                padding-top: 14px;
-                font-weight: bold;
-                color: #38bdf8;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                left: 10px;
-                padding: 0 4px;
-            }
-            QLabel {
-                color: #cbd5e1;
-                font-size: 11px;
-            }
-            QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {
-                background-color: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 4px;
-                padding: 4px 6px;
-                color: #f8fafc;
-                font-size: 11px;
-            }
-            QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus {
-                border: 1px solid #38bdf8;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #1e293b;
-                color: #f8fafc;
-                selection-background-color: #0284c7;
-                selection-color: #ffffff;
-                border: 1px solid #334155;
-            }
-            QPushButton {
-                background-color: #1e293b;
-                color: #f8fafc;
-                border: 1px solid #334155;
-                border-radius: 4px;
-                padding: 5px 10px;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: #334155;
-                border-color: #475569;
-            }
-            QPushButton:pressed {
-                background-color: #0f172a;
-            }
-            QCheckBox {
-                color: #cbd5e1;
-                font-size: 11px;
-                spacing: 5px;
-            }
-            QCheckBox::indicator {
-                width: 14px;
-                height: 14px;
-                border-radius: 3px;
-                border: 1px solid #475569;
-                background-color: #1e293b;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #0284c7;
-                border: 1px solid #38bdf8;
-            }
-            QSplitter::handle {
-                background-color: #1f2937;
-                width: 2px;
-            }
-        """)
+        apply_app_theme(widget=self)
 
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
@@ -538,15 +459,20 @@ class PySideWingtipFinWindow(QMainWindow):
         left_scroll.setMinimumWidth(390)
 
         left_content = QWidget()
-        left_content.setStyleSheet("background-color: #0b0f19;")
         self.left_vbox = QVBoxLayout(left_content)
         self.left_vbox.setContentsMargins(4, 4, 10, 4)
         self.left_vbox.setSpacing(10)
 
+        hdr_row = QHBoxLayout()
         title_lbl = QLabel("Wingtip Fin Parameters")
         title_lbl.setFont(QFont("Arial", 14, QFont.Bold))
-        title_lbl.setStyleSheet("color: #f8fafc; margin-bottom: 2px;")
-        self.left_vbox.addWidget(title_lbl)
+        set_widget_role(title_lbl, "title")
+        hdr_row.addWidget(title_lbl)
+        hdr_row.addStretch()
+        btn_theme = create_theme_toggle_button(self, compact=True)
+        btn_theme.setProperty("compact", "true")
+        hdr_row.addWidget(btn_theme)
+        self.left_vbox.addLayout(hdr_row)
 
         # --- 1. 基本設定 ---
         grp_base = QGroupBox("Wingtip Fin Settings")
@@ -757,18 +683,8 @@ class PySideWingtipFinWindow(QMainWindow):
         # --- 更新ボタン ---
         btn_update = QPushButton("Update 3D Preview (更新)")
         btn_update.setFont(QFont("Arial", 11, QFont.Bold))
-        btn_update.setStyleSheet("""
-            QPushButton {
-                background-color: #0284c7;
-                color: #ffffff;
-                padding: 10px;
-                border-radius: 5px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #0369a1;
-            }
-        """)
+        btn_update.setMinimumHeight(36)
+        set_button_cta(btn_update, "blue")
         btn_update.clicked.connect(self.update_preview)
         self.left_vbox.addWidget(btn_update)
 
@@ -778,22 +694,26 @@ class PySideWingtipFinWindow(QMainWindow):
         lay_exp.setSpacing(6)
 
         btn_stl = QPushButton("Export STL (3Dプリント用)")
-        btn_stl.setStyleSheet("background-color: #16a34a; color: white; font-weight: bold; padding: 7px;")
+        btn_stl.setMinimumHeight(30)
+        set_button_cta(btn_stl, "green")
         btn_stl.clicked.connect(lambda: self.export_model("stl"))
         lay_exp.addWidget(btn_stl)
 
         btn_obj = QPushButton("Export OBJ (3D CAD / CG用)")
-        btn_obj.setStyleSheet("background-color: #ea580c; color: white; font-weight: bold; padding: 7px;")
+        btn_obj.setMinimumHeight(30)
+        set_button_cta(btn_obj, "orange")
         btn_obj.clicked.connect(lambda: self.export_model("obj"))
         lay_exp.addWidget(btn_obj)
 
         btn_glb = QPushButton("Export GLB (glTF 2.0 Web用)")
-        btn_glb.setStyleSheet("background-color: #9333ea; color: white; font-weight: bold; padding: 7px;")
+        btn_glb.setMinimumHeight(30)
+        set_button_cta(btn_glb, "violet")
         btn_glb.clicked.connect(lambda: self.export_model("glb"))
         lay_exp.addWidget(btn_glb)
 
         btn_flow5 = QPushButton("Export to flow5 (空力解析 TXT)")
-        btn_flow5.setStyleSheet("background-color: #0f172a; color: #38bdf8; font-weight: bold; padding: 7px; border: 1px solid #38bdf8;")
+        btn_flow5.setMinimumHeight(30)
+        set_widget_role(btn_flow5, "accent_outline")
         btn_flow5.clicked.connect(self.export_flow5)
         lay_exp.addWidget(btn_flow5)
 
@@ -801,7 +721,7 @@ class PySideWingtipFinWindow(QMainWindow):
 
         # ランチャーへ戻るボタン
         btn_launcher = QPushButton("← Return to Launcher")
-        btn_launcher.setStyleSheet("background-color: #334155; color: #94a3b8; padding: 6px;")
+        set_widget_role(btn_launcher, "secondary")
         btn_launcher.clicked.connect(self.return_to_launcher)
         self.left_vbox.addWidget(btn_launcher)
 
@@ -891,7 +811,8 @@ class PySideWingtipFinWindow(QMainWindow):
         if not is_popup:
             btn_pop = QPushButton("別ウィンドウで開く")
             btn_pop.setToolTip("3Dプレビューを別ウィンドウで独立表示")
-            btn_pop.setStyleSheet("padding: 4px 10px; font-size: 11px; background-color: #334155; color: #f8fafc;")
+            set_widget_role(btn_pop, "secondary")
+            btn_pop.setProperty("compact", "true")
             btn_pop.clicked.connect(self.show_3d_popup)
             bar.addWidget(btn_pop)
 

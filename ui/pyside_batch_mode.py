@@ -25,6 +25,12 @@ try:
     from PySide6.QtGui import QFont, QColor
     from ui.rib_cad_2d_widget import RibCAD2DWidget
     from ui.rib_cad_3d_widget import RibCAD3DWidget
+    from ui.theme import (
+        apply_app_theme,
+        create_theme_toggle_button,
+        set_button_cta,
+        set_widget_role,
+    )
     PYSIDE6_AVAILABLE = True
 except ImportError:
     PYSIDE6_AVAILABLE = False
@@ -260,6 +266,7 @@ class PySideUIBuilder:
                 txt = QLineEdit()
                 var.attach_widget(txt)
                 btn = QPushButton("...")
+                btn.setProperty("compact", "true")
                 btn.setFixedWidth(28)
                 if self.file_browse_callback:
                     btn.clicked.connect(lambda checked=False, v=var: self.file_browse_callback(v))
@@ -379,110 +386,8 @@ class PySideBatchWindow(QMainWindow):
         self.calculate_y_positions()
 
     def _apply_dark_theme(self):
-        """洗練されたCADダークモードテーマ"""
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #0b0f19;
-            }
-            QWidget {
-                color: #e2e8f0;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            }
-            QScrollArea {
-                background-color: #0b0f19;
-                border: none;
-            }
-            QGroupBox {
-                background-color: #111827;
-                border: 1px solid #1f2937;
-                border-radius: 6px;
-                margin-top: 14px;
-                padding-top: 14px;
-                font-weight: bold;
-                color: #38bdf8;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                left: 10px;
-                padding: 0 4px;
-            }
-            QLabel {
-                color: #cbd5e1;
-                font-size: 11px;
-            }
-            QLineEdit, QComboBox {
-                background-color: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 4px;
-                padding: 4px 6px;
-                color: #f8fafc;
-                font-size: 11px;
-            }
-            QLineEdit:focus, QComboBox:focus {
-                border: 1px solid #38bdf8;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #1e293b;
-                color: #f8fafc;
-                selection-background-color: #0284c7;
-                selection-color: #ffffff;
-            }
-            QCheckBox {
-                color: #e2e8f0;
-                font-size: 11px;
-            }
-            QCheckBox::indicator {
-                width: 14px;
-                height: 14px;
-                border: 1px solid #475569;
-                border-radius: 3px;
-                background-color: #1e293b;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #0284c7;
-                border-color: #38bdf8;
-            }
-            QPushButton {
-                background-color: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 4px;
-                padding: 5px 12px;
-                color: #f8fafc;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: #334155;
-                border-color: #475569;
-            }
-            QPushButton:pressed {
-                background-color: #0f172a;
-            }
-            QTabWidget::pane {
-                border: 1px solid #1f2937;
-                background-color: #0b0f19;
-            }
-            QTabBar::tab {
-                background-color: #111827;
-                color: #94a3b8;
-                padding: 6px 12px;
-                border: 1px solid #1f2937;
-                border-bottom: none;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
-                font-size: 11px;
-            }
-            QTabBar::tab:selected {
-                background-color: #1e293b;
-                color: #38bdf8;
-                font-weight: bold;
-                border-color: #38bdf8;
-            }
-            QSplitter::handle {
-                background-color: #1f2937;
-                width: 3px;
-            }
-        """)
+        """アプリケーション全体の統一テーマ (Dark / Light) を適用"""
+        apply_app_theme(widget=self)
 
     # --- ヘルパーメソッド ---
     def safe_float(self, var, default=0.0):
@@ -896,9 +801,13 @@ class PySideBatchWindow(QMainWindow):
         f_top_lay.addWidget(btn_save)
 
         btn_return = QPushButton("← Launcher")
-        btn_return.setStyleSheet("color: #94a3b8;")
+        set_widget_role(btn_return, "muted")
         btn_return.clicked.connect(self.return_to_launcher)
         f_top_lay.addWidget(btn_return)
+
+        btn_theme = create_theme_toggle_button(self, compact=True)
+        btn_theme.setProperty("compact", "true")
+        f_top_lay.addWidget(btn_theme)
 
         left_layout.addWidget(f_top)
 
@@ -922,7 +831,8 @@ class PySideBatchWindow(QMainWindow):
         # Custom Button in 翼全体
         if '翼全体' in self.pm.obj.tabs_frames:
             btn_gen_pos = QPushButton("Generate Positions")
-            btn_gen_pos.setStyleSheet("background-color: #0284c7; font-weight: bold; padding: 6px;")
+            set_button_cta(btn_gen_pos, "blue")
+            btn_gen_pos.setStyleSheet("padding: 6px;")
             btn_gen_pos.clicked.connect(self.calculate_y_positions)
             self.pm.obj.tabs_frames['翼全体'].layout().insertWidget(
                 self.pm.obj.tabs_frames['翼全体'].layout().count() - 1, btn_gen_pos
@@ -979,7 +889,7 @@ class PySideBatchWindow(QMainWindow):
             "3D Single Model",
             "3D Full Wing"
         ])
-        self.combo_main_view_mode.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        set_widget_role(self.combo_main_view_mode, "accent")
         self.combo_main_view_mode.currentIndexChanged.connect(self._on_main_view_mode_changed)
         ctrl_lay.addWidget(self.combo_main_view_mode)
 
@@ -1009,7 +919,7 @@ class PySideBatchWindow(QMainWindow):
             "3. グレー",
             "4. ワイヤーフレーム"
         ])
-        self.combo_3d_style.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        set_widget_role(self.combo_3d_style, "accent")
         self.combo_3d_style.currentIndexChanged.connect(self._on_3d_style_changed)
         ctrl_lay.addWidget(self.combo_3d_style)
         self.combo_3d_style.hide()
@@ -1029,6 +939,7 @@ class PySideBatchWindow(QMainWindow):
         self.local_truss_angle.attach_widget(self.txt_local_angle)
         lay_2d.addWidget(self.txt_local_angle)
         btn_apply_angle = QPushButton("Set")
+        btn_apply_angle.setProperty("compact", "true")
         btn_apply_angle.setFixedWidth(36)
         btn_apply_angle.clicked.connect(self.apply_local_angle_full)
         lay_2d.addWidget(btn_apply_angle)
@@ -1073,7 +984,7 @@ class PySideBatchWindow(QMainWindow):
         lay_3d_f.addWidget(self.chk_3d_skins)
 
         self.btn_update_wing_3d = QPushButton("Update")
-        self.btn_update_wing_3d.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold;")
+        set_button_cta(self.btn_update_wing_3d, "blue")
         self.btn_update_wing_3d.clicked.connect(lambda: self.draw_3d_full_wing(force_rebuild=True))
         lay_3d_f.addWidget(self.btn_update_wing_3d)
 
@@ -1095,7 +1006,7 @@ class PySideBatchWindow(QMainWindow):
         ctrl_lay.addWidget(self.btn_gen_all)
 
         btn_fea = QPushButton("Run FEA")
-        btn_fea.setStyleSheet("background-color: #7c3aed; color: white; font-weight: bold;")
+        set_button_cta(btn_fea, "purple")
         btn_fea.clicked.connect(self.open_fea_window)
         ctrl_lay.addWidget(btn_fea)
 
@@ -1346,7 +1257,8 @@ class PySideBatchWindow(QMainWindow):
 
         # Export G-Code Button
         btn_gcode = QPushButton("Export G-Code")
-        btn_gcode.setStyleSheet("background-color: #ea580c; color: white; font-weight: bold; padding: 7px;")
+        set_button_cta(btn_gcode, "orange")
+        btn_gcode.setStyleSheet("padding: 7px;")
         btn_gcode.clicked.connect(self.export_gcode_all)
         layout.addWidget(btn_gcode)
 
@@ -1369,12 +1281,13 @@ class PySideBatchWindow(QMainWindow):
         parent_container.layout().insertWidget(0, grp_foam)
 
         btn_foam_py = QPushButton("Foam CAMを開く (PySide6)")
-        btn_foam_py.setStyleSheet("background-color: #16a34a; color: white; font-weight: bold; padding: 7px;")
+        set_button_cta(btn_foam_py, "green")
+        btn_foam_py.setStyleSheet("padding: 7px;")
         btn_foam_py.clicked.connect(self.open_in_foam_cam_pyside)
         parent_container.layout().insertWidget(1, btn_foam_py)
 
         btn_foam_tk = QPushButton("Foam CAMを開く (Tkinter旧版)")
-        btn_foam_tk.setStyleSheet("color: #94a3b8;")
+        set_widget_role(btn_foam_tk, "muted")
         btn_foam_tk.clicked.connect(self.open_in_foam_cam)
         parent_container.layout().insertWidget(2, btn_foam_tk)
 
@@ -1382,7 +1295,8 @@ class PySideBatchWindow(QMainWindow):
         self.create_dxf_selection_ui(parent_container)
 
         btn_dxf = QPushButton("Export DXF")
-        btn_dxf.setStyleSheet("background-color: #16a34a; color: white; font-weight: bold; padding: 7px;")
+        set_button_cta(btn_dxf, "green")
+        btn_dxf.setStyleSheet("padding: 7px;")
         btn_dxf.clicked.connect(self.export_dxf)
         parent_container.layout().insertWidget(
             parent_container.layout().count() - 1, btn_dxf
@@ -1390,21 +1304,23 @@ class PySideBatchWindow(QMainWindow):
 
     def _build_export3d_tab_custom(self, parent_container):
         btn_obj = QPushButton("Export 3D Models (GLB)")
-        btn_obj.setStyleSheet("background-color: #9333ea; color: white; font-weight: bold; padding: 7px;")
+        set_button_cta(btn_obj, "violet")
+        btn_obj.setStyleSheet("padding: 7px;")
         btn_obj.clicked.connect(self.export_obj)
         parent_container.layout().insertWidget(
             parent_container.layout().count() - 1, btn_obj
         )
 
         btn_w_py = QPushButton("Export Weight Report (PySide6)")
-        btn_w_py.setStyleSheet("background-color: #f59e0b; color: white; font-weight: bold; padding: 7px;")
+        set_button_cta(btn_w_py, "amber")
+        btn_w_py.setStyleSheet("padding: 7px;")
         btn_w_py.clicked.connect(self.open_weight_window_pyside)
         parent_container.layout().insertWidget(
             parent_container.layout().count() - 1, btn_w_py
         )
 
         btn_w_tk = QPushButton("Export Weight Report (Tkinter旧版)")
-        btn_w_tk.setStyleSheet("color: #94a3b8;")
+        set_widget_role(btn_w_tk, "muted")
         btn_w_tk.clicked.connect(self.open_weight_window)
         parent_container.layout().insertWidget(
             parent_container.layout().count() - 1, btn_w_tk

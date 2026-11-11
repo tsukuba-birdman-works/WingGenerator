@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 import numpy as np
 
 from core.aero_engine import save_lift_distribution_csv
+from ui.theme import get_theme_manager, get_theme_palette, set_widget_role
 
 
 class AeroCpPlotWidget(QWidget):
@@ -76,9 +77,10 @@ class AeroCpPlotWidget(QWidget):
         color_b: QColor,
         fmt_str: str,
     ):
-        # Panel background & border
-        painter.setPen(QPen(QColor("#334155"), 1.0))
-        painter.setBrush(QColor("#0f172a"))
+        # Panel background & border (theme-aware)
+        pal = get_theme_palette()
+        painter.setPen(QPen(QColor(pal["plot_panel_bd"]), 1.0))
+        painter.setBrush(QColor(pal["plot_panel_bg"]))
         painter.drawRoundedRect(box, 6, 6)
 
         y_min, y_max = self._nice_range([series_a, series_b], zero_anchor=True)
@@ -92,7 +94,7 @@ class AeroCpPlotWidget(QWidget):
             return QPointF(px, py)
 
         # Grid lines
-        grid_pen = QPen(QColor("#1e293b"), 1.0, Qt.DotLine)
+        grid_pen = QPen(QColor(pal["plot_grid"]), 1.0, Qt.DotLine)
         font_axis = QFont("Sans", 9)
         painter.setFont(font_axis)
 
@@ -100,7 +102,7 @@ class AeroCpPlotWidget(QWidget):
             x_px = left + gx * (right - left)
             painter.setPen(grid_pen)
             painter.drawLine(QPointF(x_px, top), QPointF(x_px, bottom))
-            painter.setPen(QColor("#94a3b8"))
+            painter.setPen(QColor(pal["muted"]))
             painter.drawText(QRectF(x_px - 22, bottom + 3, 44, 16), Qt.AlignCenter, f"{gx:.2f}")
 
         n_y_ticks = 5
@@ -109,13 +111,13 @@ class AeroCpPlotWidget(QWidget):
             y_px = to_pt(0.0, yv).y()
             painter.setPen(grid_pen)
             painter.drawLine(QPointF(left, y_px), QPointF(right, y_px))
-            painter.setPen(QColor("#94a3b8"))
+            painter.setPen(QColor(pal["muted"]))
             painter.drawText(QRectF(4, y_px - 9, left - 10, 18), Qt.AlignRight | Qt.AlignVCenter, fmt_str.format(yv))
 
         # Zero line
         if y_min <= 0.0 <= y_max:
             y0 = to_pt(0.0, 0.0).y()
-            painter.setPen(QPen(QColor("#475569"), 1.2, Qt.DashLine))
+            painter.setPen(QPen(QColor(pal["plot_zero"]), 1.2, Qt.DashLine))
             painter.drawLine(QPointF(left, y0), QPointF(right, y0))
 
         # Curves
@@ -136,20 +138,20 @@ class AeroCpPlotWidget(QWidget):
         # Hover vertical marker
         if self.hover_xc is not None:
             hx = left + self.hover_xc * (right - left)
-            painter.setPen(QPen(QColor("#cbd5e1"), 1.0, Qt.DashLine))
+            painter.setPen(QPen(QColor(pal["label"]), 1.0, Qt.DashLine))
             painter.drawLine(QPointF(hx, top), QPointF(hx, bottom))
             ya = float(np.interp(self.hover_xc, x_vals, series_a))
             yb = float(np.interp(self.hover_xc, x_vals, series_b))
             for yv, col in [(ya, color_a), (yb, color_b)]:
                 pt = to_pt(self.hover_xc, yv)
                 painter.setBrush(col)
-                painter.setPen(QPen(QColor("#0f172a"), 1.5))
+                painter.setPen(QPen(QColor(pal["plot_panel_bg"]), 1.5))
                 painter.drawEllipse(pt, 4.0, 4.0)
         painter.restore()
 
         # Title & legend
         painter.setFont(QFont("Sans", 10, QFont.Bold))
-        painter.setPen(QColor("#e2e8f0"))
+        painter.setPen(QColor(pal["text"]))
         painter.drawText(QRectF(left, top - 22, 340, 20), Qt.AlignLeft | Qt.AlignVCenter, title)
 
         painter.setFont(QFont("Sans", 9))
@@ -159,13 +161,14 @@ class AeroCpPlotWidget(QWidget):
         painter.drawText(QRectF(right - 135, top - 22, 135, 20), Qt.AlignRight | Qt.AlignVCenter, f"━ {label_b}")
 
         # Y axis label
-        painter.setPen(QColor("#94a3b8"))
+        painter.setPen(QColor(pal["muted"]))
         painter.drawText(QRectF(6, top - 22, left - 10, 20), Qt.AlignRight | Qt.AlignVCenter, y_label)
 
     def paintEvent(self, event):
+        pal = get_theme_palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#020617"))
+        painter.fillRect(self.rect(), QColor(pal["plot_outer_bg"]))
 
         w = float(self.width())
         h = float(self.height())
@@ -183,10 +186,10 @@ class AeroCpPlotWidget(QWidget):
             self.x_c,
             -self.cp_u,
             "Upper (-Cp)",
-            QColor("#38bdf8"),
+            QColor(pal["plot_curve_u"]),
             -self.cp_l,
             "Lower (-Cp)",
-            QColor("#f59e0b"),
+            QColor(pal["plot_curve_l"]),
             "{:.2f}",
         )
 
@@ -198,16 +201,16 @@ class AeroCpPlotWidget(QWidget):
             self.x_c,
             self.p_u,
             "p_upper",
-            QColor("#22d3ee"),
+            QColor(pal["plot_curve_pu"]),
             self.p_l,
             "p_lower",
-            QColor("#fb923c"),
+            QColor(pal["plot_curve_pl"]),
             "{:.2e}",
         )
 
         # Shared X axis caption
         painter.setFont(QFont("Sans", 9, QFont.Bold))
-        painter.setPen(QColor("#cbd5e1"))
+        painter.setPen(QColor(pal["label"]))
         painter.drawText(QRectF(left, h - 22, right - left, 18), Qt.AlignCenter, "Chordwise Position x / c")
 
         # Hover HUD
@@ -222,7 +225,7 @@ class AeroCpPlotWidget(QWidget):
                 f"p_u = {pu:+.3e} MPa, p_l = {pl:+.3e} MPa"
             )
             painter.setFont(QFont("Monospace", 9))
-            painter.setPen(QColor("#e2e8f0"))
+            painter.setPen(QColor(pal["text"]))
             painter.drawText(QRectF(left, 6, right - left, 18), Qt.AlignRight | Qt.AlignVCenter, hud)
 
 
@@ -249,16 +252,19 @@ class AeroCpPreviewDialog(QDialog):
             f"(Width Scale = {m['width_scale']:.2f}x)"
         )
         lbl_sum = QLabel(summary)
-        lbl_sum.setStyleSheet("color: #cbd5e1; background: #0f172a; padding: 8px; border-radius: 5px;")
+        set_widget_role(lbl_sum, "card")
         lay.addWidget(lbl_sum)
 
         if m.get("warning"):
             lbl_warn = QLabel(f"Note: {m['warning']}")
-            lbl_warn.setStyleSheet("color: #fbbf24; font-size: 11px;")
+            set_widget_role(lbl_warn, "warning")
             lbl_warn.setWordWrap(True)
             lay.addWidget(lbl_warn)
 
         plot = AeroCpPlotWidget(aero_result, self)
+        mgr = get_theme_manager()
+        mgr.theme_changed.connect(plot.update)
+        plot.destroyed.connect(lambda *_: _try_disconnect_cp(mgr.theme_changed, plot.update))
         lay.addWidget(plot, stretch=1)
 
         row_btn = QHBoxLayout()
@@ -278,3 +284,10 @@ class AeroCpPreviewDialog(QDialog):
         if path:
             save_lift_distribution_csv(path, self.aero_result["lift_dist"])
             QMessageBox.information(self, "Saved", f"Saved pressure distribution to:\n{path}")
+
+
+def _try_disconnect_cp(sig, slot):
+    try:
+        sig.disconnect(slot)
+    except Exception:
+        pass

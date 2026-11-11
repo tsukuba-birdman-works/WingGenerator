@@ -29,6 +29,12 @@ except ImportError:
     PYSIDE6_AVAILABLE = False
 
 from core.foam_engine import FoamCutterEngine
+from ui.theme import (
+    apply_app_theme,
+    create_theme_toggle_button,
+    set_button_cta,
+    set_widget_role,
+)
 
 
 def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False, jump_threshold: float = 25.0) -> QPainterPath:
@@ -905,6 +911,7 @@ class PySideFoamCutterWindow(QMainWindow):
             self.update_preview()
 
     def _setup_ui(self):
+        apply_app_theme(widget=self)
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
@@ -939,9 +946,7 @@ class PySideFoamCutterWindow(QMainWindow):
         # --- ヘッダーバッジ ---
         header_frame = QFrame()
         header_frame.setFrameShape(QFrame.StyledPanel)
-        bg_col = "#e8f4fd" if self.target_type == "Plank" else "#fef3e7"
-        border_col = "#bee3f8" if self.target_type == "Plank" else "#feebc8"
-        header_frame.setStyleSheet(f"QFrame {{ background-color: {bg_col}; border: 1px solid {border_col}; border-radius: 6px; padding: 6px; }}")
+        set_widget_role(header_frame, "banner_blue" if self.target_type == "Plank" else "banner_amber")
         hf_layout = QVBoxLayout(header_frame)
         hf_layout.setContentsMargins(8, 4, 8, 4)
 
@@ -949,7 +954,8 @@ class PySideFoamCutterWindow(QMainWindow):
         if self.target_thickness > 0:
             header_text += f" (厚さ: {self.target_thickness:.1f} mm)"
         lbl_target = QLabel(header_text)
-        lbl_target.setStyleSheet("font-weight: bold; font-size: 13px; color: #2c3e50;")
+        set_widget_role(lbl_target, "title")
+        lbl_target.setStyleSheet("font-weight: bold; font-size: 13px;")
         hf_layout.addWidget(lbl_target)
         scroll_layout.addWidget(header_frame)
 
@@ -1171,10 +1177,8 @@ class PySideFoamCutterWindow(QMainWindow):
 
         btn_gcode = QPushButton("Gコードを生成・保存 (Generate G-Code)")
         btn_gcode.setFixedHeight(40)
-        btn_gcode.setStyleSheet(
-            "QPushButton { background-color: #2b78e4; color: white; font-weight: bold; font-size: 14px; border-radius: 5px; }"
-            "QPushButton:hover { background-color: #1a62cb; }"
-        )
+        set_button_cta(btn_gcode, "blue")
+        btn_gcode.setStyleSheet("font-size: 14px;")
         btn_gcode.clicked.connect(self.generate_gcode)
         left_layout.addWidget(btn_gcode)
 
@@ -1208,21 +1212,25 @@ class PySideFoamCutterWindow(QMainWindow):
         top_bar.addWidget(QLabel("| ズーム:"))
 
         btn_zin = QPushButton("＋")
+        btn_zin.setProperty("compact", "true")
         btn_zin.setFixedWidth(30)
         btn_zin.setToolTip("ズームイン")
         btn_zin.clicked.connect(self.zoom_in)
 
         btn_zout = QPushButton("－")
+        btn_zout.setProperty("compact", "true")
         btn_zout.setFixedWidth(30)
         btn_zout.setToolTip("ズームアウト")
         btn_zout.clicked.connect(self.zoom_out)
 
         btn_zfit = QPushButton("全体表示")
+        btn_zfit.setProperty("compact", "true")
         btn_zfit.setFixedWidth(75)
         btn_zfit.setToolTip("全体が収まるように自動調整 (ダブルクリックでも可)")
         btn_zfit.clicked.connect(self.fit_view)
 
         btn_zrst = QPushButton("リセット")
+        btn_zrst.setProperty("compact", "true")
         btn_zrst.setFixedWidth(65)
         btn_zrst.setToolTip("初期ズームと位置にリセット")
         btn_zrst.clicked.connect(self.reset_view)
@@ -1233,9 +1241,13 @@ class PySideFoamCutterWindow(QMainWindow):
         top_bar.addWidget(btn_zrst)
 
         lbl_hint = QLabel("【操作】ホイール: ズーム / 右・中ボタンドラッグ: パン / ダブルクリック: 全体表示 / 緑Xドラッグ: Entry移動")
-        lbl_hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        set_widget_role(lbl_hint, "muted")
         top_bar.addWidget(lbl_hint)
         top_bar.addStretch()
+
+        btn_theme = create_theme_toggle_button(self, compact=True)
+        btn_theme.setProperty("compact", "true")
+        top_bar.addWidget(btn_theme)
 
         right_layout.addLayout(top_bar)
 
@@ -1500,31 +1512,31 @@ class PySideFoamCutterWindow(QMainWindow):
 
         btn_iso = QPushButton("等角図 (Iso)")
         btn_iso.setToolTip("アイソメトリック斜視図")
-        btn_iso.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_iso.setProperty("compact", "true")
         btn_iso.clicked.connect(view_3d.set_isometric_view)
         bar.addWidget(btn_iso)
 
         btn_top = QPushButton("上面 (Top)")
         btn_top.setToolTip("上面視点 (XY平面)")
-        btn_top.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_top.setProperty("compact", "true")
         btn_top.clicked.connect(view_3d.set_top_view)
         bar.addWidget(btn_top)
 
         btn_front = QPushButton("正面 (Front)")
         btn_front.setToolTip("正面視点 (XZ平面)")
-        btn_front.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_front.setProperty("compact", "true")
         btn_front.clicked.connect(view_3d.set_front_view)
         bar.addWidget(btn_front)
 
         btn_side = QPushButton("側面 (Side)")
         btn_side.setToolTip("側面視点 (YZ平面 / 翼型断面)")
-        btn_side.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_side.setProperty("compact", "true")
         btn_side.clicked.connect(view_3d.set_side_view)
         bar.addWidget(btn_side)
 
         btn_fit = QPushButton("全体フィット")
         btn_fit.setToolTip("全体を視界に収める (ダブルクリックでも可)")
-        btn_fit.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_fit.setProperty("compact", "true")
         btn_fit.clicked.connect(view_3d.fit_to_content)
         bar.addWidget(btn_fit)
 
@@ -1532,19 +1544,16 @@ class PySideFoamCutterWindow(QMainWindow):
 
         chk_rule = QCheckBox("線織面")
         chk_rule.setChecked(view_3d.show_ruled_lines)
-        chk_rule.setStyleSheet("color: #e2e8f0; font-size: 11px;")
         chk_rule.toggled.connect(view_3d.set_show_ruled_lines)
         bar.addWidget(chk_rule)
 
         chk_mach = QCheckBox("マシン軌道")
         chk_mach.setChecked(view_3d.show_machine_path)
-        chk_mach.setStyleSheet("color: #e2e8f0; font-size: 11px;")
         chk_mach.toggled.connect(view_3d.set_show_machine_path)
         bar.addWidget(chk_mach)
 
         chk_box = QCheckBox("ブロック枠")
         chk_box.setChecked(view_3d.show_block_box)
-        chk_box.setStyleSheet("color: #e2e8f0; font-size: 11px;")
         chk_box.toggled.connect(view_3d.set_show_block_box)
         bar.addWidget(chk_box)
 
@@ -1553,7 +1562,8 @@ class PySideFoamCutterWindow(QMainWindow):
         if not is_popup:
             btn_pop = QPushButton("別ウィンドウで開く")
             btn_pop.setToolTip("3Dプレビューを別ウィンドウで独立表示")
-            btn_pop.setStyleSheet("padding: 4px 10px; font-size: 11px; background-color: #334155; color: #f8fafc;")
+            set_widget_role(btn_pop, "secondary")
+            btn_pop.setProperty("compact", "true")
             btn_pop.clicked.connect(self.show_3d_popup)
             bar.addWidget(btn_pop)
 

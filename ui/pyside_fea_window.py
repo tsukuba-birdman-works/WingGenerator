@@ -21,6 +21,12 @@ from core.fea_engine import RibFEAEngine
 from core.aero_engine import generate_aero_pressure_distribution, save_lift_distribution_csv
 from ui.fea_cad_widget import FEACanvasWidget
 from ui.aero_cp_dialog import AeroCpPreviewDialog
+from ui.theme import (
+    apply_app_theme,
+    create_theme_toggle_button,
+    set_button_cta,
+    set_widget_role,
+)
 
 
 class AnalysisWorker(QObject):
@@ -223,6 +229,7 @@ class PySideFEAWindow(QDialog):
         self.last_loads = None
         self.last_mat_summary = ""
 
+        apply_app_theme(widget=self)
         self._build_ui()
 
     @staticmethod
@@ -335,7 +342,7 @@ class PySideFEAWindow(QDialog):
         if defaults['str_enabled'] and (defaults['str_a'] <= 0.0 or defaults['str_a'] >= defaults['str_L']):
             ctx_text += "  [Note: End rib (a=0 or L) skips beam spring]"
         lbl_ctx = QLabel(ctx_text)
-        lbl_ctx.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        set_widget_role(lbl_ctx, "muted")
         grid.addWidget(lbl_ctx, 0, 0, 1, 5)
 
         # Load Source Mode Switcher
@@ -360,7 +367,7 @@ class PySideFEAWindow(QDialog):
             foil_txt += f" + {f2_name} ({defaults['blend_ratio']:.0%})"
         foil_txt += f"  |  c={defaults['chord']:.1f}mm, washout={defaults['washout_deg']:g}deg"
         lbl_foil_ref = QLabel(foil_txt)
-        lbl_foil_ref.setStyleSheet("color: #64748b; font-size: 11px;")
+        set_widget_role(lbl_foil_ref, "muted")
         lay_mode.addWidget(lbl_foil_ref)
         lay_mode.addStretch()
         grid.addWidget(h_mode, 1, 1, 1, 4)
@@ -440,7 +447,7 @@ class PySideFEAWindow(QDialog):
         lay_aero_v.addLayout(row_a2)
 
         self.lbl_aero_info = QLabel("Ready to compute Cp(x/c) from local airfoil geometry.")
-        self.lbl_aero_info.setStyleSheet("color: #0369a1; font-size: 11px;")
+        set_widget_role(self.lbl_aero_info, "muted")
         lay_aero_v.addWidget(self.lbl_aero_info)
 
         self.aero_panel.setVisible(False)
@@ -519,7 +526,8 @@ class PySideFEAWindow(QDialog):
         lay_act.setSpacing(12)
 
         self.btn_run = QPushButton("Run Analysis")
-        self.btn_run.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 6px 14px;")
+        set_button_cta(self.btn_run, "blue")
+        self.btn_run.setMinimumHeight(28)
         self.btn_run.clicked.connect(self._run_analysis)
         lay_act.addWidget(self.btn_run)
 
@@ -543,9 +551,13 @@ class PySideFEAWindow(QDialog):
 
         self.lbl_status = QLabel("Ready.")
         self.lbl_status.setMinimumWidth(180)
-        self.lbl_status.setStyleSheet("color: #38bdf8; font-weight: bold;")
+        set_widget_role(self.lbl_status, "accent")
+        self.lbl_status.setStyleSheet("font-weight: bold;")
         lay_act.addWidget(self.lbl_status)
         lay_act.addStretch()
+
+        btn_theme = create_theme_toggle_button(self, compact=True)
+        lay_act.addWidget(btn_theme)
 
         btn_fit = QPushButton("Fit View")
         btn_fit.clicked.connect(lambda: self.canvas.fit_to_data())
@@ -595,7 +607,8 @@ class PySideFEAWindow(QDialog):
             re_est = v * c_m / 1.5e-5
             q_pa = 0.5 * rho * v * v
             w_scale = (spacing / thick) if self.chk_aero_spacing.isChecked() else 1.0
-            self.lbl_aero_info.setStyleSheet("color: #475569; font-size: 11px;")
+            set_widget_role(self.lbl_aero_info, "muted")
+            self.lbl_aero_info.setStyleSheet("")
             self.lbl_aero_info.setText(
                 f"Conditions: AoA_eff={aoa_eff:g} deg  |  Re={re_est:,.0f}  |  q={q_pa:.2f} Pa  |  "
                 f"Width Scale={w_scale:.2f}x ({nz:g}G)  — Click 'Preview Cp' or 'Run Analysis'"
@@ -607,11 +620,12 @@ class PySideFEAWindow(QDialog):
             f"[{m['solver']}]  AoA_eff={m['aoa_eff_deg']:g} deg  |  Re={m['reynolds']:,.0f}  |  q={m['q_pa']:.2f} Pa  |  "
             f"CL={m['cl']:.3f}, CD={m['cd']:.4f}  |  Bay Lift: 1G={m['lift_1g_N']:.2f} N, {m['load_factor_g']:g}G={m['lift_scaled_N']:.2f} N"
         )
+        self.lbl_aero_info.setStyleSheet("font-weight: bold;")
         if m.get('warning'):
-            self.lbl_aero_info.setStyleSheet("color: #b45309; font-size: 11px; font-weight: bold;")
+            set_widget_role(self.lbl_aero_info, "warning")
             text += f"  ({m['warning']})"
         else:
-            self.lbl_aero_info.setStyleSheet("color: #0369a1; font-size: 11px; font-weight: bold;")
+            set_widget_role(self.lbl_aero_info, "accent")
         self.lbl_aero_info.setText(text)
 
     def _collect_aero_params(self) -> dict:

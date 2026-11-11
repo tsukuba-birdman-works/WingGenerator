@@ -20,14 +20,22 @@ except ImportError:
     PYSIDE6_AVAILABLE = False
 
 
+from ui.theme import (
+    apply_app_theme,
+    create_theme_toggle_button,
+    get_theme_manager,
+    set_widget_role,
+)
+
+
 class PySideLauncherWindow(QMainWindow):
     """PySide6版 シンプル・無骨なモード選択ランチャー"""
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("WingGenerator - Ver.1.0.0 (Mode Select)")
-        self.resize(1020, 260)
-        self.setMinimumSize(940, 220)
+        self.resize(1020, 270)
+        self.setMinimumSize(940, 230)
 
         # 画面中央に配置
         screen = QApplication.primaryScreen().geometry()
@@ -36,56 +44,54 @@ class PySideLauncherWindow(QMainWindow):
         self.move(x, y)
 
         self._active_windows = []
+        self._mode_buttons = []
+        apply_app_theme(widget=self)
         self._setup_ui()
 
     def _setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
-        central.setStyleSheet("background-color: #f5f5f7;")
 
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(20, 25, 20, 25)
-        layout.setSpacing(20)
+        layout.setContentsMargins(20, 16, 20, 20)
+        layout.setSpacing(16)
 
-        # タイトル (元のTkinter版そのまま)
+        # ヘッダー行 (中央タイトル + 右端テーマ切替)
+        hdr_row = QHBoxLayout()
+        spacer_l = QWidget()
+        spacer_l.setFixedWidth(160)
+        hdr_row.addWidget(spacer_l)
+
         title_lbl = QLabel("Select Generation Mode")
         title_lbl.setFont(QFont("Arial", 16, QFont.Bold))
-        title_lbl.setStyleSheet("color: #1a1a1a;")
+        set_widget_role(title_lbl, "title")
         title_lbl.setAlignment(Qt.AlignCenter)
-        layout.addWidget(title_lbl)
+        hdr_row.addWidget(title_lbl, stretch=1)
+
+        btn_theme = create_theme_toggle_button(self, compact=False)
+        btn_theme.setFixedWidth(160)
+        hdr_row.addWidget(btn_theme)
+        layout.addLayout(hdr_row)
 
         # ボタンフレーム (水平配置)
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(12)
         btn_layout.setAlignment(Qt.AlignCenter)
 
-        def make_btn(text: str, bg_color: str, hover_color: str, border_color: str, on_click):
+        def make_btn(text: str, dark_colors, light_colors, on_click):
             btn = QPushButton(text)
             btn.setFont(QFont("Arial", 11))
             btn.setFixedSize(225, 75)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {bg_color};
-                    color: #000000;
-                    border: 1px solid {border_color};
-                    border-radius: 4px;
-                    text-align: center;
-                }}
-                QPushButton:hover {{
-                    background-color: {hover_color};
-                }}
-                QPushButton:pressed {{
-                    background-color: {border_color};
-                }}
-            """)
             btn.clicked.connect(on_click)
+            self._mode_buttons.append((btn, dark_colors, light_colors))
             return btn
 
         # 1. Batch Wing Mode
         btn_batch = make_btn(
             "Batch Wing Mode\n(翼全体のリブ設計)",
-            "#cce5ff", "#b8dcff", "#99c2ff",
+            ("#13294b", "#1b3a68", "#38bdf8", "#f8fafc"),
+            ("#cce5ff", "#b8dcff", "#60a5fa", "#0f172a"),
             self.launch_batch_mode
         )
         btn_layout.addWidget(btn_batch)
@@ -93,7 +99,8 @@ class PySideLauncherWindow(QMainWindow):
         # 2. 4-Axis Foam CAM
         btn_foam = make_btn(
             "4-Axis Foam CAM\n(熱線フォームカッター)",
-            "#d4edda", "#c3e6cb", "#a3d9b1",
+            ("#123524", "#184932", "#22c55e", "#f8fafc"),
+            ("#d4edda", "#c3e6cb", "#4ade80", "#0f172a"),
             self.launch_foam_cam
         )
         btn_layout.addWidget(btn_foam)
@@ -101,7 +108,8 @@ class PySideLauncherWindow(QMainWindow):
         # 3. Wingtip Fin Gen
         btn_fin = make_btn(
             "Wingtip Fin Gen\n(翼端フィン設計)",
-            "#e8d8f8", "#dccef2", "#d0b8f0",
+            ("#281a45", "#35235c", "#a855f7", "#f8fafc"),
+            ("#e8d8f8", "#dccef2", "#c084fc", "#0f172a"),
             self.launch_fin_gen
         )
         btn_layout.addWidget(btn_fin)
@@ -109,13 +117,42 @@ class PySideLauncherWindow(QMainWindow):
         # 4. Weight Calculator
         btn_weight = make_btn(
             "Weight Calculator\n(主翼重量・剛性計算)",
-            "#fff3cd", "#ffeeba", "#ffe699",
+            ("#3a260a", "#4d330e", "#f59e0b", "#f8fafc"),
+            ("#fff3cd", "#ffeeba", "#fbbf24", "#0f172a"),
             self.launch_weight_calc
         )
         btn_layout.addWidget(btn_weight)
 
         layout.addLayout(btn_layout)
         layout.addStretch()
+
+        mgr = get_theme_manager()
+        self._apply_card_styles(mgr.current_theme)
+        mgr.theme_changed.connect(self._apply_card_styles)
+        self.destroyed.connect(lambda *_: _try_disconnect(mgr.theme_changed, self._apply_card_styles))
+
+    def _apply_card_styles(self, theme_name: str):
+        for btn, dark_c, light_c in self._mode_buttons:
+            bg_c, hov_c, bd_c, fg_c = dark_c if theme_name == "dark" else light_c
+            try:
+                btn.setStyleSheet(f"""
+                    QPushButton {{
+                        background-color: {bg_c};
+                        color: {fg_c};
+                        border: 1px solid {bd_c};
+                        border-radius: 6px;
+                        text-align: center;
+                        font-weight: bold;
+                    }}
+                    QPushButton:hover {{
+                        background-color: {hov_c};
+                    }}
+                    QPushButton:pressed {{
+                        border: 2px solid {bd_c};
+                    }}
+                """)
+            except RuntimeError:
+                pass
 
     # ==========================================
     # ランチャー起動アクション
@@ -147,6 +184,13 @@ class PySideLauncherWindow(QMainWindow):
         win = PySideBatchWindow()
         win.show()
         self._active_windows.append(win)
+
+
+def _try_disconnect(sig, slot):
+    try:
+        sig.disconnect(slot)
+    except Exception:
+        pass
 
 
 def main():
