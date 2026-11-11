@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QFont, QColor
 
 from core.fea_engine import RibFEAEngine
+from core.aero_engine import generate_aero_pressure_distribution, save_lift_distribution_csv
 from ui.fea_cad_widget import FEACanvasWidget
+from ui.aero_cp_dialog import AeroCpPreviewDialog
 
 
 class AnalysisWorker(QObject):
@@ -26,11 +28,12 @@ class AnalysisWorker(QObject):
     error = Signal(str)
     status = Signal(str)
 
-    def __init__(self, engine, rib_result, rib_params, work_dir, params):
+    def __init__(self, engine, rib_result, rib_params, work_dir, params, rib_context=None):
         super().__init__()
         self.engine = engine
         self.rib_result = rib_result
         self.rib_params = rib_params
+        self.rib_context = rib_context or {}
         self.work_dir = work_dir
         self.params = params
 
@@ -42,9 +45,31 @@ class AnalysisWorker(QObject):
 
     def run(self):
         try:
-            csv_path = self.params['csv_path']
-            self._safe_emit(self.status, "Loading Lift CSV...")
-            self.engine.load_lift_csv(csv_path)
+            load_mode = self.params.get('load_mode', 'csv')
+            aero_out = None
+            if load_mode == 'aero':
+                self._safe_emit(self.status, "Computing Aero Pressure (XFOIL / Panel)...")
+                aero_cfg = self.params['aero_cfg']
+                aero_out = generate_aero_pressure_distribution(
+                    rib_params=self.rib_params,
+                    rib_result=self.rib_result,
+                    rib_context=self.rib_context,
+                    velocity_ms=aero_cfg['velocity_ms'],
+                    aoa_deg=aero_cfg['aoa_deg'],
+                    rho_kg_m3=aero_cfg['rho_kg_m3'],
+                    nu_m2_s=aero_cfg['nu_m2_s'],
+                    load_factor_g=aero_cfg['load_factor_g'],
+                    rib_spacing_mm=aero_cfg['rib_spacing_mm'],
+                    rib_thickness_mm=self.params['thick'],
+                    scale_to_rib_spacing=aero_cfg['scale_to_rib_spacing'],
+                    apply_washout=aero_cfg['apply_washout'],
+                    solver_mode=aero_cfg['solver_mode'],
+                )
+                self.engine.lift_dist = aero_out['lift_dist']
+            else:
+                csv_path = self.params['csv_path']
+                self._safe_emit(self.status, "Loading Lift CSV...")
+                self.engine.load_lift_csv(csv_path)
 
             E = self.params['E']
             nu = self.params['nu']
@@ -155,6 +180,11 @@ class AnalysisWorker(QObject):
                 mat_parts.append(f"Plank E={self.params['plank_E']:g}MPa")
             if self.params['str_enabled']:
                 mat_parts.append(f"Str E={self.params['str_E']:g}MPa")
+            if aero_out is not None:
+                am = aero_out['meta']
+                mat_parts.append(
+                    f"Aero({am['solver']}: V={am['velocity_ms']:g}m/s, AoA={am['aoa_eff_deg']:g}deg, CL={am['cl']:.2f}, {am['load_factor_g']:g}G)"
+                )
 
             self._safe_emit(self.finished, {
                 'disp': disp,
@@ -163,7 +193,8 @@ class AnalysisWorker(QObject):
                 'loads': loads,
                 'allow_stress': self.params['allow_stress'],
                 'thick': thick,
-                'mat_summary': ", ".join(mat_parts)
+                'mat_summary': ", ".join(mat_parts),
+                'aero_out': aero_out,
             })
         except Exception as e:
             self._safe_emit(self.error, str(e))
@@ -246,6 +277,17 @@ class PySideFEAWindow(QDialog):
         has_str = bool(str_pts is not None and len(str_pts) > 0)
         has_plk = bool(plk_pts is not None and len(plk_pts) >= 3)
 
+        chord_val = ctx.get('chord')
+        if chord_val is None:
+            ref_pts = getattr(self.rib_result, 'final_rib_orig', None)
+            if ref_pts is None or len(ref_pts) < 2:
+                ref_pts = getattr(self.rib_result, 'final_rib_mod', None)
+            if ref_pts is not None and len(ref_pts) >= 2:
+                arr_c = np.asarray(ref_pts, dtype=float)
+                chord_val = float(np.max(arr_c[:, 0]) - np.min(arr_c[:, 0]))
+            else:
+                chord_val = 1000.0
+
         return {
             'rib_label': ctx.get('rib_label', 'Rib'),
             'mat_rib': mat_rib,
@@ -253,6 +295,11 @@ class PySideFEAWindow(QDialog):
             'mat_str': mat_str,
             'E': self._estimate_youngs_modulus(mat_rib, 'rib', 15.0),
             'thick': rib_thick,
+            'chord': float(chord_val),
+            'washout_deg': float(ctx.get('washout_deg', 0.0)),
+            'blend_ratio': float(ctx.get('blend_ratio', 0.0)),
+            'file1': ctx.get('file1') or p.get('file1', ''),
+            'file2': ctx.get('file2') or p.get('file2', ''),
             'str_enabled': bool(ctx.get('stringer_active', has_str)),
             'str_L': wing_span,
             'str_a': y_local,
@@ -264,6 +311,8 @@ class PySideFEAWindow(QDialog):
 
     def _build_ui(self):
         defaults = self._resolve_initial_defaults()
+        self._defaults = defaults
+        self.last_aero_result = None
 
         root_lay = QVBoxLayout(self)
         root_lay.setContentsMargins(10, 10, 10, 10)
@@ -289,37 +338,137 @@ class PySideFEAWindow(QDialog):
         lbl_ctx.setStyleSheet("color: #94a3b8; font-size: 11px;")
         grid.addWidget(lbl_ctx, 0, 0, 1, 5)
 
-        # CSV Selection
-        grid.addWidget(QLabel("Lift Dist CSV:"), 1, 0, Qt.AlignRight)
+        # Load Source Mode Switcher
+        grid.addWidget(QLabel("Load Source:"), 1, 0, Qt.AlignRight)
+        h_mode = QWidget()
+        lay_mode = QHBoxLayout(h_mode)
+        lay_mode.setContentsMargins(0, 0, 0, 0)
+        lay_mode.setSpacing(10)
+        self.combo_load_mode = QComboBox()
+        self.combo_load_mode.addItems([
+            "Lift Dist CSV",
+            "Experimental: Airfoil + Airspeed (Cp Auto-Gen)",
+        ])
+        self.combo_load_mode.setToolTip("CSV読み込み または 翼型・迎角・機速からの空力圧力自動生成を選択")
+        self.combo_load_mode.currentIndexChanged.connect(self._on_load_mode_changed)
+        lay_mode.addWidget(self.combo_load_mode)
+
+        f1_name = os.path.basename(defaults['file1']) if defaults['file1'] else "contour"
+        f2_name = os.path.basename(defaults['file2']) if defaults['file2'] else ""
+        foil_txt = f"Airfoil: {f1_name}"
+        if f2_name and defaults['file2'] != defaults['file1'] and defaults['blend_ratio'] > 0.0:
+            foil_txt += f" + {f2_name} ({defaults['blend_ratio']:.0%})"
+        foil_txt += f"  |  c={defaults['chord']:.1f}mm, washout={defaults['washout_deg']:g}deg"
+        lbl_foil_ref = QLabel(foil_txt)
+        lbl_foil_ref.setStyleSheet("color: #64748b; font-size: 11px;")
+        lay_mode.addWidget(lbl_foil_ref)
+        lay_mode.addStretch()
+        grid.addWidget(h_mode, 1, 1, 1, 4)
+
+        # CSV Selection Panel (Row 2)
+        self.csv_panel = QWidget()
+        lay_csv = QHBoxLayout(self.csv_panel)
+        lay_csv.setContentsMargins(0, 0, 0, 0)
+        lay_csv.setSpacing(8)
+        lay_csv.addWidget(QLabel("Lift Dist CSV:"))
         self.txt_csv = QLineEdit()
-        grid.addWidget(self.txt_csv, 1, 1, 1, 3)
+        lay_csv.addWidget(self.txt_csv, stretch=1)
         btn_browse = QPushButton("Browse")
         btn_browse.clicked.connect(self._browse_csv)
-        grid.addWidget(btn_browse, 1, 4)
+        lay_csv.addWidget(btn_browse)
+        grid.addWidget(self.csv_panel, 2, 0, 1, 5)
+
+        # Experimental Airfoil + Airspeed Panel (Row 3)
+        self.aero_panel = QWidget()
+        lay_aero_v = QVBoxLayout(self.aero_panel)
+        lay_aero_v.setContentsMargins(0, 2, 0, 2)
+        lay_aero_v.setSpacing(4)
+
+        row_a1 = QHBoxLayout()
+        row_a1.setContentsMargins(0, 0, 0, 0)
+        row_a1.setSpacing(6)
+        row_a1.addWidget(QLabel("Airspeed V (m/s):"))
+        self.txt_aero_v = QLineEdit("8.0")
+        self.txt_aero_v.setFixedWidth(58)
+        row_a1.addWidget(self.txt_aero_v)
+
+        row_a1.addWidget(QLabel("AoA (deg):"))
+        self.txt_aero_aoa = QLineEdit("3.0")
+        self.txt_aero_aoa.setFixedWidth(54)
+        row_a1.addWidget(self.txt_aero_aoa)
+
+        row_a1.addWidget(QLabel("Load Factor (G):"))
+        self.txt_aero_nz = QLineEdit("1.0")
+        self.txt_aero_nz.setFixedWidth(50)
+        self.txt_aero_nz.setToolTip("荷重倍数 nz [G]（例: 定常水平 1.0G、制限荷重 3.5〜3.8G）")
+        row_a1.addWidget(self.txt_aero_nz)
+
+        row_a1.addWidget(QLabel("Solver:"))
+        self.combo_aero_solver = QComboBox()
+        self.combo_aero_solver.addItems(["Auto (XFOIL -> Panel)", "XFOIL (Viscous)", "Panel (NumPy Inviscid)"])
+        self.combo_aero_solver.setToolTip("XFOIL（粘性境界層解析）を優先し、利用不可時は純Pythonパネル法へフォールバック")
+        row_a1.addWidget(self.combo_aero_solver)
+        row_a1.addStretch()
+        lay_aero_v.addLayout(row_a1)
+
+        row_a2 = QHBoxLayout()
+        row_a2.setContentsMargins(0, 0, 0, 0)
+        row_a2.setSpacing(8)
+        row_a2.addWidget(QLabel("rho (kg/m^3):"))
+        self.txt_aero_rho = QLineEdit("1.225")
+        self.txt_aero_rho.setFixedWidth(58)
+        row_a2.addWidget(self.txt_aero_rho)
+
+        self.chk_aero_spacing = QCheckBox("Scale by Rib Spacing")
+        self.chk_aero_spacing.setChecked(True)
+        self.chk_aero_spacing.setToolTip("圧力を (Rib Spacing / Rib Thickness) 倍してリブ1枚の負担幅分の空力荷重を再現")
+        row_a2.addWidget(self.chk_aero_spacing)
+
+        self.chk_aero_washout = QCheckBox("Subtract Washout")
+        self.chk_aero_washout.setChecked(False)
+        self.chk_aero_washout.setToolTip("翼根/翼端ねじり下げ角（正=前縁下がり）を局所実効迎角から差し引く (AoA_eff = AoA - washout)")
+        row_a2.addWidget(self.chk_aero_washout)
+
+        btn_aero_prev = QPushButton("Preview Cp")
+        btn_aero_prev.clicked.connect(self._preview_aero_cp)
+        row_a2.addWidget(btn_aero_prev)
+
+        btn_aero_csv = QPushButton("Export CSV")
+        btn_aero_csv.clicked.connect(self._export_aero_csv)
+        row_a2.addWidget(btn_aero_csv)
+        row_a2.addStretch()
+        lay_aero_v.addLayout(row_a2)
+
+        self.lbl_aero_info = QLabel("Ready to compute Cp(x/c) from local airfoil geometry.")
+        self.lbl_aero_info.setStyleSheet("color: #0369a1; font-size: 11px;")
+        lay_aero_v.addWidget(self.lbl_aero_info)
+
+        self.aero_panel.setVisible(False)
+        grid.addWidget(self.aero_panel, 3, 0, 1, 5)
 
         # Material Props
-        grid.addWidget(QLabel("Young's Modulus E (MPa):"), 2, 0, Qt.AlignRight)
+        grid.addWidget(QLabel("Young's Modulus E (MPa):"), 4, 0, Qt.AlignRight)
         self.txt_e = QLineEdit(f"{defaults['E']:g}")
         self.txt_e.setToolTip(f"Batch設定マテリアル: {defaults['mat_rib']} から自動推定")
-        grid.addWidget(self.txt_e, 2, 1)
+        grid.addWidget(self.txt_e, 4, 1)
 
-        grid.addWidget(QLabel("Poisson's Ratio nu:"), 2, 2, Qt.AlignRight)
+        grid.addWidget(QLabel("Poisson's Ratio nu:"), 4, 2, Qt.AlignRight)
         self.txt_nu = QLineEdit("0.3")
-        grid.addWidget(self.txt_nu, 2, 3)
+        grid.addWidget(self.txt_nu, 4, 3)
 
-        grid.addWidget(QLabel("Rib Thickness (mm):"), 3, 0, Qt.AlignRight)
+        grid.addWidget(QLabel("Rib Thickness (mm):"), 5, 0, Qt.AlignRight)
         self.txt_thick = QLineEdit(f"{defaults['thick']:g}")
         self.txt_thick.setToolTip("Batch設定のリブ厚から自動引き継ぎ")
-        grid.addWidget(self.txt_thick, 3, 1)
+        grid.addWidget(self.txt_thick, 5, 1)
 
-        grid.addWidget(QLabel("Allowable Stress (MPa):"), 3, 2, Qt.AlignRight)
+        grid.addWidget(QLabel("Allowable Stress (MPa):"), 5, 2, Qt.AlignRight)
         self.txt_allow_stress = QLineEdit("10.0")
-        grid.addWidget(self.txt_allow_stress, 3, 3)
+        grid.addWidget(self.txt_allow_stress, 5, 3)
 
         # Stringers Checkbox & inputs
         self.chk_str = QCheckBox("Model Stringers as Elastic Springs")
         self.chk_str.setChecked(defaults['str_enabled'])
-        grid.addWidget(self.chk_str, 4, 0, 1, 2)
+        grid.addWidget(self.chk_str, 6, 0, 1, 2)
 
         h_str = QWidget()
         lay_s = QHBoxLayout(h_str)
@@ -340,12 +489,12 @@ class PySideFEAWindow(QDialog):
         self.txt_str_E.setFixedWidth(65)
         self.txt_str_E.setToolTip(f"Batch設定マテリアル: {defaults['mat_str']} から自動推定")
         lay_s.addWidget(self.txt_str_E)
-        grid.addWidget(h_str, 4, 2, 1, 3)
+        grid.addWidget(h_str, 6, 2, 1, 3)
 
         # Planking Checkbox & inputs
         self.chk_plank = QCheckBox("Include Planking (D-Tube Skin)")
         self.chk_plank.setChecked(defaults['plank_enabled'])
-        grid.addWidget(self.chk_plank, 5, 0, 1, 2)
+        grid.addWidget(self.chk_plank, 7, 0, 1, 2)
 
         h_plk = QWidget()
         lay_p = QHBoxLayout(h_plk)
@@ -361,7 +510,7 @@ class PySideFEAWindow(QDialog):
         self.txt_plank_w.setFixedWidth(65)
         self.txt_plank_w.setToolTip("y_positions における選択リブの負担間隔から自動計算")
         lay_p.addWidget(self.txt_plank_w)
-        grid.addWidget(h_plk, 5, 2, 1, 3)
+        grid.addWidget(h_plk, 7, 2, 1, 3)
 
         # Action bar
         h_act = QWidget()
@@ -402,8 +551,14 @@ class PySideFEAWindow(QDialog):
         btn_fit.clicked.connect(lambda: self.canvas.fit_to_data())
         lay_act.addWidget(btn_fit)
 
-        grid.addWidget(h_act, 6, 0, 1, 5)
+        grid.addWidget(h_act, 8, 0, 1, 5)
         root_lay.addWidget(grp_ctrl)
+
+        for w in [self.txt_aero_v, self.txt_aero_aoa, self.txt_aero_nz, self.txt_aero_rho, self.txt_plank_w, self.txt_thick]:
+            w.textChanged.connect(self._update_aero_hint)
+        self.chk_aero_spacing.toggled.connect(self._update_aero_hint)
+        self.chk_aero_washout.toggled.connect(self._update_aero_hint)
+        self._update_aero_hint()
 
         # 2. 接着接合部せん断応力パネル
         self.grp_rf = QGroupBox("Adhesive Joint Stress (Spar)")
@@ -418,6 +573,114 @@ class PySideFEAWindow(QDialog):
         # 3. PySide6 ネイティブ QPainter FEA ビューポート
         self.canvas = FEACanvasWidget()
         root_lay.addWidget(self.canvas, stretch=1)
+
+    def _on_load_mode_changed(self, idx: int):
+        is_aero = (idx == 1)
+        self.csv_panel.setVisible(not is_aero)
+        self.aero_panel.setVisible(is_aero)
+        if is_aero:
+            self._update_aero_hint()
+
+    def _update_aero_hint(self):
+        v = self._safe_float(self.txt_aero_v, 0.0)
+        aoa = self._safe_float(self.txt_aero_aoa, 0.0)
+        rho = self._safe_float(self.txt_aero_rho, 1.225)
+        nz = self._safe_float(self.txt_aero_nz, 1.0)
+        spacing = self._safe_float(self.txt_plank_w, self._defaults['plank_width'])
+        thick = self._safe_float(self.txt_thick, self._defaults['thick'])
+        c_m = self._defaults['chord'] * 1e-3
+        aoa_eff = aoa - self._defaults['washout_deg'] if self.chk_aero_washout.isChecked() else aoa
+
+        if v > 0 and rho > 0 and thick > 0:
+            re_est = v * c_m / 1.5e-5
+            q_pa = 0.5 * rho * v * v
+            w_scale = (spacing / thick) if self.chk_aero_spacing.isChecked() else 1.0
+            self.lbl_aero_info.setStyleSheet("color: #475569; font-size: 11px;")
+            self.lbl_aero_info.setText(
+                f"Conditions: AoA_eff={aoa_eff:g} deg  |  Re={re_est:,.0f}  |  q={q_pa:.2f} Pa  |  "
+                f"Width Scale={w_scale:.2f}x ({nz:g}G)  — Click 'Preview Cp' or 'Run Analysis'"
+            )
+
+    def _format_aero_summary(self, aero_out: dict):
+        m = aero_out['meta']
+        text = (
+            f"[{m['solver']}]  AoA_eff={m['aoa_eff_deg']:g} deg  |  Re={m['reynolds']:,.0f}  |  q={m['q_pa']:.2f} Pa  |  "
+            f"CL={m['cl']:.3f}, CD={m['cd']:.4f}  |  Bay Lift: 1G={m['lift_1g_N']:.2f} N, {m['load_factor_g']:g}G={m['lift_scaled_N']:.2f} N"
+        )
+        if m.get('warning'):
+            self.lbl_aero_info.setStyleSheet("color: #b45309; font-size: 11px; font-weight: bold;")
+            text += f"  ({m['warning']})"
+        else:
+            self.lbl_aero_info.setStyleSheet("color: #0369a1; font-size: 11px; font-weight: bold;")
+        self.lbl_aero_info.setText(text)
+
+    def _collect_aero_params(self) -> dict:
+        solver_idx = self.combo_aero_solver.currentIndex()
+        solver_map = {0: 'auto', 1: 'xfoil', 2: 'panel'}
+        return {
+            'velocity_ms': self._parse_float_strict(self.txt_aero_v, "Airspeed V (m/s)", 0.1),
+            'aoa_deg': self._parse_float_strict(self.txt_aero_aoa, "AoA (deg)"),
+            'load_factor_g': self._parse_float_strict(self.txt_aero_nz, "Load Factor (G)", 0.01),
+            'rho_kg_m3': self._parse_float_strict(self.txt_aero_rho, "Air Density rho", 1e-4),
+            'nu_m2_s': 1.5e-5,
+            'rib_spacing_mm': self._parse_float_strict(self.txt_plank_w, "Rib Spacing", 1e-6),
+            'scale_to_rib_spacing': self.chk_aero_spacing.isChecked(),
+            'apply_washout': self.chk_aero_washout.isChecked(),
+            'solver_mode': solver_map.get(solver_idx, 'auto'),
+        }
+
+    def _compute_aero_now(self) -> dict:
+        cfg = self._collect_aero_params()
+        thick = self._parse_float_strict(self.txt_thick, "Rib Thickness", 1e-6)
+        aero_out = generate_aero_pressure_distribution(
+            rib_params=self.rib_params,
+            rib_result=self.rib_result,
+            rib_context=self.rib_context,
+            velocity_ms=cfg['velocity_ms'],
+            aoa_deg=cfg['aoa_deg'],
+            rho_kg_m3=cfg['rho_kg_m3'],
+            nu_m2_s=cfg['nu_m2_s'],
+            load_factor_g=cfg['load_factor_g'],
+            rib_spacing_mm=cfg['rib_spacing_mm'],
+            rib_thickness_mm=thick,
+            scale_to_rib_spacing=cfg['scale_to_rib_spacing'],
+            apply_washout=cfg['apply_washout'],
+            solver_mode=cfg['solver_mode'],
+        )
+        self.last_aero_result = aero_out
+        self._format_aero_summary(aero_out)
+        return aero_out
+
+    def _preview_aero_cp(self):
+        try:
+            self.lbl_status.setText("Computing Cp preview...")
+            aero_out = self._compute_aero_now()
+            self.lbl_status.setText("Cp Preview Ready.")
+            dlg = AeroCpPreviewDialog(aero_out, self)
+            dlg.exec()
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid Parameter", str(e))
+            self.lbl_status.setText("Ready.")
+        except Exception as e:
+            QMessageBox.critical(self, "Aero Calculation Error", f"Failed to compute aerodynamic pressure:\n{e}")
+            self.lbl_status.setText("Aero failed.")
+
+    def _export_aero_csv(self):
+        try:
+            aero_out = self._compute_aero_now()
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid Parameter", str(e))
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Aero Calculation Error", f"Failed to compute aerodynamic pressure:\n{e}")
+            return
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Generated Lift Dist CSV", "aero_lift_distribution.csv", "CSV Files (*.csv);;All Files (*.*)"
+        )
+        if path:
+            save_lift_distribution_csv(path, aero_out['lift_dist'])
+            self.lbl_status.setText(f"Saved CSV: {os.path.basename(path)}")
 
     def _browse_csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select Lift Dist CSV", "", "CSV Files (*.csv);;All Files (*.*)")
@@ -446,14 +709,17 @@ class PySideFEAWindow(QDialog):
         return val
 
     def _run_analysis(self):
+        is_aero = (self.combo_load_mode.currentIndex() == 1)
         csv_path = self.txt_csv.text().strip()
-        if not csv_path or not os.path.exists(csv_path):
+        if not is_aero and (not csv_path or not os.path.exists(csv_path)):
             QMessageBox.critical(self, "Error", "Please select a valid CSV file.")
             return
 
         try:
             params = {
+                'load_mode': 'aero' if is_aero else 'csv',
                 'csv_path': csv_path,
+                'aero_cfg': self._collect_aero_params() if is_aero else None,
                 'E': self._parse_float_strict(self.txt_e, "Young's Modulus E", 1e-6),
                 'nu': self._parse_float_strict(self.txt_nu, "Poisson's Ratio nu", 0.0),
                 'thick': self._parse_float_strict(self.txt_thick, "Rib Thickness", 1e-6),
@@ -473,7 +739,9 @@ class PySideFEAWindow(QDialog):
         self.btn_run.setEnabled(False)
         self.lbl_status.setText("Starting analysis...")
 
-        self.worker = AnalysisWorker(self.engine, self.rib_result, self.rib_params, self.work_dir, params)
+        self.worker = AnalysisWorker(
+            self.engine, self.rib_result, self.rib_params, self.work_dir, params, rib_context=self.rib_context
+        )
         self.worker.status.connect(self.lbl_status.setText)
         self.worker.error.connect(self._on_worker_error)
         self.worker.finished.connect(self._on_worker_finished)
@@ -490,6 +758,10 @@ class PySideFEAWindow(QDialog):
         self.btn_run.setEnabled(True)
         self.lbl_status.setText("Plotting results...")
         self.last_mat_summary = data.get('mat_summary', '')
+        aero_out = data.get('aero_out')
+        if aero_out is not None:
+            self.last_aero_result = aero_out
+            self._format_aero_summary(aero_out)
         self._plot_results(
             data['disp'], data['stress'], data['rf'], data['loads'],
             allow_stress=data['allow_stress'], thick=data['thick']

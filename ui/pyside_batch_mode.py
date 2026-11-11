@@ -2670,11 +2670,22 @@ class PySideBatchWindow(QMainWindow):
             else:
                 rib_spacing = self.safe_float(self.rib_interval) or 100.0
 
+            chord_loc, washout_loc, blend_loc = None, 0.0, 0.0
+            try:
+                chord_loc, _, washout_loc, blend_loc, _, _ = self.engine.get_local_params(p, y_local)
+            except Exception:
+                pass
+
             rib_context = {
                 'rib_label': rib_label,
                 'idx': idx,
                 'y_local': y_local,
                 'wing_span': float(p.get('wing_span', 1000.0)),
+                'chord': float(chord_loc) if chord_loc is not None else None,
+                'washout_deg': float(washout_loc),
+                'blend_ratio': float(blend_loc),
+                'file1': p.get('file1', ''),
+                'file2': p.get('file2', ''),
                 'rib_thick': float(t_rib),
                 'rib_spacing': float(rib_spacing),
                 'is_carbon': is_carbon,
