@@ -1,4 +1,4 @@
-# WingGenerator
+# WingGenerator (Ver.1.1.1)
 
 TBW機・人力飛行機・UAV向けの **翼二次構造設計・加工データ生成・重量積算・強度解析** を統合した PySide6 CAD/CAM デスクトップアプリケーションです。
 

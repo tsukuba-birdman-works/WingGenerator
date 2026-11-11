@@ -1,6 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# LaTeX build artifacts
 *.log
 *.out
 *.aux
 *.toc
-scratch/
 
+# FEA / temporary runtime files
+rib_fea.*
+*.12d
+*.cvg
+*.frd
+*.sta
+spooles.out
+temp_foam_*.dxf
+
+# Local scratch / debug
+scratch/

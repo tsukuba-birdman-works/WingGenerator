@@ -33,7 +33,7 @@ class PySideLauncherWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WingGenerator - Ver.1.0.0 (Mode Select)")
+        self.setWindowTitle("WingGenerator - Ver.1.1.1 (Mode Select)")
         self.resize(1020, 270)
         self.setMinimumSize(940, 230)
 
