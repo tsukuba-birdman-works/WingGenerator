@@ -15,7 +15,7 @@ from matplotlib.figure import Figure
 from PySide6.QtCore import Qt, QTimer, Signal, QObject
 from PySide6.QtWidgets import (
     QDialog, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QLineEdit, QCheckBox, QPushButton, QFileDialog,
+    QLabel, QLineEdit, QCheckBox, QComboBox, QPushButton, QFileDialog,
     QMessageBox, QGroupBox, QFrame, QScrollArea
 )
 from PySide6.QtGui import QFont, QColor
@@ -146,13 +146,20 @@ class AnalysisWorker(QObject):
             except Exception:
                 loads = {}
 
+            mat_parts = [f"E={E:g}MPa"]
+            if self.params['plank_enabled']:
+                mat_parts.append(f"Plank E={self.params['plank_E']:g}MPa")
+            if self.params['str_enabled']:
+                mat_parts.append(f"Str E={self.params['str_E']:g}MPa")
+
             self.finished.emit({
                 'disp': disp,
                 'stress': stress,
                 'rf': rf,
                 'loads': loads,
                 'allow_stress': self.params['allow_stress'],
-                'thick': thick
+                'thick': thick,
+                'mat_summary': ", ".join(mat_parts)
             })
         except Exception as e:
             self.error.emit(str(e))
@@ -179,6 +186,7 @@ class PySideFEAWindow(QDialog):
         self.last_stress = None
         self.last_rf = None
         self.last_loads = None
+        self.last_mat_summary = ""
         self.blink_scatter = None
         self.blink_state = False
         self.blink_timer = None
@@ -370,8 +378,21 @@ class PySideFEAWindow(QDialog):
         self.chk_rf.toggled.connect(self._replot)
         lay_act.addWidget(self.chk_rf)
 
+        lay_act.addWidget(QLabel("Disp Scale:"))
+        self.combo_scale = QComboBox()
+        self.combo_scale.addItems(["Auto (15%)", "1x (True)", "2x", "5x", "10x", "20x", "50x"])
+        self.combo_scale.setToolTip("変形描画の拡大率 (Autoは常に翼弦15%サイズに正規化、1xや固定倍率で剛性差を比較可能)")
+        self.combo_scale.currentIndexChanged.connect(self._replot)
+        lay_act.addWidget(self.combo_scale)
+
+        self.chk_fix_color = QCheckBox("Fix Color to Allowable")
+        self.chk_fix_color.setChecked(False)
+        self.chk_fix_color.setToolTip("カラーバー上限を Allowable Stress 値に固定")
+        self.chk_fix_color.toggled.connect(self._replot)
+        lay_act.addWidget(self.chk_fix_color)
+
         self.lbl_status = QLabel("Ready.")
-        self.lbl_status.setMinimumWidth(200)
+        self.lbl_status.setMinimumWidth(180)
         self.lbl_status.setStyleSheet("color: #38bdf8; font-weight: bold;")
         lay_act.addWidget(self.lbl_status)
         lay_act.addStretch()
@@ -400,11 +421,26 @@ class PySideFEAWindow(QDialog):
         if path:
             self.txt_csv.setText(path)
 
+    @staticmethod
+    def _clean_num_str(s: str) -> str:
+        trans = str.maketrans('０１２３４５６７８９．－＋ｅＥ', '0123456789.-+eE')
+        return s.translate(trans).replace(',', '').replace(' ', '').strip()
+
     def _safe_float(self, txt, default=0.0):
         try:
-            return float(txt.text().strip())
+            return float(self._clean_num_str(txt.text()))
         except Exception:
             return default
+
+    def _parse_float_strict(self, txt, label: str, min_val: float = None) -> float:
+        raw = self._clean_num_str(txt.text())
+        try:
+            val = float(raw)
+        except Exception:
+            raise ValueError(f"「{label}」の入力値 '{txt.text()}' を数値として読み取れません。")
+        if min_val is not None and val < min_val:
+            raise ValueError(f"「{label}」は {min_val} 以上である必要があります (現在: {val})。")
+        return val
 
     def _run_analysis(self):
         csv_path = self.txt_csv.text().strip()
@@ -412,23 +448,27 @@ class PySideFEAWindow(QDialog):
             QMessageBox.critical(self, "Error", "Please select a valid CSV file.")
             return
 
+        try:
+            params = {
+                'csv_path': csv_path,
+                'E': self._parse_float_strict(self.txt_e, "Young's Modulus E", 1e-6),
+                'nu': self._parse_float_strict(self.txt_nu, "Poisson's Ratio nu", 0.0),
+                'thick': self._parse_float_strict(self.txt_thick, "Rib Thickness", 1e-6),
+                'allow_stress': self._parse_float_strict(self.txt_allow_stress, "Allowable Stress", 1e-6),
+                'str_enabled': self.chk_str.isChecked(),
+                'str_L': self._parse_float_strict(self.txt_str_L, "Span L", 1e-6) if self.chk_str.isChecked() else self._safe_float(self.txt_str_L, 1000.0),
+                'str_a': self._parse_float_strict(self.txt_str_a, "Pos a", 0.0) if self.chk_str.isChecked() else self._safe_float(self.txt_str_a, 500.0),
+                'str_E': self._parse_float_strict(self.txt_str_E, "Stringer E", 0.0) if self.chk_str.isChecked() else self._safe_float(self.txt_str_E, 10000.0),
+                'plank_enabled': self.chk_plank.isChecked(),
+                'plank_E': self._parse_float_strict(self.txt_plank_E, "Plank E", 1e-6) if self.chk_plank.isChecked() else self._safe_float(self.txt_plank_E, 3000.0),
+                'plank_width': self._parse_float_strict(self.txt_plank_w, "Rib Spacing", 1e-6) if self.chk_plank.isChecked() else self._safe_float(self.txt_plank_w, 100.0),
+            }
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid Parameter", str(e))
+            return
+
         self.btn_run.setEnabled(False)
         self.lbl_status.setText("Starting analysis...")
-
-        params = {
-            'csv_path': csv_path,
-            'E': self._safe_float(self.txt_e, 15.0),
-            'nu': self._safe_float(self.txt_nu, 0.3),
-            'thick': self._safe_float(self.txt_thick, 5.0),
-            'allow_stress': self._safe_float(self.txt_allow_stress, 10.0),
-            'str_enabled': self.chk_str.isChecked(),
-            'str_L': self._safe_float(self.txt_str_L, 1000.0),
-            'str_a': self._safe_float(self.txt_str_a, 500.0),
-            'str_E': self._safe_float(self.txt_str_E, 10000.0),
-            'plank_enabled': self.chk_plank.isChecked(),
-            'plank_E': self._safe_float(self.txt_plank_E, 3000.0),
-            'plank_width': self._safe_float(self.txt_plank_w, 100.0)
-        }
 
         self.worker = AnalysisWorker(self.engine, self.rib_result, self.rib_params, self.work_dir, params)
         self.worker.status.connect(self.lbl_status.setText)
@@ -446,6 +486,7 @@ class PySideFEAWindow(QDialog):
     def _on_worker_finished(self, data):
         self.btn_run.setEnabled(True)
         self.lbl_status.setText("Plotting results...")
+        self.last_mat_summary = data.get('mat_summary', '')
         self._plot_results(
             data['disp'], data['stress'], data['rf'], data['loads'],
             allow_stress=data['allow_stress'], thick=data['thick']
@@ -506,10 +547,21 @@ class PySideFEAWindow(QDialog):
             else (self.rib_params.get('chord', 100.0) if isinstance(self.rib_params, dict) else getattr(self.rib_params, 'chord', 100.0))
         )
 
-        if max_d > 1e-6:
-            scale = (chord * 0.15) / max_d
-        else:
+        scale_text = self.combo_scale.currentText() if hasattr(self, 'combo_scale') else "Auto (15%)"
+        if "1x" in scale_text:
             scale = 1.0
+        elif "2x" in scale_text:
+            scale = 2.0
+        elif "5x" in scale_text:
+            scale = 5.0
+        elif "10x" in scale_text:
+            scale = 10.0
+        elif "20x" in scale_text:
+            scale = 20.0
+        elif "50x" in scale_text:
+            scale = 50.0
+        else:
+            scale = (chord * 0.15) / max_d if max_d > 1e-6 else 1.0
 
         def_coords = coords.copy()
         def_coords[:, 0] += ux * scale
@@ -529,8 +581,11 @@ class PySideFEAWindow(QDialog):
         max_s = np.max(element_stress) if len(element_stress) > 0 else 0.0
         min_sf = allow_stress / max_s if max_s > 0 else float('inf')
 
-        vmax_s = np.percentile(element_stress, 98) if len(element_stress) > 0 else 0.0
-        vmax_s = max(vmax_s, allow_stress * 0.1)
+        if hasattr(self, 'chk_fix_color') and self.chk_fix_color.isChecked():
+            vmax_s = max(allow_stress, 1e-3)
+        else:
+            vmax_s = np.percentile(element_stress, 98) if len(element_stress) > 0 else 0.0
+            vmax_s = max(vmax_s, allow_stress * 0.1)
 
         tc = self.ax.tripcolor(
             def_coords[:, 0], def_coords[:, 1], tri_idx,
@@ -635,9 +690,10 @@ class PySideFEAWindow(QDialog):
                     sc = self.ax.scatter(rf_x, rf_y, c=rf_mags, cmap='plasma', s=30, zorder=5, label='Adhesive Stress (Magnitude)')
                     self.cbar_rf = self.fig.colorbar(sc, ax=self.ax, label='Adhesive Force Magnitude (N)')
 
+        mat_info = f" | {self.last_mat_summary}" if getattr(self, 'last_mat_summary', '') else ""
         self.ax.set_title(
-            f"Max Disp: {max_d:.3f} mm, Max Stress: {max_s:.3f} MPa\n"
-            f"Allowable Limit: {allow_stress:.1f} MPa (Min SF: {min_sf:.2f})"
+            f"Max Disp: {max_d:.3f} mm (Scale: {scale:.2f}x), Max Stress: {max_s:.3f} MPa\n"
+            f"Allowable Limit: {allow_stress:.1f} MPa (Min SF: {min_sf:.2f}){mat_info}"
         )
         self.ax.axis('equal')
 

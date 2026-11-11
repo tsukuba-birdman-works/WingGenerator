@@ -400,25 +400,28 @@ class RibFEAEngine:
                                 if len(str_nodes) > 0:
                                     kx_node = kx_total / len(str_nodes)
                                     ky_node = ky_total / len(str_nodes)
-                                    
-                                    # Write spring elements
-                                    for node_idx, n_tag in enumerate(str_nodes):
+
+                                    spr_x_elems = []
+                                    spr_y_elems = []
+                                    for n_tag in str_nodes:
                                         max_elem_tag += 1
-                                        elem_id_x = max_elem_tag
+                                        spr_x_elems.append((max_elem_tag, int(n_tag)))
                                         max_elem_tag += 1
-                                        elem_id_y = max_elem_tag
-                                        
-                                        f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=STR_SPR_X_{i}\n")
-                                        f.write(f"{int(elem_id_x)}, {int(n_tag)}\n")
-                                        f.write(f"*SPRING, ELSET=STR_SPR_X_{i}\n")
-                                        f.write(f"1\n")
-                                        f.write(f"{kx_node:.3f}\n")
-                                        
-                                        f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=STR_SPR_Y_{i}\n")
-                                        f.write(f"{int(elem_id_y)}, {int(n_tag)}\n")
-                                        f.write(f"*SPRING, ELSET=STR_SPR_Y_{i}\n")
-                                        f.write(f"2\n")
-                                        f.write(f"{ky_node:.3f}\n")
+                                        spr_y_elems.append((max_elem_tag, int(n_tag)))
+
+                                    f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=STR_SPR_X_{i}\n")
+                                    for eid, nid in spr_x_elems:
+                                        f.write(f"{eid}, {nid}\n")
+                                    f.write(f"*SPRING, ELSET=STR_SPR_X_{i}\n")
+                                    f.write("1\n")
+                                    f.write(f"{kx_node:.6e}\n")
+
+                                    f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=STR_SPR_Y_{i}\n")
+                                    for eid, nid in spr_y_elems:
+                                        f.write(f"{eid}, {nid}\n")
+                                    f.write(f"*SPRING, ELSET=STR_SPR_Y_{i}\n")
+                                    f.write("2\n")
+                                    f.write(f"{ky_node:.6e}\n")
 
             f.write("*STEP\n*STATIC\n*BOUNDARY\n")
             # Fix Z-DOF for all nodes because SPRING1 elements trigger 3D DOFs in CalculiX
