@@ -1,0 +1,786 @@
+"""
+fea_cad_widget.py - Qtネイティブ QPainter による FEA 解析結果 2D CAD ビューポート
+
+Matplotlib の FigureCanvas / colorbar による再描画毎のサイズ縮小バグを解消し、
+6万要素以上の FEM メッシュコンター図、変形前後比較、空力荷重・反力ベクトル、
+カラーバー、ホバー応力/変位インスペクタを 60FPS・滑らかなパン/ズームで高速描画します。
+"""
+
+import math
+import numpy as np
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer
+from PySide6.QtGui import (
+    QPainter, QColor, QPen, QBrush, QFont, QPainterPath,
+    QTransform, QLinearGradient, QPixmap
+)
+from PySide6.QtWidgets import QWidget
+
+
+def _build_jet_lut(n: int = 128):
+    """Matplotlib Jet 同等のカラーマップ LUT (0..n-1) を生成"""
+    lut = []
+    for i in range(n):
+        v = i / max(1, n - 1)
+        r = min(max(1.5 - abs(4.0 * v - 3.0), 0.0), 1.0)
+        g = min(max(1.5 - abs(4.0 * v - 2.0), 0.0), 1.0)
+        b = min(max(1.5 - abs(4.0 * v - 1.0), 0.0), 1.0)
+        lut.append(QColor(int(r * 255), int(g * 255), int(b * 255)))
+    return lut
+
+
+def _build_plasma_lut(n: int = 64):
+    """Plasma 風カラーマップ LUT (パープル -> マゼンタ -> オレンジ -> イエロー)"""
+    stops = [
+        (0.00, (13, 8, 135)),
+        (0.25, (126, 3, 168)),
+        (0.50, (204, 71, 120)),
+        (0.75, (248, 149, 64)),
+        (1.00, (240, 249, 33)),
+    ]
+    lut = []
+    for i in range(n):
+        t = i / max(1, n - 1)
+        c0, c1 = stops[0], stops[-1]
+        for k in range(len(stops) - 1):
+            if stops[k][0] <= t <= stops[k + 1][0]:
+                c0, c1 = stops[k], stops[k + 1]
+                break
+        span = max(c1[0] - c0[0], 1e-6)
+        u = (t - c0[0]) / span
+        r = int(c0[1][0] + u * (c1[1][0] - c0[1][0]))
+        g = int(c0[1][1] + u * (c1[1][1] - c0[1][1]))
+        b = int(c0[1][2] + u * (c1[1][2] - c0[1][2]))
+        lut.append(QColor(r, g, b))
+    return lut
+
+
+_JET_LUT = _build_jet_lut(64)
+_PLASMA_LUT = _build_plasma_lut(64)
+
+
+class FEACanvasWidget(QWidget):
+    """
+    QPainter ベースの PySide6 ネイティブ FEA 結果ビューポート。
+    - 再描画してもプロットエリアが縮まない固定 HUD & カラーバーレイアウト
+    - QPainterPath カラーバケットによる高速 FEM コンター描画
+    - ホイールズーム (カーソル中心)、ドラッグパン、ダブルクリック/R で全体フィット
+    - マウスホバーによる節点変位・ミーゼス応力リアルタイム計測
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        # 視点パラメータ (ワールド座標 mm: +X=右, +Y=上)
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.scale = 1.0  # pixels per mm
+        self.user_zoomed = False
+
+        # マウス操作
+        self.is_panning = False
+        self.last_mouse_pos = None
+        self.cursor_world_x = 0.0
+        self.cursor_world_y = 0.0
+        self.hover_info = ""
+
+        # カラーテーマ (RibCAD2DWidget と統一感のあるダークCADテーマ)
+        self.bg_color = QColor("#0f172a")        # slate-900
+        self.grid_color = QColor(255, 255, 255, 16)
+        self.axis_color = QColor(148, 163, 184, 80)
+        self.text_color = QColor("#f8fafc")
+        self.subtext_color = QColor("#94a3b8")
+
+        # データ状態
+        self.has_data = False
+        self.coords = None
+        self.tri_idx = None
+        self.element_stress = None
+        self.ux = None
+        self.uy = None
+        self.loads = {}
+        self.rf = {}
+        self.node_tags = None
+        self.tag_to_idx = {}
+        self.node_stress = None
+        self.c_m = None
+        self.c_r = None
+        self.chord = 100.0
+        self.max_d = 0.0
+        self.max_s = 0.0
+        self.min_sf = float('inf')
+
+        # 表示オプション
+        self.disp_scale_mode = "Auto (15%)"
+        self.disp_scale_val = 1.0
+        self.fix_color = False
+        self.show_rf_arrows = True
+        self.allow_stress = 10.0
+        self.mat_summary = ""
+        self.vmax_s = 1.0
+        self.rf_vmax = 1.0
+
+        # 描画キャッシュ (ワールド座標系 QPainterPath)
+        self._orig_mesh_path = None
+        self._contour_buckets = []   # [(QColor, QPainterPath), ...]
+        self._def_coords = None
+        self._aero_arrows_out = []   # [(x1, y1, x2, y2), ...]
+        self._aero_arrows_in = []    # [(x1, y1, x2, y2), ...] (pivot='tip')
+        self._rf_arrows = []         # [(x1, y1, x2, y2), ...]
+        self._rf_scatter = []        # [(x, y, mag), ...]
+        self._exceed_pts = None      # Nx2 array
+
+        # Limit Exceeded 点滅用タイマー & インタラクティブデバウンス
+        self.blink_visible = True
+        self._blink_timer = QTimer(self)
+        self._blink_timer.timeout.connect(self._on_blink_tick)
+
+        self._cached_pixmap = None
+        self._cached_pixmap_key = None
+        self._contour_cache_key = None
+        self._is_interacting = False
+        self._interact_timer = QTimer(self)
+        self._interact_timer.setSingleShot(True)
+        self._interact_timer.timeout.connect(self._on_interact_end)
+
+    # ==========================================
+    # 座標変換 (World <-> Screen)
+    # ==========================================
+    def _plot_center_x(self) -> float:
+        # 右側カラーバー用の余白を確保しても描画エリア自体は一切縮まない
+        right_margin = 90.0 if self.has_data else 0.0
+        return max((self.width() - right_margin) * 0.5, 40.0)
+
+    def world_to_screen(self, x: float, y: float):
+        sx = self._plot_center_x() + (x - self.pan_x) * self.scale
+        sy = self.height() * 0.5 - (y - self.pan_y) * self.scale
+        return sx, sy
+
+    def screen_to_world(self, sx: float, sy: float):
+        wx = (sx - self._plot_center_x()) / self.scale + self.pan_x
+        wy = -(sy - self.height() * 0.5) / self.scale + self.pan_y
+        return wx, wy
+
+    def _world_transform(self) -> QTransform:
+        t = QTransform()
+        t.translate(self._plot_center_x(), self.height() * 0.5)
+        t.scale(self.scale, -self.scale)
+        t.translate(-self.pan_x, -self.pan_y)
+        return t
+
+    # ==========================================
+    # データ設定 & キャッシュ構築
+    # ==========================================
+    def set_results(self, coords, tri_idx, element_stress, ux, uy, loads, rf,
+                    node_tags, node_stress, c_m, c_r, chord,
+                    allow_stress=10.0, disp_scale_mode="Auto (15%)",
+                    fix_color=False, show_rf_arrows=True, mat_summary="",
+                    reset_view=True):
+        """解析結果をセットし、描画用 QPainterPath キャッシュを構築"""
+        self.coords = np.asarray(coords, dtype=float)
+        self.tri_idx = np.asarray(tri_idx, dtype=np.int32)
+        self.element_stress = np.asarray(element_stress, dtype=float)
+        self.ux = np.asarray(ux, dtype=float)
+        self.uy = np.asarray(uy, dtype=float)
+        self.loads = loads or {}
+        self.rf = rf or {}
+        self.node_tags = np.asarray(node_tags)
+        self.tag_to_idx = {int(t): i for i, t in enumerate(self.node_tags)}
+        self.node_stress = np.asarray(node_stress, dtype=float)
+        self.c_m = c_m
+        self.c_r = c_r
+        self.chord = float(chord) if chord > 0 else 100.0
+        self.allow_stress = float(allow_stress)
+        self.disp_scale_mode = str(disp_scale_mode)
+        self.fix_color = bool(fix_color)
+        self.show_rf_arrows = bool(show_rf_arrows)
+        self.mat_summary = mat_summary or ""
+        self.has_data = len(self.coords) > 0 and len(self.tri_idx) > 0
+
+        self.max_d = float(np.max(np.hypot(self.ux, self.uy))) if len(self.ux) > 0 else 0.0
+        self.max_s = float(np.max(self.element_stress)) if len(self.element_stress) > 0 else 0.0
+        self.min_sf = self.allow_stress / self.max_s if self.max_s > 0 else float('inf')
+
+        # 元メッシュワイヤーフレームの QPainterPath を構築 (ユニークエッジ重複排除)
+        self._build_orig_mesh_path()
+        self._contour_cache_key = None
+
+        # 表示オプションに基づくコンター・矢印キャッシュ構築
+        self._rebuild_visual_caches()
+
+        if reset_view or not self.user_zoomed:
+            self.fit_to_data()
+        else:
+            self.update()
+
+    def update_display_options(self, disp_scale_mode: str, fix_color: bool,
+                               show_rf_arrows: bool, allow_stress: float):
+        """CalculiX の再計算なしで倍率・カラー・矢印表示を即座に切り替え"""
+        if not self.has_data:
+            return
+        self.disp_scale_mode = str(disp_scale_mode)
+        self.fix_color = bool(fix_color)
+        self.show_rf_arrows = bool(show_rf_arrows)
+        self.allow_stress = float(allow_stress)
+        self.min_sf = self.allow_stress / self.max_s if self.max_s > 0 else float('inf')
+        self._rebuild_visual_caches()
+        self.update()
+
+    def _build_orig_mesh_path(self):
+        """元形状の三角形ワイヤーフレームパスを1回だけ構築"""
+        if not self.has_data:
+            self._orig_mesh_path = None
+            return
+        tri = self.tri_idx
+        e0 = tri[:, [0, 1]]
+        e1 = tri[:, [1, 2]]
+        e2 = tri[:, [2, 0]]
+        edges = np.vstack([e0, e1, e2])
+        edges = np.sort(edges, axis=1)
+        edges = np.unique(edges, axis=0)
+
+        p = QPainterPath()
+        pts = self.coords
+        # 視認性・速度最適化のため、非常に密なメッシュ時は代表メッシュ線を間引くのではなく全ユニーク辺を追加
+        x0 = pts[edges[:, 0], 0]
+        y0 = pts[edges[:, 0], 1]
+        x1 = pts[edges[:, 1], 0]
+        y1 = pts[edges[:, 1], 1]
+        for i in range(len(edges)):
+            p.moveTo(float(x0[i]), float(y0[i]))
+            p.lineTo(float(x1[i]), float(y1[i]))
+        self._orig_mesh_path = p
+
+    def _resolve_disp_scale(self) -> float:
+        mode = self.disp_scale_mode
+        if "1x" in mode:
+            return 1.0
+        elif "2x" in mode:
+            return 2.0
+        elif "5x" in mode:
+            return 5.0
+        elif "10x" in mode:
+            return 10.0
+        elif "20x" in mode:
+            return 20.0
+        elif "50x" in mode:
+            return 50.0
+        else:
+            return (self.chord * 0.15) / self.max_d if self.max_d > 1e-6 else 1.0
+
+    def _rebuild_visual_caches(self):
+        """現在の倍率・カラー設定に合わせてコンター・ベクトルキャッシュを再構築"""
+        if not self.has_data:
+            return
+
+        self.disp_scale_val = self._resolve_disp_scale()
+        if self.fix_color:
+            self.vmax_s = max(self.allow_stress, 1e-3)
+        else:
+            p98 = float(np.percentile(self.element_stress, 98)) if len(self.element_stress) > 0 else 0.0
+            self.vmax_s = max(p98, self.allow_stress * 0.1, 1e-6)
+
+        new_ckey = (round(self.disp_scale_val, 6), round(self.vmax_s, 6))
+        if self._contour_cache_key != new_ckey or self._def_coords is None:
+            def_c = self.coords[:, :2].copy()
+            def_c[:, 0] += self.ux * self.disp_scale_val
+            def_c[:, 1] += self.uy * self.disp_scale_val
+            self._def_coords = def_c
+
+            # コンター色を量子化して QPainterPath を構築
+            n_lut = len(_JET_LUT)
+            norm_s = np.clip(self.element_stress / self.vmax_s, 0.0, 1.0)
+            bin_idx = (norm_s * (n_lut - 1)).astype(np.int32)
+
+            buckets = {}
+            tri = self.tri_idx
+            x = def_c[:, 0]
+            y = def_c[:, 1]
+
+            for b_id in np.unique(bin_idx):
+                idxs = np.where(bin_idx == b_id)[0]
+                path = QPainterPath()
+                for ei in idxs:
+                    i0, i1, i2 = tri[ei, 0], tri[ei, 1], tri[ei, 2]
+                    path.moveTo(float(x[i0]), float(y[i0]))
+                    path.lineTo(float(x[i1]), float(y[i1]))
+                    path.lineTo(float(x[i2]), float(y[i2]))
+                    path.closeSubpath()
+                buckets[int(b_id)] = (_JET_LUT[int(b_id)], path)
+
+            self._contour_buckets = [buckets[k] for k in sorted(buckets.keys())]
+
+            # 空力荷重ベクトルキャッシュ
+            self._aero_arrows_out = []
+            self._aero_arrows_in = []
+            if self.loads:
+                mean_x = float(np.mean(def_c[:, 0]))
+                mean_y = float(np.mean(def_c[:, 1]))
+                drawn_pts = []
+                raw_out = []
+                raw_in = []
+                max_f = 0.0
+
+                for tag, force in self.loads.items():
+                    idx = self.tag_to_idx.get(int(tag))
+                    if idx is None:
+                        continue
+                    mag = math.hypot(force[0], force[1])
+                    if mag <= 1e-4:
+                        continue
+                    cx, cy = float(def_c[idx, 0]), float(def_c[idx, 1])
+                    if any(math.hypot(cx - px, cy - py) < 15.0 for px, py in drawn_pts):
+                        continue
+                    drawn_pts.append((cx, cy))
+                    max_f = max(max_f, mag)
+                    dx_c = cx - mean_x
+                    dy_c = cy - mean_y
+                    if (force[0] * dx_c + force[1] * dy_c) < 0:
+                        raw_in.append((cx, cy, force[0], force[1]))
+                    else:
+                        raw_out.append((cx, cy, force[0], force[1]))
+
+                arrow_scale = (self.chord * 0.14) / max_f if max_f > 1e-9 else 1.0
+                for cx, cy, fx, fy in raw_out:
+                    self._aero_arrows_out.append((cx, cy, cx + fx * arrow_scale, cy + fy * arrow_scale))
+                for cx, cy, fx, fy in raw_in:
+                    # pivot='tip': 矢印先端が (cx, cy) に突き刺さる向き
+                    self._aero_arrows_in.append((cx - fx * arrow_scale, cy - fy * arrow_scale, cx, cy))
+
+            self._contour_cache_key = new_ckey
+
+        def_c = self._def_coords
+
+        # 反力ベクトル / 散点キャッシュ
+        self._rf_arrows = []
+        self._rf_scatter = []
+        self.rf_vmax = 1.0
+        if self.rf:
+            def _inward_shift(cx, cy, shift_dist=3.0):
+                best_c = None
+                min_d = float('inf')
+                for c in (self.c_m, self.c_r):
+                    if c is not None and len(c) >= 2:
+                        d = math.hypot(cx - c[0], cy - c[1])
+                        if d < min_d:
+                            min_d = d
+                            best_c = c
+                if best_c is not None:
+                    dx, dy = best_c[0] - cx, best_c[1] - cy
+                    m = math.hypot(dx, dy)
+                    if m > 1e-6:
+                        return cx + shift_dist * (dx / m), cy + shift_dist * (dy / m)
+                return cx, cy
+
+            if self.show_rf_arrows:
+                drawn_rf = []
+                raw_rf = []
+                max_rf = 0.0
+                for tag, force in self.rf.items():
+                    idx = self.tag_to_idx.get(int(tag))
+                    if idx is None:
+                        continue
+                    mag = math.hypot(force[0], force[1])
+                    if mag <= 1e-4:
+                        continue
+                    cx, cy = float(def_c[idx, 0]), float(def_c[idx, 1])
+                    if any(math.hypot(cx - px, cy - py) < 8.0 for px, py in drawn_rf):
+                        continue
+                    drawn_rf.append((cx, cy))
+                    sx, sy = _inward_shift(cx, cy, 3.0)
+                    max_rf = max(max_rf, mag)
+                    raw_rf.append((sx, sy, force[0], force[1]))
+                rf_scale = (self.chord * 0.12) / max_rf if max_rf > 1e-9 else 1.0
+                for sx, sy, fx, fy in raw_rf:
+                    self._rf_arrows.append((sx, sy, sx + fx * rf_scale, sy + fy * rf_scale))
+            else:
+                for tag, force in self.rf.items():
+                    idx = self.tag_to_idx.get(int(tag))
+                    if idx is None:
+                        continue
+                    mag = math.hypot(force[0], force[1])
+                    if mag <= 1e-4:
+                        continue
+                    cx, cy = float(def_c[idx, 0]), float(def_c[idx, 1])
+                    sx, sy = _inward_shift(cx, cy, 3.0)
+                    self._rf_scatter.append((sx, sy, mag))
+                    self.rf_vmax = max(self.rf_vmax, mag)
+
+        # 許容応力超過節点
+        exceed_idx = np.where(self.node_stress >= self.allow_stress)[0]
+        if len(exceed_idx) > 0:
+            self._exceed_pts = def_c[exceed_idx]
+            self.blink_visible = True
+            if not self._blink_timer.isActive():
+                self._blink_timer.start(500)
+        else:
+            self._exceed_pts = None
+            if self._blink_timer.isActive():
+                self._blink_timer.stop()
+
+        self._cached_pixmap_key = None
+
+    def _on_blink_tick(self):
+        if self._exceed_pts is not None:
+            self.blink_visible = not self.blink_visible
+            self.update()
+
+    def _on_interact_end(self):
+        self._is_interacting = False
+        self.update()
+
+    def stop_timers(self):
+        if self._blink_timer.isActive():
+            self._blink_timer.stop()
+        if self._interact_timer.isActive():
+            self._interact_timer.stop()
+
+    # ==========================================
+    # 視点自動フィット
+    # ==========================================
+    def fit_to_data(self, margin=0.82):
+        if not self.has_data:
+            self.pan_x = 0.0
+            self.pan_y = 0.0
+            self.scale = 1.0
+            self.update()
+            return
+
+        pts_list = [self.coords[:, :2]]
+        if self._def_coords is not None:
+            pts_list.append(self._def_coords)
+        if self._aero_arrows_out:
+            arr = np.array(self._aero_arrows_out)
+            pts_list.append(arr[:, :2])
+            pts_list.append(arr[:, 2:])
+        if self._aero_arrows_in:
+            arr = np.array(self._aero_arrows_in)
+            pts_list.append(arr[:, :2])
+            pts_list.append(arr[:, 2:])
+
+        stacked = np.vstack(pts_list)
+        xmin, ymin = float(np.min(stacked[:, 0])), float(np.min(stacked[:, 1]))
+        xmax, ymax = float(np.max(stacked[:, 0])), float(np.max(stacked[:, 1]))
+
+        range_x = max(xmax - xmin, 1.0)
+        range_y = max(ymax - ymin, 1.0)
+        self.pan_x = (xmin + xmax) * 0.5
+        self.pan_y = (ymin + ymax) * 0.5
+
+        w_avail = max(self.width() - 100, 120)
+        h_avail = max(self.height() - 70, 120)
+        self.scale = max(min((w_avail * margin) / range_x, (h_avail * margin) / range_y), 0.01)
+        self.user_zoomed = False
+        self.update()
+
+    # ==========================================
+    # マウス / キー操作イベント
+    # ==========================================
+    def wheelEvent(self, event):
+        factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
+        new_scale = max(min(self.scale * factor, 150.0), 0.01)
+        mx, my = event.position().x(), event.position().y()
+        wx, wy = self.screen_to_world(mx, my)
+        self.scale = new_scale
+        self.pan_x = wx - (mx - self._plot_center_x()) / self.scale
+        self.pan_y = wy + (my - self.height() * 0.5) / self.scale
+        self.user_zoomed = True
+        self._is_interacting = True
+        self._interact_timer.start(140)
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() in (Qt.LeftButton, Qt.MiddleButton, Qt.RightButton):
+            self.is_panning = True
+            self._is_interacting = True
+            self.last_mouse_pos = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        self.cursor_world_x, self.cursor_world_y = self.screen_to_world(pos.x(), pos.y())
+
+        if self.is_panning and self.last_mouse_pos is not None:
+            dx = pos.x() - self.last_mouse_pos.x()
+            dy = pos.y() - self.last_mouse_pos.y()
+            self.pan_x -= dx / self.scale
+            self.pan_y += dy / self.scale
+            self.last_mouse_pos = pos
+            self.user_zoomed = True
+            self._is_interacting = True
+            self._interact_timer.start(140)
+            self.update()
+        else:
+            # カーソル最寄り節点の変位・応力を高速検索 (ホバーはQPixmap再利用で0.5ms描画)
+            self.hover_info = ""
+            if self.has_data and self._def_coords is not None and len(self._def_coords) > 0:
+                d2 = (self._def_coords[:, 0] - self.cursor_world_x) ** 2 + (self._def_coords[:, 1] - self.cursor_world_y) ** 2
+                nearest = int(np.argmin(d2))
+                thresh = max(12.0 / self.scale, 8.0)
+                if d2[nearest] <= thresh ** 2:
+                    u_mag = float(math.hypot(self.ux[nearest], self.uy[nearest]))
+                    sig = float(self.node_stress[nearest])
+                    self.hover_info = f" | Node Disp: {u_mag:.3f} mm | Von Mises: {sig:.3f} MPa"
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self.is_panning:
+            self.is_panning = False
+            self.last_mouse_pos = None
+            self.setCursor(Qt.ArrowCursor)
+            self._interact_timer.start(100)
+            event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        self.fit_to_data()
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_R:
+            self.fit_to_data()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    # ==========================================
+    # 描画 (paintEvent - オフスクリーンキャッシュ + 動的オーバーレイ)
+    # ==========================================
+    def _ensure_static_pixmap(self, w: int, h: int):
+        key = (w, h, round(self.pan_x, 4), round(self.pan_y, 4), round(self.scale, 6), self._is_interacting)
+        if self._cached_pixmap is not None and self._cached_pixmap_key == key:
+            return
+
+        pix = QPixmap(max(w, 1), max(h, 1))
+        painter = QPainter(pix)
+        aa = not self._is_interacting
+        painter.setRenderHint(QPainter.Antialiasing, aa)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+
+        painter.fillRect(0, 0, w, h, self.bg_color)
+        self._draw_grid(painter, w, h)
+
+        if not self.has_data:
+            painter.setPen(self.subtext_color)
+            painter.setFont(QFont("Sans-serif", 11))
+            painter.drawText(
+                QRectF(0, 0, w, h), Qt.AlignCenter,
+                "Lift Dist CSV を選択し、「Run Analysis」を押して解析を実行してください"
+            )
+            painter.end()
+            self._cached_pixmap = pix
+            self._cached_pixmap_key = key
+            return
+
+        painter.save()
+        painter.setTransform(self._world_transform())
+
+        if self._orig_mesh_path is not None and not self._is_interacting:
+            orig_pen = QPen(QColor(148, 163, 184, 50), 0.6)
+            orig_pen.setCosmetic(True)
+            painter.setPen(orig_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(self._orig_mesh_path)
+
+        for col, path in self._contour_buckets:
+            c = QColor(col.red(), col.green(), col.blue(), 235)
+            p = QPen(c, 0.7)
+            p.setCosmetic(True)
+            painter.setPen(p)
+            painter.setBrush(QBrush(c))
+            painter.drawPath(path)
+
+        painter.restore()
+
+        self._draw_static_vectors(painter)
+        self._draw_static_hud(painter, w, h)
+        painter.end()
+
+        self._cached_pixmap = pix
+        self._cached_pixmap_key = key
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        self._ensure_static_pixmap(w, h)
+
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._cached_pixmap)
+
+        if self.has_data:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.TextAntialiasing, True)
+            # 点滅する超過警告マーカー
+            if self._exceed_pts is not None and self.blink_visible:
+                r = 5.0
+                painter.setPen(QPen(QColor(239, 68, 68), 2.4))
+                for pt in self._exceed_pts:
+                    sx, sy = self.world_to_screen(float(pt[0]), float(pt[1]))
+                    painter.drawLine(QPointF(sx - r, sy - r), QPointF(sx + r, sy + r))
+                    painter.drawLine(QPointF(sx - r, sy + r), QPointF(sx + r, sy - r))
+
+            # リアルタイムカーソル座標・ノードインスペクタ
+            painter.setFont(QFont("Monospace", 8))
+            painter.setPen(self.subtext_color)
+            coord_str = f"X={self.cursor_world_x:.1f}mm, Y={self.cursor_world_y:.1f}mm{self.hover_info}"
+            painter.drawText(14, h - 10, coord_str)
+
+        painter.end()
+
+    def _draw_grid(self, painter: QPainter, w: int, h: int):
+        min_wx, max_wy = self.screen_to_world(0, 0)
+        max_wx, min_wy = self.screen_to_world(w, h)
+        target_world = 85.0 / max(self.scale, 1e-6)
+        exp = math.floor(math.log10(max(target_world, 1e-6)))
+        frac = target_world / (10 ** exp)
+        step = (1.0 if frac < 1.5 else (2.0 if frac < 3.5 else (5.0 if frac < 7.5 else 10.0))) * (10 ** exp)
+
+        painter.setPen(QPen(self.grid_color, 1.0))
+        x = math.floor(min_wx / step) * step
+        while x <= max_wx:
+            sx, _ = self.world_to_screen(x, 0)
+            painter.drawLine(QPointF(sx, 0), QPointF(sx, h))
+            x += step
+
+        y = math.floor(min_wy / step) * step
+        while y <= max_wy:
+            _, sy = self.world_to_screen(0, y)
+            painter.drawLine(QPointF(0, sy), QPointF(w, sy))
+            y += step
+
+        # 原点軸
+        ox, oy = self.world_to_screen(0, 0)
+        painter.setPen(QPen(self.axis_color, 1.0, Qt.DashLine))
+        if 0 <= ox <= w:
+            painter.drawLine(QPointF(ox, 0), QPointF(ox, h))
+        if 0 <= oy <= h:
+            painter.drawLine(QPointF(0, oy), QPointF(w, oy))
+
+    def _draw_arrow_screen(self, painter: QPainter, x1: float, y1: float, x2: float, y2: float,
+                           color: QColor, width: float = 1.6, head_len: float = 7.5):
+        dx = x2 - x1
+        dy = y2 - y1
+        length = math.hypot(dx, dy)
+        if length < 1.5:
+            return
+        ux, uy = dx / length, dy / length
+        painter.setPen(QPen(color, width))
+        painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+        hl = min(head_len, length * 0.55)
+        hw = hl * 0.45
+        bx, by = x2 - ux * hl, y2 - uy * hl
+        px, py = -uy * hw, ux * hw
+        painter.setBrush(QBrush(color))
+        painter.setPen(Qt.NoPen)
+        painter.drawPolygon([
+            QPointF(x2, y2),
+            QPointF(bx + px, by + py),
+            QPointF(bx - px, by - py),
+        ])
+
+    def _draw_static_vectors(self, painter: QPainter):
+        # 空力荷重 (マゼンタ)
+        aero_col = QColor(232, 121, 249, 220)  # fuchsia-400
+        for x1, y1, x2, y2 in self._aero_arrows_out:
+            sx1, sy1 = self.world_to_screen(x1, y1)
+            sx2, sy2 = self.world_to_screen(x2, y2)
+            self._draw_arrow_screen(painter, sx1, sy1, sx2, sy2, aero_col, width=1.5, head_len=7.0)
+
+        for x1, y1, x2, y2 in self._aero_arrows_in:
+            sx1, sy1 = self.world_to_screen(x1, y1)
+            sx2, sy2 = self.world_to_screen(x2, y2)
+            self._draw_arrow_screen(painter, sx1, sy1, sx2, sy2, aero_col, width=1.5, head_len=7.0)
+
+        # スパー反力 (矢印 or Plasma 散点)
+        if self.show_rf_arrows:
+            rf_col = QColor(251, 146, 60, 235)  # orange-400
+            for x1, y1, x2, y2 in self._rf_arrows:
+                sx1, sy1 = self.world_to_screen(x1, y1)
+                sx2, sy2 = self.world_to_screen(x2, y2)
+                self._draw_arrow_screen(painter, sx1, sy1, sx2, sy2, rf_col, width=2.0, head_len=8.5)
+        else:
+            n_p = len(_PLASMA_LUT)
+            for x, y, mag in self._rf_scatter:
+                sx, sy = self.world_to_screen(x, y)
+                t = min(max(mag / max(self.rf_vmax, 1e-6), 0.0), 1.0)
+                col = _PLASMA_LUT[int(t * (n_p - 1))]
+                painter.setPen(QPen(QColor(15, 23, 42), 1.0))
+                painter.setBrush(QBrush(col))
+                painter.drawEllipse(QPointF(sx, sy), 4.5, 4.5)
+
+    def _draw_static_hud(self, painter: QPainter, w: int, h: int):
+        # 1. 上部中央〜左の統計タイトル
+        mat_txt = f" | {self.mat_summary}" if self.mat_summary else ""
+        sf_str = f"{self.min_sf:.2f}" if math.isfinite(self.min_sf) else "inf"
+        line1 = f"Max Disp: {self.max_d:.3f} mm (Scale: {self.disp_scale_val:.2f}x) | Max Stress: {self.max_s:.3f} MPa"
+        line2 = f"Allowable: {self.allow_stress:.1f} MPa (Min SF: {sf_str}){mat_txt}"
+
+        painter.setFont(QFont("Sans-serif", 10, QFont.Bold))
+        painter.setPen(self.text_color)
+        painter.drawText(14, 24, line1)
+        painter.setFont(QFont("Sans-serif", 9))
+        painter.setPen(self.subtext_color)
+        painter.drawText(14, 42, line2)
+
+        # 2. 右側固定カラーバー (Von Mises Stress) - プロット空間を侵食しない
+        bar_w = 16.0
+        bar_h = max(min(h - 140.0, 340.0), 120.0)
+        bar_x = w - 76.0
+        bar_y = (h - bar_h) * 0.5
+
+        grad = QLinearGradient(0, bar_y + bar_h, 0, bar_y)
+        for idx, c in enumerate(_JET_LUT[::4]):
+            stop = idx / max(1, len(_JET_LUT[::4]) - 1)
+            grad.setColorAt(stop, c)
+        grad.setColorAt(1.0, _JET_LUT[-1])
+
+        painter.fillRect(QRectF(bar_x, bar_y, bar_w, bar_h), grad)
+        painter.setPen(QPen(QColor(148, 163, 184, 150), 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(QRectF(bar_x, bar_y, bar_w, bar_h))
+
+        fmt = ".3f" if self.vmax_s < 0.5 else (".1f" if self.vmax_s >= 10.0 else ".2f")
+        painter.setFont(QFont("Monospace", 8))
+        painter.setPen(self.text_color)
+        for k in range(6):
+            frac = k / 5.0
+            val = self.vmax_s * frac
+            ty = bar_y + bar_h * (1.0 - frac)
+            painter.drawLine(QPointF(bar_x + bar_w, ty), QPointF(bar_x + bar_w + 4, ty))
+            painter.drawText(QRectF(bar_x + bar_w + 6, ty - 7, 56, 14), Qt.AlignLeft | Qt.AlignVCenter, f"{val:{fmt}}")
+
+        painter.save()
+        painter.translate(bar_x - 10, bar_y + bar_h * 0.5)
+        painter.rotate(-90)
+        painter.setFont(QFont("Sans-serif", 8, QFont.Bold))
+        painter.setPen(self.subtext_color)
+        painter.drawText(QRectF(-80, -10, 160, 16), Qt.AlignCenter, "Von Mises Stress (MPa)")
+        painter.restore()
+
+        # 3. 左下凡例
+        leg_items = [
+            (QColor(148, 163, 184, 140), "Original Mesh"),
+            (QColor(232, 121, 249), "Aero Load"),
+        ]
+        if self.show_rf_arrows:
+            leg_items.append((QColor(251, 146, 60), "Adhesive RF"))
+        elif self._rf_scatter:
+            leg_items.append((QColor(248, 149, 64), f"RF Stress (max {self.rf_vmax:.1f}N)"))
+        if self._exceed_pts is not None:
+            leg_items.append((QColor(239, 68, 68), "Limit Exceeded!"))
+
+        lx = 14.0
+        ly = h - 38.0
+        painter.setFont(QFont("Sans-serif", 8))
+        for col, lbl in leg_items:
+            painter.fillRect(QRectF(lx, ly, 10, 10), col)
+            painter.setPen(self.subtext_color)
+            painter.drawText(QPointF(lx + 14, ly + 9), lbl)
+            lx += 14 + len(lbl) * 7 + 14
+
+        # 右下操作ヒント
+        painter.setFont(QFont("Sans-serif", 8))
+        painter.setPen(self.subtext_color)
+        hint = "Drag: Pan | Wheel: Zoom | Dbl-click / R: Fit | Hover node for Stress/Disp"
+        painter.drawText(QRectF(w - 500, h - 22, 486, 16), Qt.AlignRight, hint)

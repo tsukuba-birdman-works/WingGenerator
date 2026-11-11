@@ -8,9 +8,6 @@ import os
 import sys
 import threading
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.figure import Figure
 
 from PySide6.QtCore import Qt, QTimer, Signal, QObject
 from PySide6.QtWidgets import (
@@ -21,6 +18,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QFont, QColor
 
 from core.fea_engine import RibFEAEngine
+from ui.fea_cad_widget import FEACanvasWidget
 
 
 class AnalysisWorker(QObject):
@@ -36,10 +34,16 @@ class AnalysisWorker(QObject):
         self.work_dir = work_dir
         self.params = params
 
+    def _safe_emit(self, sig, *args):
+        try:
+            sig.emit(*args)
+        except RuntimeError:
+            pass
+
     def run(self):
         try:
             csv_path = self.params['csv_path']
-            self.status.emit("Loading Lift CSV...")
+            self._safe_emit(self.status, "Loading Lift CSV...")
             self.engine.load_lift_csv(csv_path)
 
             E = self.params['E']
@@ -115,7 +119,7 @@ class AnalysisWorker(QObject):
 
             chord_ref_pts = getattr(self.rib_result, 'final_rib_orig', None)
 
-            self.status.emit("Generating Mesh & INP...")
+            self._safe_emit(self.status, "Generating Mesh & INP...")
             inp_path = self.engine.generate_fea_model(
                 poly, spar_centers, chord, mat_props, thick,
                 stringer_pts_list=stringer_pts_list,
@@ -126,7 +130,7 @@ class AnalysisWorker(QObject):
                 chord_ref_pts=chord_ref_pts
             )
 
-            self.status.emit("Running CalculiX...")
+            self._safe_emit(self.status, "Running CalculiX...")
             import subprocess
             job_name = os.path.splitext(os.path.basename(inp_path))[0]
             res = subprocess.run(["ccx", job_name], cwd=self.work_dir, capture_output=True, text=True)
@@ -139,7 +143,7 @@ class AnalysisWorker(QObject):
             if not os.path.exists(dat_path):
                 raise RuntimeError(f"CalculiX finished but no .dat file was produced.\nLog:\n{res.stdout[-500:]}")
 
-            self.status.emit("Parsing results...")
+            self._safe_emit(self.status, "Parsing results...")
             disp, stress, rf = self.engine.parse_dat_results(dat_path)
             try:
                 loads = self.engine.parse_inp_loads(inp_path)
@@ -152,7 +156,7 @@ class AnalysisWorker(QObject):
             if self.params['str_enabled']:
                 mat_parts.append(f"Str E={self.params['str_E']:g}MPa")
 
-            self.finished.emit({
+            self._safe_emit(self.finished, {
                 'disp': disp,
                 'stress': stress,
                 'rf': rf,
@@ -162,7 +166,7 @@ class AnalysisWorker(QObject):
                 'mat_summary': ", ".join(mat_parts)
             })
         except Exception as e:
-            self.error.emit(str(e))
+            self._safe_emit(self.error, str(e))
 
 
 class PySideFEAWindow(QDialog):
@@ -187,9 +191,6 @@ class PySideFEAWindow(QDialog):
         self.last_rf = None
         self.last_loads = None
         self.last_mat_summary = ""
-        self.blink_scatter = None
-        self.blink_state = False
-        self.blink_timer = None
 
         self._build_ui()
 
@@ -397,6 +398,10 @@ class PySideFEAWindow(QDialog):
         lay_act.addWidget(self.lbl_status)
         lay_act.addStretch()
 
+        btn_fit = QPushButton("Fit View")
+        btn_fit.clicked.connect(lambda: self.canvas.fit_to_data())
+        lay_act.addWidget(btn_fit)
+
         grid.addWidget(h_act, 6, 0, 1, 5)
         root_lay.addWidget(grp_ctrl)
 
@@ -410,10 +415,8 @@ class PySideFEAWindow(QDialog):
         lay_rf.addWidget(self.lbl_rf_rear, 0, 1)
         root_lay.addWidget(self.grp_rf)
 
-        # 3. Matplotlib Canvas
-        self.fig = Figure(figsize=(7, 5), dpi=100)
-        self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasQTAgg(self.fig)
+        # 3. PySide6 ネイティブ QPainter FEA ビューポート
+        self.canvas = FEACanvasWidget()
         root_lay.addWidget(self.canvas, stretch=1)
 
     def _browse_csv(self):
@@ -494,38 +497,20 @@ class PySideFEAWindow(QDialog):
         self.lbl_status.setText("Analysis Complete.")
 
     def _replot(self):
-        if self.last_disp is not None:
+        if self.last_disp is not None and self.canvas.has_data:
             allow_s = self._safe_float(self.txt_allow_stress, 10.0)
-            thick = self._safe_float(self.txt_thick, 5.0)
-            self._plot_results(self.last_disp, self.last_stress, self.last_rf, self.last_loads, allow_s, thick)
+            self.canvas.update_display_options(
+                disp_scale_mode=self.combo_scale.currentText(),
+                fix_color=self.chk_fix_color.isChecked(),
+                show_rf_arrows=self.chk_rf.isChecked(),
+                allow_stress=allow_s
+            )
 
     def _plot_results(self, disp, stress, rf, loads=None, allow_stress=10.0, thick=5.0):
         self.last_disp = disp
         self.last_stress = stress
         self.last_rf = rf
-        self.last_loads = loads
-
-        if self.blink_timer is not None:
-            self.blink_timer.stop()
-            self.blink_timer = None
-
-        if loads is None:
-            loads = {}
-        self.ax.clear()
-
-        if hasattr(self, 'cbar') and self.cbar is not None:
-            try:
-                self.cbar.remove()
-            except Exception:
-                pass
-            self.cbar = None
-
-        if hasattr(self, 'cbar_rf') and self.cbar_rf is not None:
-            try:
-                self.cbar_rf.remove()
-            except Exception:
-                pass
-            self.cbar_rf = None
+        self.last_loads = loads or {}
 
         coords = self.engine.mesh_data['nodeCoords']
         tri_nodes = self.engine.mesh_data['triNodes']
@@ -533,192 +518,65 @@ class PySideFEAWindow(QDialog):
 
         ux = np.zeros(len(coords))
         uy = np.zeros(len(coords))
-        tag_to_idx = {tag: i for i, tag in enumerate(tags)}
+        tag_to_idx = {int(tag): i for i, tag in enumerate(tags)}
 
         for tag, (dx, dy, dz) in disp.items():
-            if tag in tag_to_idx:
-                ux[tag_to_idx[tag]] = dx
-                uy[tag_to_idx[tag]] = dy
+            idx = tag_to_idx.get(int(tag))
+            if idx is not None:
+                ux[idx] = dx
+                uy[idx] = dy
 
-        max_d = np.max(np.hypot(ux, uy)) if len(ux) > 0 else 0.0
         chord = (
             float(np.max(coords[:, 0]) - np.min(coords[:, 0]))
             if len(coords) > 0
             else (self.rib_params.get('chord', 100.0) if isinstance(self.rib_params, dict) else getattr(self.rib_params, 'chord', 100.0))
         )
 
-        scale_text = self.combo_scale.currentText() if hasattr(self, 'combo_scale') else "Auto (15%)"
-        if "1x" in scale_text:
-            scale = 1.0
-        elif "2x" in scale_text:
-            scale = 2.0
-        elif "5x" in scale_text:
-            scale = 5.0
-        elif "10x" in scale_text:
-            scale = 10.0
-        elif "20x" in scale_text:
-            scale = 20.0
-        elif "50x" in scale_text:
-            scale = 50.0
+        # tag -> 0-based index への高速マッピング
+        max_tag = int(np.max(tags)) if len(tags) > 0 else 0
+        if len(tri_nodes) > 0 and max_tag >= int(np.max(tri_nodes)) and int(np.min(tri_nodes)) >= 0:
+            lut = np.zeros(max_tag + 1, dtype=np.int32)
+            for i, t in enumerate(tags):
+                lut[int(t)] = i
+            tri_idx = lut[tri_nodes]
         else:
-            scale = (chord * 0.15) / max_d if max_d > 1e-6 else 1.0
+            tri_idx = np.zeros_like(tri_nodes, dtype=np.int32)
+            for i, row in enumerate(tri_nodes):
+                for j, t in enumerate(row):
+                    tri_idx[i, j] = tag_to_idx.get(int(t), 0)
 
-        def_coords = coords.copy()
-        def_coords[:, 0] += ux * scale
-        def_coords[:, 1] += uy * scale
-
-        tri_idx = np.zeros_like(tri_nodes)
         tri_tags = self.engine.mesh_data['triTags']
-        element_stress = np.zeros(len(tri_nodes))
+        element_stress = np.array([stress.get(int(t), 0.0) for t in tri_tags], dtype=float)
 
-        for i, row in enumerate(tri_nodes):
-            for j, t in enumerate(row):
-                tri_idx[i, j] = tag_to_idx.get(t, 0)
-            element_stress[i] = stress.get(tri_tags[i], 0.0)
-
-        self.ax.triplot(coords[:, 0], coords[:, 1], tri_idx, color='lightgray', alpha=0.3, label='Original')
-
-        max_s = np.max(element_stress) if len(element_stress) > 0 else 0.0
-        min_sf = allow_stress / max_s if max_s > 0 else float('inf')
-
-        if hasattr(self, 'chk_fix_color') and self.chk_fix_color.isChecked():
-            vmax_s = max(allow_stress, 1e-3)
-        else:
-            vmax_s = np.percentile(element_stress, 98) if len(element_stress) > 0 else 0.0
-            vmax_s = max(vmax_s, allow_stress * 0.1)
-
-        tc = self.ax.tripcolor(
-            def_coords[:, 0], def_coords[:, 1], tri_idx,
-            facecolors=element_stress, cmap='jet', alpha=0.9, edgecolors='none',
-            vmax=vmax_s, vmin=0.0
-        )
-        self.cbar = self.fig.colorbar(tc, ax=self.ax, label="Von Mises Stress (MPa)")
-
-        # Load vectors
-        if loads:
-            drawn_pts = []
-            l_x_in, l_y_in, u_in, v_in = [], [], [], []
-            l_x_out, l_y_out, u_out, v_out = [], [], [], []
-
-            mean_x = np.mean(def_coords[:, 0])
-            mean_y = np.mean(def_coords[:, 1])
-
-            for tag, force in loads.items():
-                if tag in tag_to_idx:
-                    idx = tag_to_idx[tag]
-                    if np.hypot(force[0], force[1]) > 1e-4:
-                        cx, cy = def_coords[idx, 0], def_coords[idx, 1]
-                        too_close = False
-                        for (dx, dy) in drawn_pts:
-                            if np.hypot(cx - dx, cy - dy) < 15.0:
-                                too_close = True
-                                break
-
-                        if not too_close:
-                            drawn_pts.append((cx, cy))
-                            dx_c = cx - mean_x
-                            dy_c = cy - mean_y
-                            if (force[0]*dx_c + force[1]*dy_c) < 0:
-                                l_x_in.append(cx)
-                                l_y_in.append(cy)
-                                u_in.append(force[0])
-                                v_in.append(force[1])
-                            else:
-                                l_x_out.append(cx)
-                                l_y_out.append(cy)
-                                u_out.append(force[0])
-                                v_out.append(force[1])
-
-            if len(l_x_out) > 0:
-                self.ax.quiver(l_x_out, l_y_out, u_out, v_out, color='magenta', alpha=0.8, width=0.003, scale=None, label='Aero Suction', pivot='tail')
-            if len(l_x_in) > 0:
-                self.ax.quiver(l_x_in, l_y_in, u_in, v_in, color='magenta', alpha=0.8, width=0.003, scale=None, label='Aero Pressure', pivot='tip')
-
-        # Reaction forces
-        if rf:
-            c_m = getattr(self.rib_result, 'c_m', None)
-            c_r = getattr(self.rib_result, 'c_r', None)
-
-            def get_inward_shift(cx, cy, shift_dist=3.0):
-                best_center = None
-                min_d = float('inf')
-                for c in [c_m, c_r]:
-                    if c is not None and len(c) >= 2:
-                        d = np.hypot(cx - c[0], cy - c[1])
-                        if d < min_d:
-                            min_d = d
-                            best_center = c
-                if best_center is not None:
-                    dx = best_center[0] - cx
-                    dy = best_center[1] - cy
-                    mag = np.hypot(dx, dy)
-                    if mag > 1e-6:
-                        return cx + shift_dist * (dx / mag), cy + shift_dist * (dy / mag)
-                return cx, cy
-
-            if self.chk_rf.isChecked():
-                rf_drawn = []
-                rf_x, rf_y, ru, rv = [], [], [], []
-                for tag, force in rf.items():
-                    if tag in tag_to_idx:
-                        idx = tag_to_idx[tag]
-                        if np.hypot(force[0], force[1]) > 1e-4:
-                            cx, cy = def_coords[idx, 0], def_coords[idx, 1]
-                            too_close = any(np.hypot(cx - dx, cy - dy) < 8.0 for (dx, dy) in rf_drawn)
-                            if not too_close:
-                                rf_drawn.append((cx, cy))
-                                sx, sy = get_inward_shift(cx, cy, shift_dist=3.0)
-                                rf_x.append(sx)
-                                rf_y.append(sy)
-                                ru.append(force[0])
-                                rv.append(force[1])
-                if len(rf_x) > 0:
-                    self.ax.quiver(rf_x, rf_y, ru, rv, color='orange', alpha=0.9, width=0.004, scale=None, label='Adhesive Force')
-            else:
-                rf_x, rf_y, rf_mags = [], [], []
-                for tag, force in rf.items():
-                    if tag in tag_to_idx:
-                        idx = tag_to_idx[tag]
-                        mag = np.hypot(force[0], force[1])
-                        if mag > 1e-4:
-                            cx, cy = def_coords[idx, 0], def_coords[idx, 1]
-                            sx, sy = get_inward_shift(cx, cy, shift_dist=3.0)
-                            rf_x.append(sx)
-                            rf_y.append(sy)
-                            rf_mags.append(mag)
-                if len(rf_x) > 0:
-                    sc = self.ax.scatter(rf_x, rf_y, c=rf_mags, cmap='plasma', s=30, zorder=5, label='Adhesive Stress (Magnitude)')
-                    self.cbar_rf = self.fig.colorbar(sc, ax=self.ax, label='Adhesive Force Magnitude (N)')
-
-        mat_info = f" | {self.last_mat_summary}" if getattr(self, 'last_mat_summary', '') else ""
-        self.ax.set_title(
-            f"Max Disp: {max_d:.3f} mm (Scale: {scale:.2f}x), Max Stress: {max_s:.3f} MPa\n"
-            f"Allowable Limit: {allow_stress:.1f} MPa (Min SF: {min_sf:.2f}){mat_info}"
-        )
-        self.ax.axis('equal')
-
-        node_stress = np.zeros(len(def_coords))
-        node_count = np.zeros(len(def_coords))
-        for i in range(len(tri_idx)):
+        node_stress = np.zeros(len(coords), dtype=float)
+        node_count = np.zeros(len(coords), dtype=float)
+        if len(tri_idx) > 0:
             for j in range(3):
-                idx = tri_idx[i, j]
-                node_stress[idx] += element_stress[i]
-                node_count[idx] += 1
-
+                np.add.at(node_stress, tri_idx[:, j], element_stress)
+                np.add.at(node_count, tri_idx[:, j], 1.0)
         valid = node_count > 0
         node_stress[valid] /= node_count[valid]
 
-        exceed_idx = np.where(node_stress >= allow_stress)[0]
-        self.blink_scatter = None
-        self.blink_state = False
-        if len(exceed_idx) > 0:
-            ex_x = def_coords[exceed_idx, 0]
-            ex_y = def_coords[exceed_idx, 1]
-            self.blink_scatter = self.ax.scatter(ex_x, ex_y, c='red', s=40, marker='X', zorder=10, label='Limit Exceeded!')
-            self.ax.legend(loc='upper right')
-            self._start_blink()
-
-        self.canvas.draw()
+        self.canvas.set_results(
+            coords=coords,
+            tri_idx=tri_idx,
+            element_stress=element_stress,
+            ux=ux,
+            uy=uy,
+            loads=self.last_loads,
+            rf=rf,
+            node_tags=tags,
+            node_stress=node_stress,
+            c_m=getattr(self.rib_result, 'c_m', None),
+            c_r=getattr(self.rib_result, 'c_r', None),
+            chord=chord,
+            allow_stress=allow_stress,
+            disp_scale_mode=self.combo_scale.currentText() if hasattr(self, 'combo_scale') else "Auto (15%)",
+            fix_color=self.chk_fix_color.isChecked() if hasattr(self, 'chk_fix_color') else False,
+            show_rf_arrows=self.chk_rf.isChecked() if hasattr(self, 'chk_rf') else True,
+            mat_summary=getattr(self, 'last_mat_summary', ''),
+            reset_view=True
+        )
         self._update_rf_labels(rf, thick)
 
     def _update_rf_labels(self, rf, thick):
@@ -769,20 +627,7 @@ class PySideFEAWindow(QDialog):
         self.lbl_rf_main.setText(f"Main Spar (Force / Shear): {Fm_mag:.1f} N / {tau_m:.3f} MPa")
         self.lbl_rf_rear.setText(f"Rear Spar (Force / Shear): {Fr_mag:.1f} N / {tau_r:.3f} MPa")
 
-    def _start_blink(self):
-        if self.blink_timer is None:
-            self.blink_timer = QTimer(self)
-            self.blink_timer.timeout.connect(self._toggle_blink)
-            self.blink_timer.start(500)
-
-    def _toggle_blink(self):
-        if self.blink_scatter is not None:
-            self.blink_state = not self.blink_state
-            self.blink_scatter.set_visible(self.blink_state)
-            self.canvas.draw_idle()
-
     def closeEvent(self, event):
-        if self.blink_timer is not None:
-            self.blink_timer.stop()
-            self.blink_timer = None
+        if hasattr(self, 'canvas') and hasattr(self.canvas, 'stop_timers'):
+            self.canvas.stop_timers()
         super().closeEvent(event)
