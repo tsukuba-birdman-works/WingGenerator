@@ -6,6 +6,9 @@ PySide6 (Qt6) による CalculiX FEA 解析ウィンドウ
 
 import os
 import sys
+import atexit
+import shutil
+import tempfile
 import threading
 import numpy as np
 
@@ -223,13 +226,23 @@ class AnalysisWorker(QObject):
 class PySideFEAWindow(QDialog):
     """PySide6版 CalculiX FEA 解析ウィンドウ"""
 
-    def __init__(self, parent, rib_result, rib_params, work_dir=".", rib_context=None):
+    def __init__(self, parent, rib_result, rib_params, work_dir=None, rib_context=None, cleanup_on_close=None):
         super().__init__(parent)
         self.rib_result = rib_result
         self.rib_params = rib_params
         self.rib_context = rib_context or {}
-        self.work_dir = os.path.abspath(work_dir)
+        self._cleaned_up = False
+        self._worker_thread = None
+        if work_dir is None:
+            self._owned_temp_dir = tempfile.mkdtemp(prefix="winggen_fea_")
+            self.work_dir = self._owned_temp_dir
+            self._cleanup_on_close = True if cleanup_on_close is None else bool(cleanup_on_close)
+        else:
+            self._owned_temp_dir = None
+            self.work_dir = os.path.abspath(work_dir)
+            self._cleanup_on_close = False if cleanup_on_close is None else bool(cleanup_on_close)
         self.engine = RibFEAEngine(work_dir=self.work_dir)
+        atexit.register(self._cleanup_temp_files)
 
         rib_label = self.rib_context.get('rib_label')
         title = f"CalculiX FEA Analysis - {rib_label}" if rib_label else "CalculiX FEA Analysis (PySide6)"
@@ -827,8 +840,8 @@ class PySideFEAWindow(QDialog):
         self.worker.error.connect(self._on_worker_error)
         self.worker.finished.connect(self._on_worker_finished)
 
-        self.thread = threading.Thread(target=self.worker.run, daemon=True)
-        self.thread.start()
+        self._worker_thread = threading.Thread(target=self.worker.run, daemon=True)
+        self._worker_thread.start()
 
     def _on_worker_error(self, err_msg):
         self.btn_run.setEnabled(True)
@@ -989,7 +1002,50 @@ class PySideFEAWindow(QDialog):
         self.lbl_rf_main.setText(f"Main Spar (Force / Shear): {Fm_mag:.1f} N / {tau_m:.3f} MPa")
         self.lbl_rf_rear.setText(f"Rear Spar (Force / Shear): {Fr_mag:.1f} N / {tau_r:.3f} MPa")
 
-    def closeEvent(self, event):
+    def _cleanup_temp_files(self):
+        if self._cleaned_up or not getattr(self, '_cleanup_on_close', False):
+            return
+        worker_thread = getattr(self, '_worker_thread', None)
+        if isinstance(worker_thread, threading.Thread) and worker_thread.is_alive():
+            try:
+                worker_thread.join(timeout=2.0)
+            except Exception:
+                pass
+        if getattr(self, '_owned_temp_dir', None):
+            if os.path.isdir(self._owned_temp_dir):
+                shutil.rmtree(self._owned_temp_dir, ignore_errors=True)
+            self._cleaned_up = True
+            try:
+                atexit.unregister(self._cleanup_temp_files)
+            except Exception:
+                pass
+            return
+        if os.path.isdir(self.work_dir):
+            for fname in (
+                "rib_fea.inp", "rib_fea.dat", "rib_fea.frd",
+                "rib_fea.12d", "rib_fea.cvg", "rib_fea.sta", "spooles.out"
+            ):
+                fpath = os.path.join(self.work_dir, fname)
+                if os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+            self._cleaned_up = True
+            try:
+                atexit.unregister(self._cleanup_temp_files)
+            except Exception:
+                pass
+
+    def _stop_and_cleanup(self):
         if hasattr(self, 'canvas') and hasattr(self.canvas, 'stop_timers'):
             self.canvas.stop_timers()
+        self._cleanup_temp_files()
+
+    def done(self, result):
+        self._stop_and_cleanup()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._stop_and_cleanup()
         super().closeEvent(event)

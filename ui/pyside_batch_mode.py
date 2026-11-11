@@ -8,6 +8,8 @@ PySide6 (Qt6) による翼全体リブ一括設計 (Batch Wing Mode)
 import os
 import sys
 import json
+import atexit
+import shutil
 import logging
 import subprocess
 import tempfile
@@ -404,10 +406,34 @@ class PySideBatchWindow(QMainWindow):
         self.active_tab_name = "翼全体"
         self._prev_tab_name = None
         self._last_calc_params = None
+        self._spawned_temp_resources = []
+        atexit.register(self._cleanup_temp_resources)
 
         self._apply_dark_theme()
         self.create_widgets()
         self.calculate_y_positions()
+
+    def _cleanup_temp_resources(self):
+        remaining = []
+        for proc, target_path in getattr(self, '_spawned_temp_resources', []):
+            still_running = (proc is not None and proc.poll() is None)
+            if still_running:
+                remaining.append((proc, target_path))
+                continue
+            if not target_path:
+                continue
+            try:
+                if os.path.isdir(target_path):
+                    shutil.rmtree(target_path, ignore_errors=True)
+                elif os.path.exists(target_path):
+                    os.remove(target_path)
+            except OSError:
+                pass
+        self._spawned_temp_resources = remaining
+
+    def closeEvent(self, event):
+        self._cleanup_temp_resources()
+        super().closeEvent(event)
 
     def _apply_dark_theme(self):
         """アプリケーション全体の統一テーマ (Dark / Light) を適用"""
@@ -2637,8 +2663,11 @@ class PySideBatchWindow(QMainWindow):
             }
 
             from ui.pyside_fea_window import PySideFEAWindow
-            dialog = PySideFEAWindow(self, res, p, work_dir=os.path.abspath("."), rib_context=rib_context)
-            dialog.exec()
+            dialog = PySideFEAWindow(self, res, p, work_dir=None, rib_context=rib_context)
+            try:
+                dialog.exec()
+            finally:
+                dialog._stop_and_cleanup()
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -2846,6 +2875,7 @@ class PySideBatchWindow(QMainWindow):
             poly = res.plank_poly_rot if target == "Plank" else res.te_part_coords
             return poly, res.c_m
 
+        foam_temp_dir = None
         try:
             poly1, c_m1 = get_poly(idx_start)
             poly2, c_m2 = get_poly(idx_end)
@@ -2859,8 +2889,10 @@ class PySideBatchWindow(QMainWindow):
                 poly_root, c_m_root, poly_tip, c_m_tip = poly2, c_m2, poly1, c_m1
                 idx_start, idx_end = idx_end, idx_start
 
-            temp_root = os.path.abspath(f"temp_foam_{target.replace(' ', '')}_Root.dxf")
-            temp_tip = os.path.abspath(f"temp_foam_{target.replace(' ', '')}_Tip.dxf")
+            foam_temp_dir = tempfile.mkdtemp(prefix="winggen_foam_")
+            target_slug = target.replace(' ', '')
+            temp_root = os.path.join(foam_temp_dir, f"temp_foam_{target_slug}_Root.dxf")
+            temp_tip = os.path.join(foam_temp_dir, f"temp_foam_{target_slug}_Tip.dxf")
 
             self.engine.export_single_poly_dxf(temp_root, poly_root, c_m_root)
             self.engine.export_single_poly_dxf(temp_tip, poly_tip, c_m_tip)
@@ -2878,7 +2910,7 @@ class PySideBatchWindow(QMainWindow):
                 poly_center = res_center.te_part_coords
                 c_m_center = res_center.c_m
                 if len(poly_center) > 0:
-                    temp_center = os.path.abspath(f"temp_foam_{target.replace(' ', '')}_Center.dxf")
+                    temp_center = os.path.join(foam_temp_dir, f"temp_foam_{target_slug}_Center.dxf")
                     self.engine.export_single_poly_dxf(temp_center, poly_center, c_m_center)
 
             calc_width = abs(self.y_positions[idx_end] - self.y_positions[idx_start])
@@ -2905,26 +2937,41 @@ class PySideBatchWindow(QMainWindow):
                 'simplify_te': use_simplify_te,
                 'center_file': temp_center,
                 'orig_root_file': temp_root,
-                'orig_tip_file': temp_tip
+                'orig_tip_file': temp_tip,
+                '_cleanup_dir': foam_temp_dir,
             }
 
-            tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8')
-            json.dump(cfg, tmp, ensure_ascii=False)
-            tmp.close()
+            cfg_path = os.path.join(foam_temp_dir, "foam_config.json")
+            with open(cfg_path, 'w', encoding='utf-8') as tmp:
+                json.dump(cfg, tmp, ensure_ascii=False)
 
-            subprocess.Popen([sys.executable, "-m", "ui.pyside_foam_mode", tmp.name])
+            proc = subprocess.Popen([sys.executable, "-m", "ui.pyside_foam_mode", cfg_path])
+            self._spawned_temp_resources.append((proc, foam_temp_dir))
         except Exception as e:
+            if foam_temp_dir and os.path.isdir(foam_temp_dir):
+                shutil.rmtree(foam_temp_dir, ignore_errors=True)
             QMessageBox.critical(self, "Error", f"Failed to launch PySide6 Foam CAM:\n{e}")
 
     def open_weight_window_pyside(self):
         """重量計算ウインドウ (PySide6) を起動"""
+        tmp_path = None
         try:
-            params = self._get_builder_params()
-            tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8')
+            params = dict(self._get_builder_params())
+            params['_temp_cleanup'] = True
+            tmp = tempfile.NamedTemporaryFile(
+                mode='w', prefix='winggen_weight_', suffix='.json', delete=False, encoding='utf-8'
+            )
+            tmp_path = tmp.name
             json.dump(params, tmp, ensure_ascii=False)
             tmp.close()
-            subprocess.Popen([sys.executable, "-m", "ui.pyside_weight_window", tmp.name])
+            proc = subprocess.Popen([sys.executable, "-m", "ui.pyside_weight_window", tmp_path])
+            self._spawned_temp_resources.append((proc, tmp_path))
         except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             QMessageBox.critical(self, "Error", f"Failed to launch PySide6 Weight Window:\n{e}")
 
     def return_to_launcher(self):

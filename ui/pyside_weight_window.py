@@ -8,6 +8,7 @@ import sys
 import os
 import json
 import csv
+import atexit
 from typing import Dict, Any, List
 
 try:
@@ -94,7 +95,7 @@ class PySideWeightWindow(QMainWindow):
         'tape_linear_density': '両面テープ 線密度 (g/m)',
     }
 
-    def __init__(self, engine=None, params=None, parent=None):
+    def __init__(self, engine=None, params=None, parent=None, cleanup_files=None):
         super().__init__(parent)
         self.setWindowTitle("WingGenerator - Weight Calculator (PySide6)")
         self.resize(1320, 850)
@@ -102,11 +103,33 @@ class PySideWeightWindow(QMainWindow):
 
         self.engine = engine if engine is not None else RibGeneratorEngine()
         self.params = params if params is not None else {}
+        self._cleanup_files = list(cleanup_files or [])
+        self._cleaned_up = False
         self.mat_widgets = {}
         self.current_results = []
         self.calc_thread = None
+        atexit.register(self._cleanup_temp_files)
 
         self._setup_ui()
+
+    def _cleanup_temp_files(self):
+        if getattr(self, '_cleaned_up', False):
+            return
+        for fpath in getattr(self, '_cleanup_files', []):
+            if fpath and os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+        self._cleaned_up = True
+        try:
+            atexit.unregister(self._cleanup_temp_files)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self._cleanup_temp_files()
+        super().closeEvent(event)
 
     def _setup_ui(self):
         apply_app_theme(widget=self)
@@ -686,16 +709,19 @@ def main():
         preset_file = 'preset/Ribgenerator.json'
 
     params = {}
+    cleanup_files = []
     if os.path.exists(preset_file):
         with open(preset_file, 'r', encoding='utf-8') as f:
             raw_json = json.load(f)
+        if isinstance(raw_json, dict) and raw_json.pop('_temp_cleanup', False):
+            cleanup_files.append(os.path.abspath(preset_file))
         if isinstance(raw_json, dict) and 'y_positions' in raw_json and 'stringers_data' in raw_json:
             params = raw_json
         else:
             params = load_preset_params(preset_file)
 
     engine = RibGeneratorEngine()
-    window = PySideWeightWindow(engine=engine, params=params)
+    window = PySideWeightWindow(engine=engine, params=params, cleanup_files=cleanup_files)
     window.show()
 
     sys.exit(app.exec())

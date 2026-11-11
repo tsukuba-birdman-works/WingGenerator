@@ -9,6 +9,8 @@ PySide6 (Qt6) によるフォームカッターCAM (Foam Cutter CAM)
 import sys
 import os
 import json
+import atexit
+import shutil
 import numpy as np
 
 try:
@@ -862,13 +864,18 @@ class PySideFoamCutterWindow(QMainWindow):
                  target_type="Plank", target_thickness=0.0, cut_kerf=1.5, wire_dist=1000.0,
                  offset_x=0.0, offset_y=0.0, entry_x=0.0, entry_y=0.0, feedrate=100.0,
                  custom_plank_path=None, simplify_te=None, center_file=None,
-                 orig_root_file=None, orig_tip_file=None, parent=None):
+                 orig_root_file=None, orig_tip_file=None,
+                 cleanup_dir=None, cleanup_files=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("WingGenerator - 4-Axis Foam Cutter CAM (PySide6 CAD)")
         self.resize(1360, 890)
         self.setMinimumSize(1100, 750)
 
         self.engine = FoamCutterEngine()
+        self._cleanup_dir = cleanup_dir
+        self._cleanup_files = list(cleanup_files or [])
+        self._cleaned_up = False
+        atexit.register(self._cleanup_temp_files)
 
         self.target_type = target_type
         self.target_thickness = target_thickness
@@ -1675,6 +1682,28 @@ class PySideFoamCutterWindow(QMainWindow):
             except Exception as e:
                 QMessageBox.critical(self, "保存エラー", f"Gコード保存に失敗しました:\n{e}")
 
+    def _cleanup_temp_files(self):
+        if getattr(self, '_cleaned_up', False):
+            return
+        for fpath in getattr(self, '_cleanup_files', []):
+            if fpath and os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+        cdir = getattr(self, '_cleanup_dir', None)
+        if cdir and os.path.isdir(cdir):
+            shutil.rmtree(cdir, ignore_errors=True)
+        self._cleaned_up = True
+        try:
+            atexit.unregister(self._cleanup_temp_files)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self._cleanup_temp_files()
+        super().closeEvent(event)
+
 
 def main():
     if not PYSIDE6_AVAILABLE:
@@ -1692,6 +1721,12 @@ def main():
         # JSONファイルから設定をロード
         with open(sys.argv[1], 'r', encoding='utf-8') as f:
             data = json.load(f)
+        cleanup_dir = data.pop('_cleanup_dir', None)
+        cleanup_files = list(data.pop('_cleanup_files', None) or [])
+        if cleanup_dir or cleanup_files:
+            cleanup_files.append(os.path.abspath(sys.argv[1]))
+            data['cleanup_dir'] = cleanup_dir
+            data['cleanup_files'] = cleanup_files
         kwargs = data
     elif len(sys.argv) >= 3:
         kwargs['root_file'] = sys.argv[1]
