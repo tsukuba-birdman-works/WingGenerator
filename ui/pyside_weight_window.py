@@ -473,7 +473,9 @@ class PySideWeightWindow(QMainWindow):
         QMessageBox.critical(self, "計算エラー", f"重量計算に失敗しました:\n{err_msg}")
 
     def save_preset(self):
-        path, _ = QFileDialog.getSaveFileName(self, "プリセットを保存", "", "JSON Files (*.json)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "プリセットを保存", "weight_preset.json", "JSON Files (*.json);;All Files (*)"
+        )
         if not path:
             return
         if not path.endswith('.json'):

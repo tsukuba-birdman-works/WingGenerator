@@ -11,6 +11,7 @@ import os
 import json
 import atexit
 import shutil
+import tempfile
 import numpy as np
 
 try:
@@ -1671,7 +1672,25 @@ class PySideFoamCutterWindow(QMainWindow):
             two_axis=self.chk_simplify_te.isChecked()
         )
 
-        save_path, _ = QFileDialog.getSaveFileName(self, "Gコードを保存", "", "G-Code Files (*.nc *.gcode)")
+        target_slug = str(getattr(self, 'target_type', 'Plank')).replace(' ', '')
+        wing_side = "Left" if self.rb_left.isChecked() else "Right"
+        default_name = f"foam_{target_slug}_{wing_side}.nc"
+        src_file = self.txt_root.text().strip()
+        src_dir = os.path.dirname(os.path.abspath(src_file)) if src_file and os.path.exists(src_file) else ""
+        try:
+            in_temp = bool(src_dir) and os.path.commonpath([src_dir, os.path.abspath(tempfile.gettempdir())]) == os.path.abspath(tempfile.gettempdir())
+        except ValueError:
+            in_temp = False
+        if not src_dir or in_temp:
+            src_dir = os.getcwd()
+        default_path = os.path.join(src_dir, default_name)
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Gコードを保存",
+            default_path,
+            "G-Code Files (*.nc *.gcode);;All Files (*)",
+        )
         if save_path:
             if not os.path.splitext(save_path)[1]:
                 save_path += ".nc"

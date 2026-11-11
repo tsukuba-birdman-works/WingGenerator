@@ -481,8 +481,10 @@ class PySideBatchWindow(QMainWindow):
 
     def save_config(self, filepath=None, show_dialog=True):
         if not filepath:
+            wname = str(getattr(self, 'wing_name', PyVar('')).get()).strip().replace('/', '_').replace('\\', '_')
+            default_cfg = f"{wname}_config.json" if wname else "wing_config.json"
             filepath, _ = QFileDialog.getSaveFileName(
-                self, "Save Batch Config", "", "JSON Files (*.json)"
+                self, "Save Batch Config", default_cfg, "JSON Files (*.json);;All Files (*)"
             )
         if not filepath:
             return
@@ -661,7 +663,9 @@ class PySideBatchWindow(QMainWindow):
         }
 
     def save_tool_config(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save Tool Config", "", "JSON Files (*.json)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Tool Config", "tool_config.json", "JSON Files (*.json);;All Files (*)"
+        )
         if not path:
             return
         if not os.path.splitext(path)[1]:
@@ -2703,8 +2707,10 @@ class PySideBatchWindow(QMainWindow):
             QMessageBox.critical(self, "Error", "No rib positions generated. Check span and interval.")
             return
 
+        wname = str(getattr(self, 'wing_name', PyVar('')).get()).strip().replace('/', '_').replace('\\', '_')
+        default_model = f"{wname}_wing.glb" if wname else "wing_model.glb"
         filepath, _ = QFileDialog.getSaveFileName(
-            self, "Save 3D Model", "", "glTF Binary (*.glb);;Wavefront OBJ (*.obj)"
+            self, "Save 3D Model", default_model, "glTF Binary (*.glb);;Wavefront OBJ (*.obj);;All Files (*)"
         )
         if not filepath:
             return
