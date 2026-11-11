@@ -146,9 +146,11 @@ class PySideWeightWindow(QMainWindow):
         gb_spar = QGroupBox("主桁 (Main Spar)")
         fl_spar = QFormLayout(gb_spar)
         cb_mode = QComboBox()
-        cb_mode.addItems(['固定重量', '計算'])
-        cb_mode.setCurrentText(DEFAULT_MATERIAL_PROPS.get('main_spar_mode', '固定重量'))
-        cb_mode.currentTextChanged.connect(self._on_spar_mode_changed)
+        cb_mode.addItem('固定重量', 'weight')
+        cb_mode.addItem('計算', 'linear_density')
+        def_mode = str(DEFAULT_MATERIAL_PROPS.get('main_spar_mode', 'weight'))
+        cb_mode.setCurrentIndex(1 if def_mode in ('linear_density', '計算') else 0)
+        cb_mode.currentIndexChanged.connect(lambda _=0: self._on_spar_mode_changed())
         self.mat_widgets['main_spar_mode'] = cb_mode
         fl_spar.addRow(self.MATERIAL_LABELS['main_spar_mode'], cb_mode)
 
@@ -313,7 +315,7 @@ class PySideWeightWindow(QMainWindow):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 7)
 
-        self._on_spar_mode_changed(cb_mode.currentText())
+        self._on_spar_mode_changed()
 
     def _add_spin(self, layout: QFormLayout, key: str, min_val: float, max_val: float, decimals: int, step: float):
         sb = QDoubleSpinBox()
@@ -324,8 +326,12 @@ class PySideWeightWindow(QMainWindow):
         layout.addRow(self.MATERIAL_LABELS.get(key, key), sb)
         self.mat_widgets[key] = sb
 
-    def _on_spar_mode_changed(self, mode: str):
-        is_fixed = (mode == '固定重量')
+    def _on_spar_mode_changed(self, mode: str = ""):
+        cb = self.mat_widgets.get('main_spar_mode')
+        if isinstance(cb, QComboBox) and cb.currentData() is not None:
+            is_fixed = (cb.currentData() == 'weight')
+        else:
+            is_fixed = (mode in ('固定重量', 'weight'))
         if 'main_spar_weight_g' in self.mat_widgets:
             self.mat_widgets['main_spar_weight_g'].setEnabled(is_fixed)
         if 'main_spar_linear_density' in self.mat_widgets:
@@ -335,7 +341,8 @@ class PySideWeightWindow(QMainWindow):
         props = {}
         for key, w in self.mat_widgets.items():
             if isinstance(w, QComboBox):
-                props[key] = w.currentText()
+                data = w.currentData()
+                props[key] = data if data is not None else w.currentText()
             elif isinstance(w, QDoubleSpinBox):
                 props[key] = w.value()
             elif isinstance(w, QLineEdit):
@@ -467,11 +474,21 @@ class PySideWeightWindow(QMainWindow):
                 if k in self.mat_widgets:
                     w = self.mat_widgets[k]
                     if isinstance(w, QComboBox):
-                        w.setCurrentText(str(val))
+                        s_val = str(val)
+                        idx_data = w.findData(s_val)
+                        if idx_data >= 0:
+                            w.setCurrentIndex(idx_data)
+                        elif s_val in ('linear_density', '計算'):
+                            w.setCurrentIndex(1)
+                        elif s_val in ('weight', '固定重量'):
+                            w.setCurrentIndex(0)
+                        else:
+                            w.setCurrentText(s_val)
                     elif isinstance(w, QDoubleSpinBox):
                         w.setValue(float(val))
                     elif isinstance(w, QLineEdit):
                         w.setText(str(val))
+            self._on_spar_mode_changed()
             QMessageBox.information(self, "読込完了", f"プリセットを読み込みました:\n{path}")
         except Exception as e:
             QMessageBox.critical(self, "読込エラー", f"読込に失敗しました:\n{e}")
@@ -668,7 +685,14 @@ def main():
     if not os.path.exists(preset_file):
         preset_file = 'preset/Ribgenerator.json'
 
-    params = load_preset_params(preset_file) if os.path.exists(preset_file) else {}
+    params = {}
+    if os.path.exists(preset_file):
+        with open(preset_file, 'r', encoding='utf-8') as f:
+            raw_json = json.load(f)
+        if isinstance(raw_json, dict) and 'y_positions' in raw_json and 'stringers_data' in raw_json:
+            params = raw_json
+        else:
+            params = load_preset_params(preset_file)
 
     engine = RibGeneratorEngine()
     window = PySideWeightWindow(engine=engine, params=params)

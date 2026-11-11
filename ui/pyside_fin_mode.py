@@ -422,11 +422,11 @@ class PySideWingtipFinWindow(QMainWindow):
         self.engine = WingtipFinEngine()
 
         self.colors_dict = {
-            "Styrofoam (Blue)": [56, 189, 248, 255],
-            "Carbon Fiber (Black)": [148, 163, 184, 255],
-            "Glossy White": [248, 250, 252, 255],
-            "Aerodynamic Yellow": [250, 204, 21, 255],
-            "Racing Red": [239, 68, 68, 255],
+            "Styrofoam (Blue)": [135, 206, 235, 255],
+            "Carbon (Black)": [30, 30, 30, 255],
+            "Glossy White": [245, 245, 245, 255],
+            "Bright Yellow": [250, 210, 0, 255],
+            "Racing Red": [220, 20, 60, 255],
             "Emerald Green": [16, 185, 129, 255]
         }
 
@@ -958,6 +958,7 @@ class PySideWingtipFinWindow(QMainWindow):
 
         try:
             params = self.get_ui_params()
+            params['color_name'] = self.cb_color.currentText()
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(params, f, indent=2, ensure_ascii=False)
             QMessageBox.information(self, "Save Successful", f"Saved configuration to:\n{path}")
@@ -973,15 +974,31 @@ class PySideWingtipFinWindow(QMainWindow):
 
         try:
             with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+                raw_data = json.load(f)
 
-            if 'airfoil_path' in data: self.txt_airfoil.setText(data['airfoil_path'])
+            # Support both flat PySide JSON and structured Tkinter ConfigHelper JSON
+            data = {}
+            if any(isinstance(v, dict) for v in raw_data.values()):
+                for top_k, top_v in raw_data.items():
+                    if isinstance(top_v, dict):
+                        for mid_k, mid_v in top_v.items():
+                            if isinstance(mid_v, dict):
+                                data.update(mid_v)
+                            else:
+                                data[mid_k] = mid_v
+                    else:
+                        data[top_k] = top_v
+            else:
+                data = raw_data.get("variables", raw_data) if isinstance(raw_data.get("variables"), dict) else raw_data
+
+            if 'airfoil_path' in data: self.txt_airfoil.setText(str(data['airfoil_path']))
             if 'span' in data: self.sb_span.setValue(float(data['span']))
             if 'chord_root' in data: self.sb_chord_root.setValue(float(data['chord_root']))
             if 'sweep_angle' in data: self.sb_sweep.setValue(float(data['sweep_angle']))
             if 'taper_ratio' in data: self.sb_taper.setValue(float(data['taper_ratio']))
-            if 'y_slices' in data: self.sb_slices.setValue(int(data['y_slices']))
-            if 'style' in data: self.cb_style.setCurrentText(data['style'])
+            if 'y_slices' in data: self.sb_slices.setValue(int(float(data['y_slices'])))
+            if 'wing_side' in data: self.cb_side.setCurrentText(str(data['wing_side']))
+            if 'style' in data: self.cb_style.setCurrentText(str(data['style']))
             if 'hoerner_power' in data: self.sb_horner_pwr.setValue(float(data['hoerner_power']))
             if 'curve_power' in data: self.sb_curve_pwr.setValue(float(data['curve_power']))
             if 'cant_angle' in data: self.sb_cant.setValue(float(data['cant_angle']))
@@ -994,7 +1011,23 @@ class PySideWingtipFinWindow(QMainWindow):
             if 'main_span' in data: self.sb_main_span.setValue(float(data['main_span']))
             if 'main_chord_root' in data: self.sb_main_chord.setValue(float(data['main_chord_root']))
             if 'main_sweep' in data: self.sb_main_sweep.setValue(float(data['main_sweep']))
-            if 'main_airfoil_path' in data: self.txt_main_airfoil.setText(data['main_airfoil_path'])
+            if 'main_airfoil_path' in data: self.txt_main_airfoil.setText(str(data['main_airfoil_path']))
+            if 'main_spar_pct_root' in data: self.sb_main_spar_r.setValue(float(data['main_spar_pct_root']))
+            if 'main_spar_pct_tip' in data: self.sb_main_spar_t.setValue(float(data['main_spar_pct_tip']))
+
+            color_aliases = {
+                "Carbon Fiber (Black)": "Carbon (Black)",
+                "Aerodynamic Yellow": "Bright Yellow",
+            }
+            if 'color_name' in data:
+                cname = color_aliases.get(str(data['color_name']), str(data['color_name']))
+                if cname in self.colors_dict:
+                    self.cb_color.setCurrentText(cname)
+            elif 'color_rgba' in data and isinstance(data['color_rgba'], list):
+                for cname, rgba in self.colors_dict.items():
+                    if rgba == data['color_rgba']:
+                        self.cb_color.setCurrentText(cname)
+                        break
 
             self.update_preview()
             QMessageBox.information(self, "Load Successful", "Configuration loaded successfully.")

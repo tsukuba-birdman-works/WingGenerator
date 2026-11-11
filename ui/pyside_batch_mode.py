@@ -39,7 +39,6 @@ from core.engine import RibGeneratorEngine, RibParameters, RibGenerationResult
 from core.export_3d import Wing3DBuilder
 from core.export_dxf import WingDXFExporter
 from core.cam_engine import SpindleCAMEngine
-from utils.config import ConfigHelper
 from ui.param_spec import BATCH_PARAMS
 
 
@@ -75,11 +74,16 @@ class PyVar(QObject):
             widget.toggled.connect(self._on_widget_changed)
         elif isinstance(widget, QComboBox):
             if self._value is not None:
-                idx = widget.findText(str(self._value))
+                val_str = str(self._value)
+                idx = widget.findText(val_str)
+                if idx < 0 and val_str != "":
+                    # Keep preset/legacy option selectable instead of silently falling back to index 0
+                    widget.addItem(val_str)
+                    idx = widget.findText(val_str)
                 if idx >= 0:
                     widget.setCurrentIndex(idx)
-                else:
-                    widget.setEditText(str(self._value))
+                elif widget.isEditable():
+                    widget.setEditText(val_str)
             widget.currentTextChanged.connect(self._on_widget_changed)
 
     def _on_widget_changed(self, *args):
@@ -96,16 +100,32 @@ class PyVar(QObject):
     def get(self):
         if self._widget is not None:
             if isinstance(self._widget, QLineEdit):
-                return self._widget.text()
+                text = self._widget.text()
+                if self._type is int:
+                    try:
+                        return int(text)
+                    except (ValueError, TypeError):
+                        return text
+                return text
             elif isinstance(self._widget, QCheckBox):
                 return self._widget.isChecked()
             elif isinstance(self._widget, QComboBox):
                 return self._widget.currentText()
         if self._type == bool:
             return self._value in [True, "True", "true", 1, "1"] if isinstance(self._value, (str, int, bool)) else bool(self._value)
+        if self._type is int and not isinstance(self._value, int):
+            try:
+                return int(self._value)
+            except (ValueError, TypeError):
+                return self._value
         return self._value if self._value is not None else ""
 
     def set(self, val):
+        if self._type is int and val is not None:
+            try:
+                val = int(val)
+            except (ValueError, TypeError):
+                pass
         self._value = val
         if self._widget is not None:
             self._is_internal_update = True
@@ -116,11 +136,15 @@ class PyVar(QObject):
                     b_val = val in [True, "True", "true", 1, "1"] if isinstance(val, (str, int, bool)) else bool(val)
                     self._widget.setChecked(b_val)
                 elif isinstance(self._widget, QComboBox):
-                    idx = self._widget.findText(str(val))
+                    val_str = str(val) if val is not None else ""
+                    idx = self._widget.findText(val_str)
+                    if idx < 0 and val_str != "":
+                        self._widget.addItem(val_str)
+                        idx = self._widget.findText(val_str)
                     if idx >= 0:
                         self._widget.setCurrentIndex(idx)
-                    else:
-                        self._widget.setEditText(str(val))
+                    elif self._widget.isEditable():
+                        self._widget.setEditText(val_str)
             finally:
                 self._is_internal_update = False
         self._notify()
@@ -1280,16 +1304,11 @@ class PySideBatchWindow(QMainWindow):
 
         parent_container.layout().insertWidget(0, grp_foam)
 
-        btn_foam_py = QPushButton("Foam CAMを開く (PySide6)")
+        btn_foam_py = QPushButton("Foam CAMを開く")
         set_button_cta(btn_foam_py, "green")
         btn_foam_py.setStyleSheet("padding: 7px;")
         btn_foam_py.clicked.connect(self.open_in_foam_cam_pyside)
         parent_container.layout().insertWidget(1, btn_foam_py)
-
-        btn_foam_tk = QPushButton("Foam CAMを開く (Tkinter旧版)")
-        set_widget_role(btn_foam_tk, "muted")
-        btn_foam_tk.clicked.connect(self.open_in_foam_cam)
-        parent_container.layout().insertWidget(2, btn_foam_tk)
 
     def _build_dxf_tab_custom(self, parent_container):
         self.create_dxf_selection_ui(parent_container)
@@ -1311,19 +1330,12 @@ class PySideBatchWindow(QMainWindow):
             parent_container.layout().count() - 1, btn_obj
         )
 
-        btn_w_py = QPushButton("Export Weight Report (PySide6)")
+        btn_w_py = QPushButton("Export Weight Report")
         set_button_cta(btn_w_py, "amber")
         btn_w_py.setStyleSheet("padding: 7px;")
         btn_w_py.clicked.connect(self.open_weight_window_pyside)
         parent_container.layout().insertWidget(
             parent_container.layout().count() - 1, btn_w_py
-        )
-
-        btn_w_tk = QPushButton("Export Weight Report (Tkinter旧版)")
-        set_widget_role(btn_w_tk, "muted")
-        btn_w_tk.clicked.connect(self.open_weight_window)
-        parent_container.layout().insertWidget(
-            parent_container.layout().count() - 1, btn_w_tk
         )
 
     # --- DXF & CNC 選択リスト UI ---
@@ -2904,27 +2916,8 @@ class PySideBatchWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to launch PySide6 Foam CAM:\n{e}")
 
-    def open_in_foam_cam(self):
-        """Tkinter旧版 Foam CAM を起動 (別プロセス)"""
-        idx_start = self.combo_foam_start.currentIndex()
-        idx_end = self.combo_foam_end.currentIndex()
-        if idx_start < 0 or idx_end < 0:
-            QMessageBox.critical(self, "Error", "Please select valid start and end ribs.")
-            return
-
-        cmd = [sys.executable, "-c", f"""
-import tkinter as tk
-from ui.batch_mode import RibGeneratorGUI_Batch
-root = tk.Tk()
-app = RibGeneratorGUI_Batch(root)
-app.combo_foam_start.current({idx_start})
-app.combo_foam_end.current({idx_end})
-app.open_in_foam_cam()
-"""]
-        subprocess.Popen(cmd)
-
     def open_weight_window_pyside(self):
-        """PySide6版の重量計算ウインドウを起動"""
+        """重量計算ウインドウ (PySide6) を起動"""
         try:
             params = self._get_builder_params()
             tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8')
@@ -2933,26 +2926,6 @@ app.open_in_foam_cam()
             subprocess.Popen([sys.executable, "-m", "ui.pyside_weight_window", tmp.name])
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to launch PySide6 Weight Window:\n{e}")
-
-    def open_weight_window(self):
-        """Tkinter版の重量計算ウインドウを起動"""
-        try:
-            params = self._get_builder_params()
-            tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False, encoding='utf-8')
-            json.dump(params, tmp, ensure_ascii=False)
-            tmp.close()
-            cmd = [sys.executable, "-c", f"""
-import tkinter as tk, json
-from ui.weight_window import WeightWindow
-from core.engine import RibGeneratorEngine
-root = tk.Tk()
-with open('{tmp.name}') as f: params = json.load(f)
-WeightWindow(root, RibGeneratorEngine(), params)
-root.mainloop()
-"""]
-            subprocess.Popen(cmd)
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to launch Tkinter Weight Window:\n{e}")
 
     def return_to_launcher(self):
         self.close()

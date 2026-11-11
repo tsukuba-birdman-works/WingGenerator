@@ -1107,7 +1107,7 @@ class PySideFoamCutterWindow(QMainWindow):
         fl_mach.addRow("", self.chk_custom_plank)
 
         self.chk_simplify_te = QCheckBox("Simplify TE (2-DOF) / 後縁材簡略化")
-        init_sim = True if is_te else (False if self.init_simplify_te is None else self.init_simplify_te)
+        init_sim = (True if self.init_simplify_te is None else bool(self.init_simplify_te)) if is_te else False
         self.chk_simplify_te.setChecked(init_sim)
         if is_plank:
             self.chk_simplify_te.setEnabled(False)
