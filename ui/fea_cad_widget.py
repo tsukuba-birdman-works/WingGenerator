@@ -124,6 +124,8 @@ class FEACanvasWidget(QWidget):
         # 描画キャッシュ (ワールド座標系 QPainterPath)
         self._orig_mesh_path = None
         self._contour_buckets = []   # [(QColor, QPainterPath), ...]
+        self._rib_cap_path = None
+        self.rib_cap_pairs = []
         self._def_coords = None
         self._aero_arrows_out = []   # [(x1, y1, x2, y2), ...]
         self._aero_arrows_in = []    # [(x1, y1, x2, y2), ...] (pivot='tip')
@@ -176,7 +178,7 @@ class FEACanvasWidget(QWidget):
                     node_tags, node_stress, c_m, c_r, chord,
                     allow_stress=10.0, disp_scale_mode="Auto (15%)",
                     fix_color=False, show_rf_arrows=True, mat_summary="",
-                    reset_view=True):
+                    rib_cap_pairs=None, reset_view=True):
         """解析結果をセットし、描画用 QPainterPath キャッシュを構築"""
         self.coords = np.asarray(coords, dtype=float)
         self.tri_idx = np.asarray(tri_idx, dtype=np.int32)
@@ -185,6 +187,7 @@ class FEACanvasWidget(QWidget):
         self.uy = np.asarray(uy, dtype=float)
         self.loads = loads or {}
         self.rf = rf or {}
+        self.rib_cap_pairs = list(rib_cap_pairs) if rib_cap_pairs else []
         self.node_tags = np.asarray(node_tags)
         self.tag_to_idx = {int(t): i for i, t in enumerate(self.node_tags)}
         self.node_stress = np.asarray(node_stress, dtype=float)
@@ -310,6 +313,18 @@ class FEACanvasWidget(QWidget):
                 buckets[int(b_id)] = (_JET_LUT[int(b_id)], path)
 
             self._contour_buckets = [buckets[k] for k in sorted(buckets.keys())]
+
+            if self.rib_cap_pairs:
+                cap_p = QPainterPath()
+                for u_tag, v_tag in self.rib_cap_pairs:
+                    iu = self.tag_to_idx.get(int(u_tag))
+                    iv = self.tag_to_idx.get(int(v_tag))
+                    if iu is not None and iv is not None:
+                        cap_p.moveTo(float(x[iu]), float(y[iu]))
+                        cap_p.lineTo(float(x[iv]), float(y[iv]))
+                self._rib_cap_path = cap_p
+            else:
+                self._rib_cap_path = None
 
             # 空力荷重ベクトルキャッシュ
             self._aero_arrows_out = []
@@ -591,6 +606,13 @@ class FEACanvasWidget(QWidget):
             painter.setBrush(QBrush(c))
             painter.drawPath(path)
 
+        if self._rib_cap_path is not None:
+            rc_pen = QPen(QColor(52, 211, 153, 240), 2.8)
+            rc_pen.setCosmetic(True)
+            painter.setPen(rc_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(self._rib_cap_path)
+
         painter.restore()
 
         self._draw_static_vectors(painter)
@@ -769,6 +791,8 @@ class FEACanvasWidget(QWidget):
             leg_items.append((QColor(248, 149, 64), f"RF Stress (max {self.rf_vmax:.1f}N)"))
         if self._exceed_pts is not None:
             leg_items.append((QColor(239, 68, 68), "Limit Exceeded!"))
+        if self.rib_cap_pairs:
+            leg_items.append((QColor(52, 211, 153), "Rib Cap"))
 
         lx = 14.0
         ly = h - 38.0

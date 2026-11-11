@@ -2592,6 +2592,10 @@ class PySideBatchWindow(QMainWindow):
             except Exception:
                 pass
 
+            rc_tuple = getattr(res, 'rc_cap_pts_list', None)
+            has_rc_geom = bool(
+                isinstance(rc_tuple, (tuple, list)) and any(len(g) > 0 for g in rc_tuple if g is not None)
+            )
             rib_context = {
                 'rib_label': rib_label,
                 'idx': idx,
@@ -2608,8 +2612,16 @@ class PySideBatchWindow(QMainWindow):
                 'mat_rib': p.get('mat_carbon_ribs' if is_carbon else 'mat_ribs', 'Styrofoam (Blue)'),
                 'mat_plank': p.get('mat_plank', 'Styrofoam (Blue)'),
                 'mat_stringer': p.get('mat_stringers', 'Wood (Brown)'),
+                'mat_rib_caps': p.get('mat_rib_caps', 'Carbon (Gloss)'),
                 'plank_active': bool(p.get('export_plank', True) and res.plank_poly_rot is not None and len(res.plank_poly_rot) >= 3),
                 'stringer_active': bool(p.get('export_stringers', True) and res.stringer_pts_list and len(res.stringer_pts_list) > 0),
+                'rc_active': bool((p.get('rc1_act', False) or p.get('rc2_act', False)) and has_rc_geom),
+                'rc1_act': bool(p.get('rc1_act', False)),
+                'rc1_thick': float(p.get('rc1_thick', 0.2)),
+                'rc1_width': float(p.get('rc1_width', 6.0)),
+                'rc2_act': bool(p.get('rc2_act', False)),
+                'rc2_thick': float(p.get('rc2_thick', 0.2)),
+                'rc2_width': float(p.get('rc2_width', 6.0)),
             }
 
             from ui.pyside_fea_window import PySideFEAWindow

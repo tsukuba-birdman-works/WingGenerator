@@ -272,8 +272,95 @@ class RibFEAEngine:
 
         return self.mesh_data
 
-    def generate_fea_model(self, polygon: Polygon, spar_centers: list, chord: float, material_props: dict, thickness: float, mesh_size=2.0, stringer_pts_list=None, stringer_params=None, plank_poly=None, plank_params=None, spar_hole_polygons=None, chord_ref_pts=None):
+    @staticmethod
+    def _match_rib_cap_edges(tri_nodes, outer_set, node_tags, node_coords, cap_polys):
+        """Return unique outer boundary edges aligned with the given rib cap polygons."""
+        from collections import Counter
+
+        if tri_nodes is None or len(tri_nodes) == 0 or not outer_set or not cap_polys:
+            return []
+
+        edge_counts = Counter()
+        for tri in tri_nodes:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                edge_counts[(min(u, v), max(u, v))] += 1
+
+        tag_to_xy = {
+            int(t): np.asarray(c[:2], dtype=float)
+            for t, c in zip(node_tags, node_coords)
+        }
+        bnd_edges = [
+            (u, v) for (u, v), cnt in edge_counts.items()
+            if cnt == 1 and u in outer_set and v in outer_set and u in tag_to_xy and v in tag_to_xy
+        ]
+        if not bnd_edges:
+            return []
+
+        prepared = []
+        for pts in cap_polys:
+            if pts is None or len(pts) < 3:
+                continue
+            try:
+                poly = Polygon(pts).buffer(0)
+            except Exception:
+                continue
+            if poly.is_empty:
+                continue
+            polys = list(poly.geoms) if getattr(poly, 'geom_type', '') == 'MultiPolygon' else [poly]
+            for pg in polys:
+                ext = np.asarray(pg.exterior.coords, dtype=float)
+                if len(ext) < 3:
+                    continue
+                segs = []
+                for i in range(len(ext) - 1):
+                    d = ext[i + 1] - ext[i]
+                    sl = float(np.hypot(d[0], d[1]))
+                    if sl >= 0.4:
+                        segs.append((ext[i], ext[i + 1], d / sl))
+                if segs:
+                    prepared.append((pg.buffer(0.55), segs))
+
+        if not prepared:
+            return []
+
+        matched = []
+        for u, v in bnd_edges:
+            pu = tag_to_xy[u]
+            pv = tag_to_xy[v]
+            d_e = pv - pu
+            len_e = float(np.hypot(d_e[0], d_e[1]))
+            if len_e <= 1e-6:
+                continue
+            u_e = d_e / len_e
+            pm = 0.5 * (pu + pv)
+            pt_u, pt_v, pt_m = Point(pu[0], pu[1]), Point(pv[0], pv[1]), Point(pm[0], pm[1])
+
+            for buf, segs in prepared:
+                if not (buf.covers(pt_u) and buf.covers(pt_v) and buf.covers(pt_m)):
+                    continue
+                # Find nearest tangent segment of cap polygon to prevent grabbing vertical cut-wall edges
+                best_d2 = float('inf')
+                best_tan = None
+                for a_p, b_p, t_vec in segs:
+                    ab = b_p - a_p
+                    ab2 = float(np.dot(ab, ab))
+                    t_proj = float(np.clip(np.dot(pm - a_p, ab) / max(ab2, 1e-12), 0.0, 1.0))
+                    proj = a_p + t_proj * ab
+                    d2 = float(np.dot(pm - proj, pm - proj))
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_tan = t_vec
+                if best_tan is not None and abs(float(np.dot(u_e, best_tan))) >= 0.7:
+                    matched.append((u, v))
+                    break
+
+        return matched
+
+    def generate_fea_model(self, polygon: Polygon, spar_centers: list, chord: float, material_props: dict, thickness: float, mesh_size=2.0, stringer_pts_list=None, stringer_params=None, plank_poly=None, plank_params=None, spar_hole_polygons=None, chord_ref_pts=None, rib_cap_pts_list=None, rib_cap_params=None):
         self._shapely_to_gmsh(polygon, mesh_size, plank_poly)
+        self.mesh_data['ribCapTags'] = []
+        self.mesh_data['ribCapNodePairs'] = []
 
         inp_path = os.path.join(self.work_dir, "rib_fea.inp")
         
@@ -423,6 +510,65 @@ class RibFEAEngine:
                                     f.write("2\n")
                                     f.write(f"{ky_node:.6e}\n")
 
+            rib_cap_tags_all = []
+            rib_cap_pairs_all = []
+            if rib_cap_params and rib_cap_params.get('enabled', False) and rib_cap_pts_list:
+                # Normalize 2-tuple (rc1_list, rc2_list) or flat list of cap polygons
+                cap_groups = []
+                if isinstance(rib_cap_pts_list, tuple) and len(rib_cap_pts_list) == 2:
+                    cap_groups = [
+                        (rib_cap_pts_list[0], float(rib_cap_params.get('rc1_thick', rib_cap_params.get('thick', 0.2))) * float(rib_cap_params.get('rc1_width', rib_cap_params.get('width', 6.0)))),
+                        (rib_cap_pts_list[1], float(rib_cap_params.get('rc2_thick', rib_cap_params.get('thick', 0.2))) * float(rib_cap_params.get('rc2_width', rib_cap_params.get('width', 6.0)))),
+                    ]
+                else:
+                    cap_groups = [
+                        (rib_cap_pts_list, float(rib_cap_params.get('thick', 0.2)) * float(rib_cap_params.get('width', 6.0)))
+                    ]
+
+                E_cap = float(rib_cap_params.get('E', 70000.0))
+                nu_cap = float(rib_cap_params.get('nu', nu))
+                seen_cap_edges = set()
+                rc_el_sections = []
+                for g_idx, (polys_g, area_g) in enumerate(cap_groups):
+                    if not polys_g or area_g <= 0.0:
+                        continue
+                    edges_g = self._match_rib_cap_edges(
+                        self.mesh_data['triNodes'],
+                        self.mesh_data['outerNodes'],
+                        self.mesh_data['nodeTags'],
+                        self.mesh_data['nodeCoords'],
+                        polys_g,
+                    )
+                    el_items = []
+                    for u, v in edges_g:
+                        key_e = (min(u, v), max(u, v))
+                        if key_e in seen_cap_edges:
+                            continue
+                        seen_cap_edges.add(key_e)
+                        max_elem_tag += 1
+                        el_items.append((max_elem_tag, u, v))
+                        rib_cap_tags_all.append(max_elem_tag)
+                        rib_cap_pairs_all.append((u, v))
+                    if el_items:
+                        rc_el_sections.append((g_idx, area_g, el_items))
+
+                if rc_el_sections:
+                    f.write("*MATERIAL, NAME=MAT_RIBCAP\n*ELASTIC\n")
+                    f.write(f"{E_cap}, {nu_cap}\n")
+                    for g_idx, area_g, el_items in rc_el_sections:
+                        elset_name = f"EALL_RIBCAP_{g_idx}"
+                        f.write(f"*ELEMENT, TYPE=T3D2, ELSET={elset_name}\n")
+                        for eid, u, v in el_items:
+                            f.write(f"{eid}, {u}, {v}\n")
+                        f.write(f"*SOLID SECTION, ELSET={elset_name}, MATERIAL=MAT_RIBCAP\n")
+                        f.write(f"{area_g:.6f}\n")
+                    f.write("*ELSET, ELSET=EALL_RIBCAP\n")
+                    for i in range(0, len(rib_cap_tags_all), 16):
+                        f.write(", ".join(map(str, rib_cap_tags_all[i:i+16])) + "\n")
+
+            self.mesh_data['ribCapTags'] = rib_cap_tags_all
+            self.mesh_data['ribCapNodePairs'] = rib_cap_pairs_all
+
             f.write("*STEP\n*STATIC\n*BOUNDARY\n")
             # Fix Z-DOF for all nodes because SPRING1 elements trigger 3D DOFs in CalculiX
             f.write("NALL, 3, 3, 0.0\n")
@@ -519,6 +665,8 @@ class RibFEAEngine:
             f.write("*NODE PRINT, NSET=FIXED\nRF\n")
             f.write("*NODE PRINT, NSET=NALL\nU\n")
             f.write("*EL PRINT, ELSET=EALL\nS\n")
+            if rib_cap_tags_all:
+                f.write("*EL PRINT, ELSET=EALL_RIBCAP\nS\n")
             f.write("*NODE FILE\nU\n*EL FILE\nS\n*END STEP\n")
             
         return inp_path

@@ -148,6 +148,14 @@ class AnalysisWorker(QObject):
                 from shapely.geometry import Polygon as ShPolygon
                 plank_poly = ShPolygon(plank_poly_rot).buffer(0)
 
+            rc_params = {
+                'enabled': self.params.get('rc_enabled', False),
+                'E': self.params.get('rc_E', 70000.0),
+                'thick': self.params.get('rc_thick', 0.2),
+                'width': self.params.get('rc_width', 6.0),
+            }
+            rc_cap_pts_list = getattr(self.rib_result, 'rc_cap_pts_list', None)
+
             chord_ref_pts = getattr(self.rib_result, 'final_rib_orig', None)
 
             self._safe_emit(self.status, "Generating Mesh & INP...")
@@ -158,7 +166,9 @@ class AnalysisWorker(QObject):
                 plank_poly=plank_poly,
                 plank_params=plank_params,
                 spar_hole_polygons=spar_hole_polygons if spar_hole_polygons else None,
-                chord_ref_pts=chord_ref_pts
+                chord_ref_pts=chord_ref_pts,
+                rib_cap_pts_list=rc_cap_pts_list,
+                rib_cap_params=rc_params,
             )
 
             self._safe_emit(self.status, "Running CalculiX...")
@@ -184,6 +194,10 @@ class AnalysisWorker(QObject):
             mat_parts = [f"E={E:g}MPa"]
             if self.params['plank_enabled']:
                 mat_parts.append(f"Plank E={self.params['plank_E']:g}MPa")
+            if self.params.get('rc_enabled') and self.engine.mesh_data.get('ribCapTags'):
+                mat_parts.append(
+                    f"Cap E={self.params['rc_E']:g}MPa ({self.params['rc_thick']:g}x{self.params['rc_width']:g}mm)"
+                )
             if self.params['str_enabled']:
                 mat_parts.append(f"Str E={self.params['str_E']:g}MPa")
             if aero_out is not None:
@@ -281,8 +295,18 @@ class PySideFEAWindow(QDialog):
 
         str_pts = getattr(self.rib_result, 'stringer_pts_list', None)
         plk_pts = getattr(self.rib_result, 'plank_poly_rot', None)
+        rc_pts = getattr(self.rib_result, 'rc_cap_pts_list', None)
         has_str = bool(str_pts is not None and len(str_pts) > 0)
         has_plk = bool(plk_pts is not None and len(plk_pts) >= 3)
+        has_rc = bool(
+            isinstance(rc_pts, (tuple, list)) and any(len(g) > 0 for g in rc_pts if g is not None)
+        )
+
+        mat_rc = ctx.get('mat_rib_caps') or p.get('mat_rib_caps', 'Carbon (Gloss)')
+        rc1_act = bool(ctx.get('rc1_act', p.get('rc1_act', False)))
+        rc2_act = bool(ctx.get('rc2_act', p.get('rc2_act', False)))
+        rc_thick = float(ctx.get('rc1_thick', p.get('rc1_thick', 0.2)) if rc1_act or not rc2_act else ctx.get('rc2_thick', p.get('rc2_thick', 0.2)))
+        rc_width = float(ctx.get('rc1_width', p.get('rc1_width', 6.0)) if rc1_act or not rc2_act else ctx.get('rc2_width', p.get('rc2_width', 6.0)))
 
         chord_val = ctx.get('chord')
         if chord_val is None:
@@ -300,6 +324,7 @@ class PySideFEAWindow(QDialog):
             'mat_rib': mat_rib,
             'mat_plank': mat_plank,
             'mat_str': mat_str,
+            'mat_rc': mat_rc,
             'E': self._estimate_youngs_modulus(mat_rib, 'rib', 15.0),
             'thick': rib_thick,
             'chord': float(chord_val),
@@ -314,6 +339,11 @@ class PySideFEAWindow(QDialog):
             'plank_enabled': bool(ctx.get('plank_active', has_plk)),
             'plank_E': self._estimate_youngs_modulus(mat_plank, 'plank', 3000.0),
             'plank_width': rib_spacing,
+            'has_rc': has_rc,
+            'rc_enabled': bool(ctx.get('rc_active', has_rc) and has_rc),
+            'rc_E': self._estimate_youngs_modulus(mat_rc, 'rib_cap', 70000.0),
+            'rc_thick': rc_thick,
+            'rc_width': rc_width,
         }
 
     def _build_ui(self):
@@ -326,7 +356,7 @@ class PySideFEAWindow(QDialog):
         root_lay.setSpacing(8)
 
         # 1. コントロールパネル
-        grp_ctrl = QGroupBox("FEA Configuration & Parameters")
+        grp_ctrl = QGroupBox("FEA Configuration && Parameters")
         grid = QGridLayout(grp_ctrl)
         grid.setContentsMargins(10, 14, 10, 8)
         grid.setHorizontalSpacing(8)
@@ -519,6 +549,37 @@ class PySideFEAWindow(QDialog):
         lay_p.addWidget(self.txt_plank_w)
         grid.addWidget(h_plk, 7, 2, 1, 3)
 
+        # Rib Caps Checkbox & inputs
+        self.chk_rc = QCheckBox("Include Rib Caps (Strip Skin)")
+        self.chk_rc.setChecked(defaults['rc_enabled'])
+        if not defaults['has_rc']:
+            self.chk_rc.setEnabled(False)
+            self.chk_rc.setToolTip("Batch設定でリブキャップ (RC1/RC2) が有効になっていません。")
+        else:
+            self.chk_rc.setToolTip("外周輪郭に沿ったリブキャップ (T3D2膜要素, A = Thick x Width) の曲げ・軸剛性寄与を含める")
+        grid.addWidget(self.chk_rc, 8, 0, 1, 2)
+
+        h_rc = QWidget()
+        lay_rc = QHBoxLayout(h_rc)
+        lay_rc.setContentsMargins(0, 0, 0, 0)
+        lay_rc.setSpacing(6)
+        lay_rc.addWidget(QLabel("Cap E (MPa):"))
+        self.txt_rc_E = QLineEdit(f"{defaults['rc_E']:g}")
+        self.txt_rc_E.setFixedWidth(68)
+        self.txt_rc_E.setToolTip(f"Batch設定マテリアル: {defaults['mat_rc']} から自動推定")
+        lay_rc.addWidget(self.txt_rc_E)
+        lay_rc.addWidget(QLabel("Thick:"))
+        self.txt_rc_thick = QLineEdit(f"{defaults['rc_thick']:g}")
+        self.txt_rc_thick.setFixedWidth(50)
+        self.txt_rc_thick.setToolTip("リブキャップ半径方向厚み (mm)")
+        lay_rc.addWidget(self.txt_rc_thick)
+        lay_rc.addWidget(QLabel("Width:"))
+        self.txt_rc_width = QLineEdit(f"{defaults['rc_width']:g}")
+        self.txt_rc_width.setFixedWidth(50)
+        self.txt_rc_width.setToolTip("リブキャップ翼幅方向幅 (mm)")
+        lay_rc.addWidget(self.txt_rc_width)
+        grid.addWidget(h_rc, 8, 2, 1, 3)
+
         # Action bar
         h_act = QWidget()
         lay_act = QHBoxLayout(h_act)
@@ -563,7 +624,7 @@ class PySideFEAWindow(QDialog):
         btn_fit.clicked.connect(lambda: self.canvas.fit_to_data())
         lay_act.addWidget(btn_fit)
 
-        grid.addWidget(h_act, 8, 0, 1, 5)
+        grid.addWidget(h_act, 9, 0, 1, 5)
         root_lay.addWidget(grp_ctrl)
 
         for w in [self.txt_aero_v, self.txt_aero_aoa, self.txt_aero_nz, self.txt_aero_rho, self.txt_plank_w, self.txt_thick]:
@@ -572,14 +633,16 @@ class PySideFEAWindow(QDialog):
         self.chk_aero_washout.toggled.connect(self._update_aero_hint)
         self._update_aero_hint()
 
-        # 2. 接着接合部せん断応力パネル
-        self.grp_rf = QGroupBox("Adhesive Joint Stress (Spar)")
+        # 2. 接着接合部せん断応力 & リブキャップ応力パネル
+        self.grp_rf = QGroupBox("Adhesive Joint Stress (Spar) && Components")
         lay_rf = QGridLayout(self.grp_rf)
         lay_rf.setContentsMargins(10, 10, 10, 6)
         self.lbl_rf_main = QLabel("Main Spar (Force / Shear): -")
         self.lbl_rf_rear = QLabel("Rear Spar (Force / Shear): -")
+        self.lbl_rc_stress = QLabel("Rib Cap Max Axial Stress: -")
         lay_rf.addWidget(self.lbl_rf_main, 0, 0)
         lay_rf.addWidget(self.lbl_rf_rear, 0, 1)
+        lay_rf.addWidget(self.lbl_rc_stress, 0, 2)
         root_lay.addWidget(self.grp_rf)
 
         # 3. PySide6 ネイティブ QPainter FEA ビューポート
@@ -745,6 +808,10 @@ class PySideFEAWindow(QDialog):
                 'plank_enabled': self.chk_plank.isChecked(),
                 'plank_E': self._parse_float_strict(self.txt_plank_E, "Plank E", 1e-6) if self.chk_plank.isChecked() else self._safe_float(self.txt_plank_E, 3000.0),
                 'plank_width': self._parse_float_strict(self.txt_plank_w, "Rib Spacing", 1e-6) if self.chk_plank.isChecked() else self._safe_float(self.txt_plank_w, 100.0),
+                'rc_enabled': self.chk_rc.isChecked(),
+                'rc_E': self._parse_float_strict(self.txt_rc_E, "Rib Cap E", 1e-6) if self.chk_rc.isChecked() else self._safe_float(self.txt_rc_E, 70000.0),
+                'rc_thick': self._parse_float_strict(self.txt_rc_thick, "Rib Cap Thick", 1e-6) if self.chk_rc.isChecked() else self._safe_float(self.txt_rc_thick, 0.2),
+                'rc_width': self._parse_float_strict(self.txt_rc_width, "Rib Cap Width", 1e-6) if self.chk_rc.isChecked() else self._safe_float(self.txt_rc_width, 6.0),
             }
         except ValueError as e:
             QMessageBox.warning(self, "Invalid Parameter", str(e))
@@ -843,6 +910,14 @@ class PySideFEAWindow(QDialog):
         valid = node_count > 0
         node_stress[valid] /= node_count[valid]
 
+        rib_cap_tags = self.engine.mesh_data.get('ribCapTags', [])
+        rib_cap_pairs = self.engine.mesh_data.get('ribCapNodePairs', [])
+        if rib_cap_tags:
+            rc_max = max((float(stress.get(int(t), 0.0)) for t in rib_cap_tags), default=0.0)
+            self.lbl_rc_stress.setText(f"Rib Cap Max Axial Stress: {rc_max:.3f} MPa ({len(rib_cap_tags)} segs)")
+        else:
+            self.lbl_rc_stress.setText("Rib Cap Max Axial Stress: -")
+
         self.canvas.set_results(
             coords=coords,
             tri_idx=tri_idx,
@@ -861,6 +936,7 @@ class PySideFEAWindow(QDialog):
             fix_color=self.chk_fix_color.isChecked() if hasattr(self, 'chk_fix_color') else False,
             show_rf_arrows=self.chk_rf.isChecked() if hasattr(self, 'chk_rf') else True,
             mat_summary=getattr(self, 'last_mat_summary', ''),
+            rib_cap_pairs=rib_cap_pairs,
             reset_view=True
         )
         self._update_rf_labels(rf, thick)
