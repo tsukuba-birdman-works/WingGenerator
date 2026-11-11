@@ -1,10 +1,30 @@
 import os
+import sys
+import glob
+import importlib.util
 import subprocess
 import csv
-try:
-    import gmsh
-except ImportError:
-    gmsh = None
+import numpy as np
+
+def _import_gmsh():
+    try:
+        import gmsh as _gmsh
+        return _gmsh
+    except ImportError:
+        local_pattern = os.path.expanduser("~/.local/lib/python*/site-packages/gmsh.py")
+        for path in sorted(glob.glob(local_pattern), reverse=True):
+            try:
+                spec = importlib.util.spec_from_file_location("gmsh", path)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    sys.modules["gmsh"] = mod
+                    return mod
+            except Exception:
+                continue
+        return None
+
+gmsh = _import_gmsh()
 from shapely.geometry import Polygon, Point, LineString
 from shapely.ops import nearest_points
 
@@ -89,7 +109,19 @@ class RibFEAEngine:
     def _shapely_to_gmsh(self, polygon: Polygon, mesh_size=2.0, plank_poly=None):
         if gmsh is None:
             raise ImportError("gmsh library is required for FEA mesh generation. Please install it with: pip install gmsh")
-        gmsh.initialize()
+        if gmsh.isInitialized():
+            gmsh.finalize()
+        try:
+            gmsh.initialize(interruptible=False)
+        except TypeError:
+            gmsh.initialize()
+        try:
+            return self._build_gmsh_mesh(polygon, mesh_size, plank_poly)
+        finally:
+            if gmsh.isInitialized():
+                gmsh.finalize()
+
+    def _build_gmsh_mesh(self, polygon: Polygon, mesh_size=2.0, plank_poly=None):
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("Rib")
 
@@ -237,7 +269,6 @@ class RibFEAEngine:
             'holeNodes': hole_nodes_set.intersection(used_nodes_set)
         }
 
-        gmsh.finalize()
         return self.mesh_data
 
     def generate_fea_model(self, polygon: Polygon, spar_centers: list, chord: float, material_props: dict, thickness: float, mesh_size=2.0, stringer_pts_list=None, stringer_params=None, plank_poly=None, plank_params=None):

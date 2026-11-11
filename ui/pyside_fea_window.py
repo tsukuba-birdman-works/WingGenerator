@@ -392,8 +392,12 @@ class PySideFEAWindow(QDialog):
                 ux[tag_to_idx[tag]] = dx
                 uy[tag_to_idx[tag]] = dy
 
-        max_d = np.max(np.hypot(ux, uy))
-        chord = getattr(self.rib_params, 'chord', 100.0)
+        max_d = np.max(np.hypot(ux, uy)) if len(ux) > 0 else 0.0
+        chord = (
+            float(np.max(coords[:, 0]) - np.min(coords[:, 0]))
+            if len(coords) > 0
+            else (self.rib_params.get('chord', 100.0) if isinstance(self.rib_params, dict) else getattr(self.rib_params, 'chord', 100.0))
+        )
 
         if max_d > 1e-6:
             scale = (chord * 0.15) / max_d
@@ -555,17 +559,30 @@ class PySideFEAWindow(QDialog):
         self._update_rf_labels(rf, thick)
 
     def _update_rf_labels(self, rf, thick):
-        chord = float(self.rib_result.chord) if hasattr(self.rib_result, 'chord') else 1000.0
+        node_coords = self.engine.mesh_data['nodeCoords']
+        node_tags = self.engine.mesh_data['nodeTags']
+        chord = float(self.rib_result.chord) if hasattr(self.rib_result, 'chord') else (
+            float(np.max(node_coords[:, 0]) - np.min(node_coords[:, 0])) if len(node_coords) > 0 else 1000.0
+        )
         c_m = getattr(self.rib_result, 'c_m', None)
         c_r = getattr(self.rib_result, 'c_r', None)
-        r_m = getattr(self.rib_result, 'main_spar_params', {}).get('radius', 10.0)
-        r_r = getattr(self.rib_result, 'rear_spar_params', {}).get('radius', 10.0)
+
+        def _spar_radius(attr_name, hole_attr, param_key):
+            if hasattr(self.rib_result, attr_name):
+                return float(getattr(self.rib_result, attr_name).get('radius', 10.0))
+            hole_pts = getattr(self.rib_result, hole_attr, None)
+            if hole_pts is not None and len(hole_pts) >= 3:
+                hp = np.asarray(hole_pts)
+                return float(max(np.ptp(hp[:, 0]), np.ptp(hp[:, 1])) * 0.5)
+            if isinstance(self.rib_params, dict) and param_key in self.rib_params:
+                return float(self.rib_params[param_key]) * 0.5
+            return 10.0
+
+        r_m = _spar_radius('main_spar_params', 'hole_m', 'spar_hole_dia')
+        r_r = _spar_radius('rear_spar_params', 'hole_r', 'rear_spar_dia')
 
         total_rf_main = np.zeros(2)
         total_rf_rear = np.zeros(2)
-
-        node_coords = self.engine.mesh_data['nodeCoords']
-        node_tags = self.engine.mesh_data['nodeTags']
 
         for tag, force in rf.items():
             idx_arr = np.where(node_tags == tag)[0]
