@@ -266,12 +266,13 @@ class RibFEAEngine:
             'triTags': np.array(tri_tags_rib + tri_tags_plank),
             'triNodes': np.array(tri_nodes_rib + tri_nodes_plank),
             'outerNodes': outer_nodes_set.intersection(used_nodes_set),
-            'holeNodes': hole_nodes_set.intersection(used_nodes_set)
+            'holeNodes': hole_nodes_set.intersection(used_nodes_set),
+            'aeroOuterCoords': np.array(aero_poly.exterior.coords)
         }
 
         return self.mesh_data
 
-    def generate_fea_model(self, polygon: Polygon, spar_centers: list, chord: float, material_props: dict, thickness: float, mesh_size=2.0, stringer_pts_list=None, stringer_params=None, plank_poly=None, plank_params=None):
+    def generate_fea_model(self, polygon: Polygon, spar_centers: list, chord: float, material_props: dict, thickness: float, mesh_size=2.0, stringer_pts_list=None, stringer_params=None, plank_poly=None, plank_params=None, spar_hole_polygons=None, chord_ref_pts=None):
         self._shapely_to_gmsh(polygon, mesh_size, plank_poly)
 
         inp_path = os.path.join(self.work_dir, "rib_fea.inp")
@@ -280,22 +281,42 @@ class RibFEAEngine:
         nu = material_props.get('nu', 0.3)
 
         fixed_nodes = []
-        
-        # Identify exact spar hole nodes by finding the minimum distance to spar centers
-        for sx, sy in spar_centers:
-            dists = []
-            hole_tags = []
-            for tag, coord in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
-                if tag in self.mesh_data['holeNodes']:
-                    dists.append(np.hypot(coord[0]-sx, coord[1]-sy))
-                    hole_tags.append(tag)
-            
-            if dists:
-                min_dist = min(dists)
-                for d, tag in zip(dists, hole_tags):
-                    # 5mm tolerance for mesh polygonization
-                    if d < min_dist + 5.0:
-                        fixed_nodes.append(tag)
+
+        # 1. スパー穴ポリゴンが渡された場合は実輪郭との距離で厳密に固定節点を特定 (楕円穴・近接トラス誤固定防止)
+        if spar_hole_polygons:
+            spar_exteriors = []
+            for h_pts in spar_hole_polygons:
+                if h_pts is not None and len(h_pts) >= 3:
+                    try:
+                        p_h = Polygon(h_pts).buffer(0)
+                        if not p_h.is_empty:
+                            spar_exteriors.append(p_h.exterior)
+                    except Exception:
+                        pass
+            if spar_exteriors:
+                tol = max(1.5, mesh_size * 0.75)
+                for tag, coord in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
+                    if tag in self.mesh_data['holeNodes']:
+                        pt = Point(coord[0], coord[1])
+                        if any(ext.distance(pt) < tol for ext in spar_exteriors):
+                            fixed_nodes.append(tag)
+
+        # 2. フォールバック: スパー中心との距離判定
+        if not fixed_nodes:
+            for sx, sy in spar_centers:
+                dists = []
+                hole_tags = []
+                for tag, coord in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
+                    if tag in self.mesh_data['holeNodes']:
+                        dists.append(np.hypot(coord[0]-sx, coord[1]-sy))
+                        hole_tags.append(tag)
+                
+                if dists:
+                    min_dist = min(dists)
+                    for d, tag in zip(dists, hole_tags):
+                        # 5mm tolerance for mesh polygonization
+                        if d < min_dist + 5.0:
+                            fixed_nodes.append(tag)
                         
         fixed_nodes = list(set(fixed_nodes))
                     
@@ -407,72 +428,90 @@ class RibFEAEngine:
                 f.write("FIXED, 1, 2, 0.0\n")
             
             if self.lift_dist is not None:
-                f.write("*CLOAD\n")
-                
-                # Determine chord line to classify upper vs lower surface accurately
                 outer_coords = [c for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']) if tag in self.mesh_data['outerNodes']]
-                x_min_idx = np.argmin([c[0] for c in outer_coords])
-                x_max_idx = np.argmax([c[0] for c in outer_coords])
-                x_le, y_le = outer_coords[x_min_idx][:2]
-                x_te, y_te = outer_coords[x_max_idx][:2]
-                
-                exterior_coords = np.array(polygon.exterior.coords)
-                # Shapely polygons have CCW exterior, outward normal is (vy, -vx)
-                def get_outward_normal(px, py):
-                    min_dist = float('inf')
-                    best_norm = (0.0, 1.0)
-                    for i in range(len(exterior_coords)-1):
-                        p1 = exterior_coords[i]
-                        p2 = exterior_coords[i+1]
-                        vx, vy = p2[0]-p1[0], p2[1]-p1[1]
-                        wx, wy = px-p1[0], py-p1[1]
-                        c1 = wx*vx + wy*vy
-                        c2 = vx*vx + vy*vy
-                        if c1 <= 0:
-                            dist = np.hypot(px-p1[0], py-p1[1])
-                        elif c2 <= c1:
-                            dist = np.hypot(px-p2[0], py-p2[1])
-                        else:
-                            b = c1 / c2
-                            dist = np.hypot(px - (p1[0] + b*vx), py - (p1[1] + b*vy))
-                        
-                        if dist < min_dist:
-                            min_dist = dist
-                            length = np.hypot(vx, vy)
-                            if length > 1e-6:
-                                # For a clockwise polygon, outward normal is (-vy, vx)
-                                best_norm = (-vy/length, vx/length)
-                    return best_norm
+                if outer_coords:
+                    f.write("*CLOAD\n")
+                    x_min_idx = np.argmin([c[0] for c in outer_coords])
+                    x_max_idx = np.argmax([c[0] for c in outer_coords])
+                    x_le, y_le = outer_coords[x_min_idx][:2]
+                    x_te, y_te = outer_coords[x_max_idx][:2]
 
-                outer_coords_arr = np.array(outer_coords)
-                for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
-                    if tag in self.mesh_data['outerNodes']:
-                        x_c = c[0] / chord
-                        
-                        nx, ny = get_outward_normal(c[0], c[1])
-                        
-                        is_upper = ny >= 0
-                        p_val = self.interpolate_pressure(x_c, is_upper)
-                        
-                        # Calculate true tributary length
-                        dists = np.hypot(outer_coords_arr[:,0] - c[0], outer_coords_arr[:,1] - c[1])
-                        sorted_dists = np.sort(dists)
-                        trib_len = mesh_size
-                        if len(sorted_dists) > 2:
-                            trib_len = 0.5 * (sorted_dists[1] + sorted_dists[2])
-                        
-                        if is_upper:
-                            force_mag = p_val * trib_len * thickness
-                        else:
-                            force_mag = -p_val * trib_len * thickness
+                    if chord_ref_pts is not None and len(chord_ref_pts) >= 2:
+                        ref_arr = np.asarray(chord_ref_pts, dtype=float)
+                        le_pt = ref_arr[np.argmin(ref_arr[:, 0])][:2]
+                        te_pt = ref_arr[np.argmax(ref_arr[:, 0])][:2]
+                    else:
+                        le_pt = np.array([x_le, y_le], dtype=float)
+                        te_pt = np.array([x_te, y_te], dtype=float)
+                    chord_vec = te_pt - le_pt
+                    chord_len2 = float(np.dot(chord_vec, chord_vec))
+
+                    exterior_coords = self.mesh_data.get('aeroOuterCoords')
+                    if exterior_coords is None or len(exterior_coords) < 2:
+                        exterior_coords = np.array(polygon.exterior.coords)
+                    signed_area = 0.5 * np.sum(
+                        exterior_coords[:-1, 0] * exterior_coords[1:, 1]
+                        - exterior_coords[1:, 0] * exterior_coords[:-1, 1]
+                    )
+                    orient_sign = 1.0 if signed_area > 0 else -1.0  # CCW: (vy, -vx), CW: (-vy, vx)
+
+                    def get_outward_normal(px, py):
+                        min_dist = float('inf')
+                        best_norm = (0.0, 1.0)
+                        for i in range(len(exterior_coords)-1):
+                            p1 = exterior_coords[i]
+                            p2 = exterior_coords[i+1]
+                            vx, vy = p2[0]-p1[0], p2[1]-p1[1]
+                            wx, wy = px-p1[0], py-p1[1]
+                            c1 = wx*vx + wy*vy
+                            c2 = vx*vx + vy*vy
+                            if c1 <= 0:
+                                dist = np.hypot(px-p1[0], py-p1[1])
+                            elif c2 <= c1:
+                                dist = np.hypot(px-p2[0], py-p2[1])
+                            else:
+                                b = c1 / c2
+                                dist = np.hypot(px - (p1[0] + b*vx), py - (p1[1] + b*vy))
                             
-                        force_x = force_mag * nx
-                        force_y = force_mag * ny
-                        
-                        if abs(force_x) > 1e-6:
-                            f.write(f"{tag}, 1, {force_x:.6f}\n")
-                        if abs(force_y) > 1e-6:
-                            f.write(f"{tag}, 2, {force_y:.6f}\n")
+                            if dist < min_dist:
+                                min_dist = dist
+                                length = np.hypot(vx, vy)
+                                if length > 1e-6:
+                                    best_norm = (orient_sign * vy / length, -orient_sign * vx / length)
+                        return best_norm
+
+                    outer_coords_arr = np.array(outer_coords)
+                    for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
+                        if tag in self.mesh_data['outerNodes']:
+                            if chord_len2 > 1e-6:
+                                x_c = float(np.clip(np.dot(np.array([c[0], c[1]]) - le_pt, chord_vec) / chord_len2, 0.0, 1.0))
+                            else:
+                                x_c = float(np.clip(c[0] / max(chord, 1e-6), 0.0, 1.0))
+                            
+                            nx, ny = get_outward_normal(c[0], c[1])
+                            
+                            is_upper = ny >= 0
+                            p_val = self.interpolate_pressure(x_c, is_upper)
+                            
+                            # Calculate true tributary length
+                            dists = np.hypot(outer_coords_arr[:,0] - c[0], outer_coords_arr[:,1] - c[1])
+                            sorted_dists = np.sort(dists)
+                            trib_len = mesh_size
+                            if len(sorted_dists) > 2:
+                                trib_len = 0.5 * (sorted_dists[1] + sorted_dists[2])
+                            
+                            if is_upper:
+                                force_mag = p_val * trib_len * thickness
+                            else:
+                                force_mag = -p_val * trib_len * thickness
+                                
+                            force_x = force_mag * nx
+                            force_y = force_mag * ny
+                            
+                            if abs(force_x) > 1e-6:
+                                f.write(f"{tag}, 1, {force_x:.6f}\n")
+                            if abs(force_y) > 1e-6:
+                                f.write(f"{tag}, 2, {force_y:.6f}\n")
                             
             f.write("*NODE PRINT, NSET=FIXED\nRF\n")
             f.write("*NODE PRINT, NSET=NALL\nU\n")

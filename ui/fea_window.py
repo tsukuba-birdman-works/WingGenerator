@@ -162,6 +162,10 @@ class FEAWindow(tk.Toplevel):
                 for h in self.rib_result.xb_r_active:
                     if len(h) >= 3:
                         holes.append(h)
+            if getattr(self.rib_result, 'diag_poly_pts_list', None) is not None:
+                for h in self.rib_result.diag_poly_pts_list:
+                    if h is not None and len(h) >= 3:
+                        holes.append(h)
                     
             # Ensure proper orientation or simply create polygon
             try:
@@ -170,10 +174,15 @@ class FEAWindow(tk.Toplevel):
                 raise RuntimeError(f"Failed to build polygon from rib data: {e}")
                 
             spar_centers = []
+            spar_hole_polygons = []
             if getattr(self.rib_result, 'c_m', None) is not None and len(self.rib_result.c_m) >= 2: 
                 spar_centers.append(tuple(self.rib_result.c_m))
+                if getattr(self.rib_result, 'hole_m', None) is not None and len(self.rib_result.hole_m) >= 3:
+                    spar_hole_polygons.append(self.rib_result.hole_m)
             if getattr(self.rib_result, 'c_r', None) is not None and len(self.rib_result.c_r) >= 2: 
                 spar_centers.append(tuple(self.rib_result.c_r))
+                if getattr(self.rib_result, 'hole_r', None) is not None and len(self.rib_result.hole_r) >= 3:
+                    spar_hole_polygons.append(self.rib_result.hole_r)
             # Omit front spar (c_f) per user request
             
             # Stringer parameters
@@ -199,7 +208,16 @@ class FEAWindow(tk.Toplevel):
                 plank_poly = ShPolygon(plank_poly_rot).buffer(0)
 
             # generate model
-            inp_path = self.engine.generate_fea_model(poly, spar_centers, chord, mat_props, thick, stringer_pts_list=stringer_pts_list, stringer_params=stringer_params, plank_poly=plank_poly, plank_params=plank_params)
+            chord_ref_pts = getattr(self.rib_result, 'final_rib_orig', None)
+            inp_path = self.engine.generate_fea_model(
+                poly, spar_centers, chord, mat_props, thick,
+                stringer_pts_list=stringer_pts_list,
+                stringer_params=stringer_params,
+                plank_poly=plank_poly,
+                plank_params=plank_params,
+                spar_hole_polygons=spar_hole_polygons if spar_hole_polygons else None,
+                chord_ref_pts=chord_ref_pts
+            )
             
             self.status_var.set("Running CalculiX...")
             import subprocess

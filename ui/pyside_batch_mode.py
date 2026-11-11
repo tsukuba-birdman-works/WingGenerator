@@ -2620,13 +2620,73 @@ class PySideBatchWindow(QMainWindow):
     def open_fea_window(self):
         if getattr(self, 'is_updating_ui', False):
             return
-        if not hasattr(self, '_cached_single_result') or self._cached_single_result is None:
-            QMessageBox.critical(self, "Error", "Please select a rib from the dropdown and ensure it previews correctly.")
-            return
 
         try:
+            p = self._get_builder_params()
+            item_idx = self.current_rib_idx.get()
+            item = None
+            if hasattr(self, 'preview_items') and isinstance(item_idx, int) and 0 <= item_idx < len(self.preview_items):
+                item = self.preview_items[item_idx]
+
+            f1, f2 = p.get('file1', ''), p.get('file2', '')
+            if item is not None and f1 and f2 and os.path.exists(f1) and os.path.exists(f2):
+                # 3D Full Wing 等でキャッシュが古い場合でも現在選択中のリブを最新設定で再生成
+                is_carbon = (item.get('type') == 'carbon')
+                idx = int(item.get('idx', 0))
+                y_local = float(item.get('y_local', 0.0))
+                t_rib = self.safe_float(self.cr_thick) if is_carbon else self.safe_float(self.rib_thick)
+                te_cut_val = self.safe_float(self.te_cut)
+                if is_carbon:
+                    if item.get('loc') == 'root' and item.get('pos') == 'outer' and not self.cr_root_out_te.get():
+                        te_cut_val = 0.0
+                    if item.get('loc') == 'tip' and item.get('pos') == 'outer' and not self.cr_tip_out_te.get():
+                        te_cut_val = 0.0
+                res = self.engine.generate_rib_at_y(p, y_local, idx, t_rib, is_carbon=is_carbon, te_cut_override=te_cut_val)
+                self._cached_single_result = res
+                self._cached_single_params = p
+                rib_label = item.get('label', f'Rib {idx}')
+            elif hasattr(self, '_cached_single_result') and self._cached_single_result is not None:
+                res = self._cached_single_result
+                p = self._cached_single_params or p
+                is_carbon = False
+                idx = 0
+                y_positions = p.get('y_positions', [0.0])
+                y_local = float(y_positions[0]) if y_positions else 0.0
+                t_rib = float(p.get('rib_thick', 5.0))
+                rib_label = "Selected Rib"
+            else:
+                QMessageBox.critical(self, "Error", "Please select a rib from the dropdown and ensure it previews correctly.")
+                return
+
+            # 当該リブの負担幅 (左右隣接リブ間隔の平均) を算出
+            y_positions = p.get('y_positions', [])
+            if len(y_positions) >= 2 and 0 <= idx < len(y_positions):
+                if idx == 0:
+                    rib_spacing = abs(y_positions[1] - y_positions[0])
+                elif idx == len(y_positions) - 1:
+                    rib_spacing = abs(y_positions[-1] - y_positions[-2])
+                else:
+                    rib_spacing = 0.5 * (abs(y_positions[idx] - y_positions[idx - 1]) + abs(y_positions[idx + 1] - y_positions[idx]))
+            else:
+                rib_spacing = self.safe_float(self.rib_interval) or 100.0
+
+            rib_context = {
+                'rib_label': rib_label,
+                'idx': idx,
+                'y_local': y_local,
+                'wing_span': float(p.get('wing_span', 1000.0)),
+                'rib_thick': float(t_rib),
+                'rib_spacing': float(rib_spacing),
+                'is_carbon': is_carbon,
+                'mat_rib': p.get('mat_carbon_ribs' if is_carbon else 'mat_ribs', 'Styrofoam (Blue)'),
+                'mat_plank': p.get('mat_plank', 'Styrofoam (Blue)'),
+                'mat_stringer': p.get('mat_stringers', 'Wood (Brown)'),
+                'plank_active': bool(p.get('export_plank', True) and res.plank_poly_rot is not None and len(res.plank_poly_rot) >= 3),
+                'stringer_active': bool(p.get('export_stringers', True) and res.stringer_pts_list and len(res.stringer_pts_list) > 0),
+            }
+
             from ui.pyside_fea_window import PySideFEAWindow
-            dialog = PySideFEAWindow(self, self._cached_single_result, self._cached_single_params, work_dir=os.path.abspath("."))
+            dialog = PySideFEAWindow(self, res, p, work_dir=os.path.abspath("."), rib_context=rib_context)
             dialog.exec()
         except Exception as e:
             import traceback

@@ -73,6 +73,10 @@ class AnalysisWorker(QObject):
                 for h in self.rib_result.xb_r_active:
                     if len(h) >= 3:
                         holes.append(h)
+            if getattr(self.rib_result, 'diag_poly_pts_list', None) is not None:
+                for h in self.rib_result.diag_poly_pts_list:
+                    if h is not None and len(h) >= 3:
+                        holes.append(h)
 
             try:
                 poly = Polygon(self.rib_result.final_rib_mod, holes).buffer(0)
@@ -80,10 +84,15 @@ class AnalysisWorker(QObject):
                 raise RuntimeError(f"Failed to build polygon from rib data: {e}")
 
             spar_centers = []
+            spar_hole_polygons = []
             if getattr(self.rib_result, 'c_m', None) is not None and len(self.rib_result.c_m) >= 2:
                 spar_centers.append(tuple(self.rib_result.c_m))
+                if getattr(self.rib_result, 'hole_m', None) is not None and len(self.rib_result.hole_m) >= 3:
+                    spar_hole_polygons.append(self.rib_result.hole_m)
             if getattr(self.rib_result, 'c_r', None) is not None and len(self.rib_result.c_r) >= 2:
                 spar_centers.append(tuple(self.rib_result.c_r))
+                if getattr(self.rib_result, 'hole_r', None) is not None and len(self.rib_result.hole_r) >= 3:
+                    spar_hole_polygons.append(self.rib_result.hole_r)
 
             stringer_params = {
                 'enabled': self.params['str_enabled'],
@@ -104,13 +113,17 @@ class AnalysisWorker(QObject):
                 from shapely.geometry import Polygon as ShPolygon
                 plank_poly = ShPolygon(plank_poly_rot).buffer(0)
 
+            chord_ref_pts = getattr(self.rib_result, 'final_rib_orig', None)
+
             self.status.emit("Generating Mesh & INP...")
             inp_path = self.engine.generate_fea_model(
                 poly, spar_centers, chord, mat_props, thick,
                 stringer_pts_list=stringer_pts_list,
                 stringer_params=stringer_params,
                 plank_poly=plank_poly,
-                plank_params=plank_params
+                plank_params=plank_params,
+                spar_hole_polygons=spar_hole_polygons if spar_hole_polygons else None,
+                chord_ref_pts=chord_ref_pts
             )
 
             self.status.emit("Running CalculiX...")
@@ -148,16 +161,19 @@ class AnalysisWorker(QObject):
 class PySideFEAWindow(QDialog):
     """PySide6版 CalculiX FEA 解析ウィンドウ"""
 
-    def __init__(self, parent, rib_result, rib_params, work_dir="."):
+    def __init__(self, parent, rib_result, rib_params, work_dir=".", rib_context=None):
         super().__init__(parent)
-        self.setWindowTitle("CalculiX FEA Analysis (PySide6)")
-        self.resize(1100, 880)
-        self.setMinimumSize(920, 720)
-
         self.rib_result = rib_result
         self.rib_params = rib_params
+        self.rib_context = rib_context or {}
         self.work_dir = os.path.abspath(work_dir)
         self.engine = RibFEAEngine(work_dir=self.work_dir)
+
+        rib_label = self.rib_context.get('rib_label')
+        title = f"CalculiX FEA Analysis - {rib_label}" if rib_label else "CalculiX FEA Analysis (PySide6)"
+        self.setWindowTitle(title)
+        self.resize(1100, 880)
+        self.setMinimumSize(920, 720)
 
         self.last_disp = None
         self.last_stress = None
@@ -169,7 +185,77 @@ class PySideFEAWindow(QDialog):
 
         self._build_ui()
 
+    @staticmethod
+    def _estimate_youngs_modulus(mat_name: str, role: str, default_val: float) -> float:
+        """Batch Mode のマテリアル名から標準的なヤング率 (MPa) を推定"""
+        if not mat_name:
+            return default_val
+        key = str(mat_name).lower()
+        if 'styrofoam' in key or 'スタイロ' in key:
+            return 15.0
+        if 'ethylene' in key or 'エスレン' in key:
+            return 20.0
+        if 'carbon' in key or 'カーボン' in key:
+            return 120000.0 if role == 'stringer' else 70000.0
+        if 'kevlar' in key or 'ケブラー' in key:
+            return 60000.0 if role == 'stringer' else 30000.0
+        if 'wood' in key or 'balsa' in key or '木' in key:
+            return 10000.0 if role == 'stringer' else 3000.0
+        return default_val
+
+    def _resolve_initial_defaults(self) -> dict:
+        """Batch Mode から渡された rib_params / rib_context を UI 初期値へ展開"""
+        p = self.rib_params if isinstance(self.rib_params, dict) else {}
+        ctx = self.rib_context or {}
+
+        mat_rib = ctx.get('mat_rib') or p.get('mat_ribs', 'Styrofoam (Blue)')
+        mat_plank = ctx.get('mat_plank') or p.get('mat_plank', 'Styrofoam (Blue)')
+        mat_str = ctx.get('mat_stringer') or p.get('mat_stringers', 'Wood (Brown)')
+
+        rib_thick = float(ctx.get('rib_thick', p.get('rib_thick', 5.0)))
+        wing_span = float(ctx.get('wing_span', p.get('wing_span', 1000.0)))
+        y_local = ctx.get('y_local')
+        if y_local is None:
+            y_pos = p.get('y_positions', [])
+            idx = int(ctx.get('idx', 0))
+            y_local = float(y_pos[idx]) if (y_pos and 0 <= idx < len(y_pos)) else wing_span * 0.5
+        else:
+            y_local = float(y_local)
+
+        rib_spacing = ctx.get('rib_spacing')
+        if rib_spacing is None:
+            y_pos = p.get('y_positions', [])
+            if len(y_pos) >= 2:
+                rib_spacing = float(abs(y_pos[1] - y_pos[0]))
+            else:
+                rib_spacing = 100.0
+        else:
+            rib_spacing = float(rib_spacing)
+
+        str_pts = getattr(self.rib_result, 'stringer_pts_list', None)
+        plk_pts = getattr(self.rib_result, 'plank_poly_rot', None)
+        has_str = bool(str_pts is not None and len(str_pts) > 0)
+        has_plk = bool(plk_pts is not None and len(plk_pts) >= 3)
+
+        return {
+            'rib_label': ctx.get('rib_label', 'Rib'),
+            'mat_rib': mat_rib,
+            'mat_plank': mat_plank,
+            'mat_str': mat_str,
+            'E': self._estimate_youngs_modulus(mat_rib, 'rib', 15.0),
+            'thick': rib_thick,
+            'str_enabled': bool(ctx.get('stringer_active', has_str)),
+            'str_L': wing_span,
+            'str_a': y_local,
+            'str_E': self._estimate_youngs_modulus(mat_str, 'stringer', 10000.0),
+            'plank_enabled': bool(ctx.get('plank_active', has_plk)),
+            'plank_E': self._estimate_youngs_modulus(mat_plank, 'plank', 3000.0),
+            'plank_width': rib_spacing,
+        }
+
     def _build_ui(self):
+        defaults = self._resolve_initial_defaults()
+
         root_lay = QVBoxLayout(self)
         root_lay.setContentsMargins(10, 10, 10, 10)
         root_lay.setSpacing(8)
@@ -181,72 +267,92 @@ class PySideFEAWindow(QDialog):
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
 
+        # Inherited Context Summary
+        ctx_text = (
+            f"Target: {defaults['rib_label']}  |  "
+            f"Rib Mat: {defaults['mat_rib']} (t={defaults['thick']:g}mm)  |  "
+            f"Plank Mat: {defaults['mat_plank']}  |  "
+            f"Stringer Mat: {defaults['mat_str']}"
+        )
+        if defaults['str_enabled'] and (defaults['str_a'] <= 0.0 or defaults['str_a'] >= defaults['str_L']):
+            ctx_text += "  [Note: End rib (a=0 or L) skips beam spring]"
+        lbl_ctx = QLabel(ctx_text)
+        lbl_ctx.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        grid.addWidget(lbl_ctx, 0, 0, 1, 5)
+
         # CSV Selection
-        grid.addWidget(QLabel("Lift Dist CSV:"), 0, 0, Qt.AlignRight)
+        grid.addWidget(QLabel("Lift Dist CSV:"), 1, 0, Qt.AlignRight)
         self.txt_csv = QLineEdit()
-        grid.addWidget(self.txt_csv, 0, 1, 1, 3)
+        grid.addWidget(self.txt_csv, 1, 1, 1, 3)
         btn_browse = QPushButton("Browse")
         btn_browse.clicked.connect(self._browse_csv)
-        grid.addWidget(btn_browse, 0, 4)
+        grid.addWidget(btn_browse, 1, 4)
 
         # Material Props
-        grid.addWidget(QLabel("Young's Modulus E (MPa):"), 1, 0, Qt.AlignRight)
-        self.txt_e = QLineEdit("15.0")
-        grid.addWidget(self.txt_e, 1, 1)
+        grid.addWidget(QLabel("Young's Modulus E (MPa):"), 2, 0, Qt.AlignRight)
+        self.txt_e = QLineEdit(f"{defaults['E']:g}")
+        self.txt_e.setToolTip(f"Batch設定マテリアル: {defaults['mat_rib']} から自動推定")
+        grid.addWidget(self.txt_e, 2, 1)
 
-        grid.addWidget(QLabel("Poisson's Ratio nu:"), 1, 2, Qt.AlignRight)
+        grid.addWidget(QLabel("Poisson's Ratio nu:"), 2, 2, Qt.AlignRight)
         self.txt_nu = QLineEdit("0.3")
-        grid.addWidget(self.txt_nu, 1, 3)
+        grid.addWidget(self.txt_nu, 2, 3)
 
-        grid.addWidget(QLabel("Rib Thickness (mm):"), 2, 0, Qt.AlignRight)
-        self.txt_thick = QLineEdit("5.0")
-        grid.addWidget(self.txt_thick, 2, 1)
+        grid.addWidget(QLabel("Rib Thickness (mm):"), 3, 0, Qt.AlignRight)
+        self.txt_thick = QLineEdit(f"{defaults['thick']:g}")
+        self.txt_thick.setToolTip("Batch設定のリブ厚から自動引き継ぎ")
+        grid.addWidget(self.txt_thick, 3, 1)
 
-        grid.addWidget(QLabel("Allowable Stress (MPa):"), 2, 2, Qt.AlignRight)
+        grid.addWidget(QLabel("Allowable Stress (MPa):"), 3, 2, Qt.AlignRight)
         self.txt_allow_stress = QLineEdit("10.0")
-        grid.addWidget(self.txt_allow_stress, 2, 3)
+        grid.addWidget(self.txt_allow_stress, 3, 3)
 
         # Stringers Checkbox & inputs
         self.chk_str = QCheckBox("Model Stringers as Elastic Springs")
-        self.chk_str.setChecked(True)
-        grid.addWidget(self.chk_str, 3, 0, 1, 2)
+        self.chk_str.setChecked(defaults['str_enabled'])
+        grid.addWidget(self.chk_str, 4, 0, 1, 2)
 
         h_str = QWidget()
         lay_s = QHBoxLayout(h_str)
         lay_s.setContentsMargins(0, 0, 0, 0)
         lay_s.setSpacing(6)
         lay_s.addWidget(QLabel("Span L:"))
-        self.txt_str_L = QLineEdit("1000.0")
+        self.txt_str_L = QLineEdit(f"{defaults['str_L']:g}")
         self.txt_str_L.setFixedWidth(65)
+        self.txt_str_L.setToolTip("Batch設定の片翼スパン長 (wing_span) から自動引き継ぎ")
         lay_s.addWidget(self.txt_str_L)
         lay_s.addWidget(QLabel("Pos a:"))
-        self.txt_str_a = QLineEdit("500.0")
+        self.txt_str_a = QLineEdit(f"{defaults['str_a']:g}")
         self.txt_str_a.setFixedWidth(65)
+        self.txt_str_a.setToolTip("選択中リブのローカルY位置から自動引き継ぎ")
         lay_s.addWidget(self.txt_str_a)
         lay_s.addWidget(QLabel("E (MPa):"))
-        self.txt_str_E = QLineEdit("10000.0")
+        self.txt_str_E = QLineEdit(f"{defaults['str_E']:g}")
         self.txt_str_E.setFixedWidth(65)
+        self.txt_str_E.setToolTip(f"Batch設定マテリアル: {defaults['mat_str']} から自動推定")
         lay_s.addWidget(self.txt_str_E)
-        grid.addWidget(h_str, 3, 2, 1, 3)
+        grid.addWidget(h_str, 4, 2, 1, 3)
 
         # Planking Checkbox & inputs
         self.chk_plank = QCheckBox("Include Planking (D-Tube Skin)")
-        self.chk_plank.setChecked(True)
-        grid.addWidget(self.chk_plank, 4, 0, 1, 2)
+        self.chk_plank.setChecked(defaults['plank_enabled'])
+        grid.addWidget(self.chk_plank, 5, 0, 1, 2)
 
         h_plk = QWidget()
         lay_p = QHBoxLayout(h_plk)
         lay_p.setContentsMargins(0, 0, 0, 0)
         lay_p.setSpacing(6)
         lay_p.addWidget(QLabel("Plank E:"))
-        self.txt_plank_E = QLineEdit("3000.0")
+        self.txt_plank_E = QLineEdit(f"{defaults['plank_E']:g}")
         self.txt_plank_E.setFixedWidth(65)
+        self.txt_plank_E.setToolTip(f"Batch設定マテリアル: {defaults['mat_plank']} から自動推定")
         lay_p.addWidget(self.txt_plank_E)
         lay_p.addWidget(QLabel("Rib Spacing:"))
-        self.txt_plank_w = QLineEdit("100.0")
+        self.txt_plank_w = QLineEdit(f"{defaults['plank_width']:g}")
         self.txt_plank_w.setFixedWidth(65)
+        self.txt_plank_w.setToolTip("y_positions における選択リブの負担間隔から自動計算")
         lay_p.addWidget(self.txt_plank_w)
-        grid.addWidget(h_plk, 4, 2, 1, 3)
+        grid.addWidget(h_plk, 5, 2, 1, 3)
 
         # Action bar
         h_act = QWidget()
@@ -265,11 +371,12 @@ class PySideFEAWindow(QDialog):
         lay_act.addWidget(self.chk_rf)
 
         self.lbl_status = QLabel("Ready.")
+        self.lbl_status.setMinimumWidth(200)
         self.lbl_status.setStyleSheet("color: #38bdf8; font-weight: bold;")
         lay_act.addWidget(self.lbl_status)
         lay_act.addStretch()
 
-        grid.addWidget(h_act, 5, 0, 1, 5)
+        grid.addWidget(h_act, 6, 0, 1, 5)
         root_lay.addWidget(grp_ctrl)
 
         # 2. 接着接合部せん断応力パネル
@@ -561,25 +668,25 @@ class PySideFEAWindow(QDialog):
     def _update_rf_labels(self, rf, thick):
         node_coords = self.engine.mesh_data['nodeCoords']
         node_tags = self.engine.mesh_data['nodeTags']
-        chord = float(self.rib_result.chord) if hasattr(self.rib_result, 'chord') else (
-            float(np.max(node_coords[:, 0]) - np.min(node_coords[:, 0])) if len(node_coords) > 0 else 1000.0
-        )
         c_m = getattr(self.rib_result, 'c_m', None)
         c_r = getattr(self.rib_result, 'c_r', None)
 
-        def _spar_radius(attr_name, hole_attr, param_key):
+        def _spar_perimeter(attr_name, hole_attr, param_key):
             if hasattr(self.rib_result, attr_name):
-                return float(getattr(self.rib_result, attr_name).get('radius', 10.0))
+                r = float(getattr(self.rib_result, attr_name).get('radius', 10.0))
+                return 2.0 * np.pi * r
             hole_pts = getattr(self.rib_result, hole_attr, None)
             if hole_pts is not None and len(hole_pts) >= 3:
-                hp = np.asarray(hole_pts)
-                return float(max(np.ptp(hp[:, 0]), np.ptp(hp[:, 1])) * 0.5)
+                hp = np.asarray(hole_pts, dtype=float)
+                closed = np.vstack([hp, hp[0]]) if not np.allclose(hp[0], hp[-1]) else hp
+                segs = np.diff(closed, axis=0)
+                return float(np.sum(np.hypot(segs[:, 0], segs[:, 1])))
             if isinstance(self.rib_params, dict) and param_key in self.rib_params:
-                return float(self.rib_params[param_key]) * 0.5
-            return 10.0
+                return float(np.pi * float(self.rib_params[param_key]))
+            return 2.0 * np.pi * 10.0
 
-        r_m = _spar_radius('main_spar_params', 'hole_m', 'spar_hole_dia')
-        r_r = _spar_radius('rear_spar_params', 'hole_r', 'rear_spar_dia')
+        perim_main = _spar_perimeter('main_spar_params', 'hole_m', 'spar_hole_dia')
+        perim_rear = _spar_perimeter('rear_spar_params', 'hole_r', 'rear_spar_dia')
 
         total_rf_main = np.zeros(2)
         total_rf_rear = np.zeros(2)
@@ -588,13 +695,15 @@ class PySideFEAWindow(QDialog):
             idx_arr = np.where(node_tags == tag)[0]
             if len(idx_arr) > 0:
                 coord = node_coords[idx_arr[0]]
-                if c_m is not None and np.hypot(coord[0]-c_m[0], coord[1]-c_m[1]) < chord * 0.3:
+                dm = float(np.hypot(coord[0] - c_m[0], coord[1] - c_m[1])) if c_m is not None else float('inf')
+                dr = float(np.hypot(coord[0] - c_r[0], coord[1] - c_r[1])) if c_r is not None else float('inf')
+                if dm <= dr and np.isfinite(dm):
                     total_rf_main += force
-                elif c_r is not None and np.hypot(coord[0]-c_r[0], coord[1]-c_r[1]) < chord * 0.3:
+                elif np.isfinite(dr):
                     total_rf_rear += force
 
-        area_main = 2 * np.pi * r_m * thick
-        area_rear = 2 * np.pi * r_r * thick
+        area_main = perim_main * thick
+        area_rear = perim_rear * thick
 
         Fm_mag = float(np.linalg.norm(total_rf_main))
         Fr_mag = float(np.linalg.norm(total_rf_rear))
