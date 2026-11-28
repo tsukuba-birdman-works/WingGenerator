@@ -89,7 +89,7 @@ class SpindleCAMEngine:
         final_truss_holes = rib_res.final_truss_holes
         diag_poly_pts_list = rib_res.diag_poly_pts_list
 
-        d_m = float(params.get('spar_hole_dia', '0.0'))
+        d_m = float(getattr(rib_res, 'spar_hole_dia', params.get('spar_hole_dia', '0.0')) or 0.0)
         d_f = float(params.get('front_spar_dia', '0.0'))
         d_r = float(params.get('rear_spar_dia', '0.0'))
 
@@ -120,7 +120,7 @@ class SpindleCAMEngine:
             return [(float(pt[0] - origin_pt[0]), float(pt[1] - origin_pt[1])) for pt in pts]
 
         # 2. Process Inner Holes
-        if d_m > 0:
+        if d_m > 0 and len(rib_res.hole_m) > 0:
             r_cut = (d_m / 2.0) - tool_radius
             if r_cut <= 0.05:
                 warnings.append(f"Main Spar Hole (dia {d_m}mm) is too small for tool (dia {tool_dia}mm)")
@@ -128,7 +128,7 @@ class SpindleCAMEngine:
                 pts = [(r_cut * np.cos(t), r_cut * np.sin(t)) for t in np.linspace(0, 2*np.pi, 64)]
                 inner_toolpaths.append(("Main Spar Hole", pts, False, False, None))
 
-        if d_f > 0 and c_f_shifted is not None:
+        if d_f > 0 and c_f_shifted is not None and len(rib_res.hole_f) > 0:
             r_cut = (d_f / 2.0) - tool_radius
             if r_cut <= 0.05:
                 warnings.append(f"Front Spar Hole (dia {d_f}mm) is too small for tool (dia {tool_dia}mm)")
@@ -136,7 +136,7 @@ class SpindleCAMEngine:
                 pts = [(c_f_shifted[0] + r_cut * np.cos(t), c_f_shifted[1] + r_cut * np.sin(t)) for t in np.linspace(0, 2*np.pi, 64)]
                 inner_toolpaths.append(("Front Spar Hole", pts, False, False, None))
 
-        if d_r > 0 and c_r_shifted is not None:
+        if d_r > 0 and c_r_shifted is not None and len(rib_res.hole_r) > 0:
             r_cut = (d_r / 2.0) - tool_radius
             if r_cut <= 0.05:
                 warnings.append(f"Rear Spar Hole (dia {d_r}mm) is too small for tool (dia {tool_dia}mm)")
@@ -144,7 +144,7 @@ class SpindleCAMEngine:
                 pts = [(c_r_shifted[0] + r_cut * np.cos(t), c_r_shifted[1] + r_cut * np.sin(t)) for t in np.linspace(0, 2*np.pi, 64)]
                 inner_toolpaths.append(("Rear Spar Hole", pts, False, False, None))
 
-        if d_b1 > 0:
+        if d_b1 > 0 and len(rib_res.hole_b1) > 0:
             c_b1_shifted = rib_res.c_b1 - origin_pt
             r_cut = (d_b1 / 2.0) - tool_radius
             if r_cut <= 0.05:
@@ -153,7 +153,7 @@ class SpindleCAMEngine:
                 pts = [(c_b1_shifted[0] + r_cut * np.cos(t), c_b1_shifted[1] + r_cut * np.sin(t)) for t in np.linspace(0, 2*np.pi, 64)]
                 inner_toolpaths.append(("Bolt 1 Hole", pts, False, False, None))
 
-        if d_b2 > 0:
+        if d_b2 > 0 and len(rib_res.hole_b2) > 0:
             c_b2_shifted = rib_res.c_b2 - origin_pt
             r_cut = (d_b2 / 2.0) - tool_radius
             if r_cut <= 0.05:

@@ -1,0 +1,22 @@
+{
+    "E": 15.0,
+    "nu": 0.3,
+    "allow_stress": 0.3,
+    "str_enabled": true,
+    "str_E": 10000.0,
+    "plank_enabled": true,
+    "plank_E": 15.0,
+    "rc_enabled": true,
+    "rc_E": 100000.0,
+    "load_mode": 1,
+    "airspeed": 8.0,
+    "aoa": 3.0,
+    "load_factor": 1.0,
+    "solver": 0,
+    "rho": 1.225,
+    "scale_by_rib_spacing": true,
+    "subtract_washout": true,
+    "show_rf": true,
+    "disp_scale": 0,
+    "fix_color": false
+}

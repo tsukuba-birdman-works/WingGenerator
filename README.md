@@ -1,4 +1,4 @@
-# WingGenerator (Ver.1.1.1)
+# WingGenerator (Ver.1.1.2)
 
 TBW機・人力飛行機・UAV向けの **翼二次構造設計・加工データ生成・重量積算・強度解析** を統合した PySide6 CAD/CAM デスクトップアプリケーションです。
 
@@ -54,18 +54,18 @@ python3 run_batch_pyside.py
 
 - **左パネル（11タブ構成）**:
   - `翼全体`: 翼名、半スパン、接合部長、リブ区間長、右左翼、取り付け迎角、翼根/翼端翼型・弦長・主桁位置・ねじり下げ角、前縁補完、`Generate Positions`
-  - `桁`: 主桁（水平外径 `dh` / 垂直外径 `dv` / 内径）、フロントスパ、リアスパ（途中打ち切り・主桁接続位置指定対応）、翼根/翼端ボルト穴＋スペーサー
+  - `桁`: 主桁（翼根/翼端 テーパー外径対応: 水平外径 `dh_root`/`tip`、垂直外径 `dv_root`/`tip`、接合部線形補外、内径）、フロントスパ、リアスパ（途中打ち切り・主桁接続位置指定対応）、翼根/翼端ボルト穴＋スペーサー
   - `プランク・後縁`: プランク範囲/切り出し範囲/厚み、後縁カット・オーバーラップ・カーボンキャップ、後縁バルサ、ストリンガー（A〜E、プランク一体化／DXF断面指定対応）
-  - `リブ`: 肉抜きトラス数・梁厚み・各種マージン・フィレット・個別縮小率（カンマ区切り）、翼根/翼端カーボンリブ（Inner/Outer）、リブキャップ（RC1/RC2）
+  - `リブ`: 肉抜きトラス数・梁厚み・各種マージン・フィレット・個別縮小率（カンマ区切り）、翼根/翼端カーボンリブ（Inner/Outer、範囲指定%・トラス穴包含対応）、リブキャップ（RC1/RC2）
   - `Xブレース・コネクタ`: Xブレース範囲 A/B/C（`自動設定`対応）・主桁オフセット、接合部スリーブ（`Foam+Cap` / `Carbon Cylinder`）、斜めコネクタ、V/Y形状コネクタ
   - `ジグ`: 組み立て治具の配置 Y 位置・ベース高さ/厚み・壁厚・ピラー角・スロット寸法
   - `Tabs & Supports`: スピンドルCNC切削時の固定タブ（Inner/Outerタブ、角度 `Z Angle`、除外範囲）、`Main Spar E-Support`、`F/R Spar Tabs`
   - `CNC`: 3軸スピンドル工具径・板厚・送り速度・回転数・切削方向（`Conventional` / `Climb`）、ツール設定 JSON の読込/保存、対象選択チェックリスト、Gコード（`.gcode`）一括出力
-  - `Foam`: 開始/終了リブと対象（`Plank` / `TE Part`）・カーフ・ワイヤー長等を指定して **4-Axis Foam CAM** を直接起動
+  - `Foam`: 開始/終了リブと対象（`Plank` / `TE Part`）・カーフ・ワイヤー長・開始位置移動（G0/G1）・熱線出力 S値（初期値1000）等を指定して **4-Axis Foam CAM** を直接起動
   - `DXF`: 出力レイヤー選択・対象リブ/治具チェックリスト・`All in one DXF` オプションによる DXF 一括エクスポート
   - `Export3D`: 出力部品/PBR材質選択、3Dモデル（`.glb` / `.obj`）エクスポート、および **Weight Calculator** 連携起動
 - **右パネル（PySide6 2D / 3D CAD ビューポート）**:
-  - **Mode**: `2D Preview` / `3D Single Model` / `3D Full Wing`（パーツ表示 `Ribs` / `Spars` / `Skins` 切替）
+  - **Mode**: `2D Preview` / `2D Planform (平面形)` / `3D Single Model` / `3D Full Wing`（パーツ表示 `Ribs` / `Spars` / `Skins` 切替）
   - **Style**: `Auto (Tab)` / `Standard` / `Tabs & Supports` / `CNC Toolpath`（3D時は色分け・実機マテリアル・グレー・ワイヤーフレームの4種）
   - **背景色 (`BG:` / キー `B`)**: `Dark` / `Gray (CAD)` / `Light (White)` / `Navy` / `Custom...`（黒いカーボン材を見やすく確認可能）
   - **個別リブ調整・干渉警告**: リブごとの局所トラス角度上書き（`Angle` + `Set`）、外形干渉時の赤色警告表示
@@ -76,7 +76,7 @@ Batch モードから `Plank` または `TE Part` 断面を引き継ぐか DXF �
 
 - `Left Tower (XY)` / `Right Tower (AZ)` の 2D CAD ベクタービューと **3D ルールドサーフェス（線織面）プレビュー**
 - マウスホイール拡大・右/中ドラッグパン・ダブルクリック全体表示・緑 `✕` エントリー点の直接ドラッグ移動
-- `Custom Plank Path`（プランク専用パス）、`Simplify TE (2-DOF)`（後縁材中心断面 2軸簡略化 ON/OFF → OFF で 4-DOF テーパーカット）、回転角 `自動最適化`、`Reverse Direction`、`Smooth Curves`、スピンドル `M3` / `M4 (Dynamic/Laser)` 対応
+- `Custom Plank Path`（プランク専用パス）、`Simplify TE (2-DOF)`（後縁材中心断面 2軸簡略化 ON/OFF → OFF で 4-DOF テーパーカット）、回転角 `自動最適化`、`Reverse Direction`、`Smooth Curves`、開始位置移動（`G0 早送り` / `G1 直線移動`＋送り速度）、スピンドル `M3` / `M4 (Dynamic/Laser)`・熱線出力 `S` 値（初期値1000）対応
 
 ### 3. Wingtip Fin Gen（翼端フィン／ウイングレット設計）
 - **6種のフィン形状**: `Horner Upward`, `Horner Downward`, `Symmetrical`, `Flat / Standard`, `Round Dome`, `Winglet`

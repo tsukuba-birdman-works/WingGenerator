@@ -22,14 +22,16 @@ class Wing3DBuilder:
         rib_orig_pts_list = []  # 各リブのオフセットなし翻型輪郭点列（両面テープ計算用）
         other_meshes = {}
 
-        # 1. 通常リブのジオメトリ情報を生成
+        is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+
+        # 1. 通常リブのジオメトリ情報を生成 (根リブ基準)
         for i, y_local in enumerate(self.p['y_positions']):
-            res, c_m, y_ext = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
+            res, c_m, y_ext, y_start, thick = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
 
             # Ribs
             rel_outline = self._to_rel(res[0], c_m)
             rel_holes = [self._to_rel(h, c_m) for h in [res[2], res[4], res[6], res[16], res[18]] + res[7] + res[8] + res[19] if len(h) > 0]
-            scene_rib_data.append((y_local + self.p['joint_length'], self.p['rib_thick'], rel_outline, rel_holes, 'Ribs'))
+            scene_rib_data.append((y_start, thick, rel_outline, rel_holes, 'Ribs'))
 
             # オフセットなし元翻型輪郭（final_rib_orig = res[20]）
             orig_pts = np.array(res.final_rib_orig)
@@ -42,7 +44,7 @@ class Wing3DBuilder:
             # リアスパは打ち切り開始点以前のみ rear_spar_centers に追加する
             # （打ち切り区間の斜めコネクタは _generate_diag_connector_mesh で独立生成）
             if self.p['rear_spar_dia'] > 0 and len(res[4]) > 0:
-                y_global_rib = (y_local + self.p.get('joint_length', 0.0))
+                y_global_rib = y_local
                 cutoff_active = self.p.get('rear_spar_cutoff_act', False)
                 y_start_cutoff = self.p.get('rear_spar_cutoff_start', 500.0)
                 if not cutoff_active or y_global_rib <= y_start_cutoff:
@@ -53,16 +55,20 @@ class Wing3DBuilder:
             bolt_inner = self.p.get('bolt_spacer_inner_dia', 3.0) / 2.0
             bolt_len = self.p.get('bolt_spacer_length', 10.0)
 
-            is_root = (i == 0)
-            is_tip = (i == len(self.p['y_positions']) - 1)
+            if is_center:
+                is_tip = (i == 0) or (i == len(self.p['y_positions']) - 1)
+                is_root = abs(y_local) < 1e-3
+            else:
+                is_root = (i == 0)
+                is_tip = (i == len(self.p['y_positions']) - 1)
             b1 = self.p.get('root_bolt1', (0,0,0)) if is_root else (self.p.get('tip_bolt1', (0,0,0)) if is_tip else (0,0,0))
             b2 = self.p.get('root_bolt2', (0,0,0)) if is_root else (self.p.get('tip_bolt2', (0,0,0)) if is_tip else (0,0,0))
             
             if b1[2] > 0:
                 bolt1_outer = b1[2] / 2.0
                 cx, cy = res.c_b1[0] - c_m[0], res.c_b1[1] - c_m[1]
-                y_center = y_ext + self.p['rib_thick'] / 2.0
-                actual_len1 = min(bolt_len, self.p['rib_thick'])
+                y_center = y_start + thick / 2.0
+                actual_len1 = min(bolt_len, thick)
                 p_start = [cx, y_center - actual_len1/2.0, cy]
                 p_end = [cx, y_center + actual_len1/2.0, cy]
                 spacer_mesh = Wing3DExporter.generate_pipe_mesh([p_start, p_end], bolt1_outer, bolt_inner)
@@ -72,8 +78,8 @@ class Wing3DBuilder:
             if b2[2] > 0:
                 bolt2_outer = b2[2] / 2.0
                 cx, cy = res.c_b2[0] - c_m[0], res.c_b2[1] - c_m[1]
-                y_center = y_ext + self.p['rib_thick'] / 2.0
-                actual_len2 = min(bolt_len, self.p['rib_thick'])
+                y_center = y_start + thick / 2.0
+                actual_len2 = min(bolt_len, thick)
                 p_start = [cx, y_center - actual_len2/2.0, cy]
                 p_end = [cx, y_center + actual_len2/2.0, cy]
                 spacer_mesh = Wing3DExporter.generate_pipe_mesh([p_start, p_end], bolt2_outer, bolt_inner)
@@ -100,39 +106,48 @@ class Wing3DBuilder:
 
             # Rib Caps
             if self.p['export_rib_caps']:
-                y_global = y_local + self.p['joint_length']
                 rc1_pts, rc2_pts = res[23]
                 if self.p['rc1_act'] and self.p['rc1_width'] > 0:
-                    y_start = y_global + self.p['rib_thick']/2.0 - self.p['rc1_width']/2.0
-                    for pts in rc1_pts: scene_rib_data.append((y_start, self.p['rc1_width'], self._to_rel(pts, c_m), [], 'Rib_Cap'))
+                    y_start_rc = y_start + thick/2.0 - self.p['rc1_width']/2.0
+                    for pts in rc1_pts: scene_rib_data.append((y_start_rc, self.p['rc1_width'], self._to_rel(pts, c_m), [], 'Rib_Cap'))
                 if self.p['rc2_act'] and self.p['rc2_width'] > 0:
-                    y_start = y_global + self.p['rib_thick']/2.0 - self.p['rc2_width']/2.0
-                    for pts in rc2_pts: scene_rib_data.append((y_start, self.p['rc2_width'], self._to_rel(pts, c_m), [], 'Rib_Cap'))
+                    y_start_rc = y_start + thick/2.0 - self.p['rc2_width']/2.0
+                    for pts in rc2_pts: scene_rib_data.append((y_start_rc, self.p['rc2_width'], self._to_rel(pts, c_m), [], 'Rib_Cap'))
 
             # TE Balsa
             if self.p.get('export_te_balsa', True) and self.p.get('te_balsa_act', False):
                 te_balsa_pts = getattr(res, 'te_balsa_pts', None)
                 if te_balsa_pts is not None and len(te_balsa_pts) > 0:
                     balsa_thick = float(self.p.get('te_balsa_thick', 1.0))
-                    y_global = y_local + self.p['joint_length']
                     rel_balsa = self._to_rel(te_balsa_pts, c_m)
                     te_balsa_holes = getattr(res, 'te_balsa_holes', None) or []
                     rel_balsa_holes = [self._to_rel(bh, c_m) for bh in te_balsa_holes if len(bh) >= 3]
                     # Sandwich: 2 plates on both sides of the rib
-                    scene_rib_data.append((y_global - balsa_thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
-                    scene_rib_data.append((y_global + self.p['rib_thick'], balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
+                    scene_rib_data.append((y_start - balsa_thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
+                    scene_rib_data.append((y_start + thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
 
         # 2. カーボンリブのジオメトリ情報を生成
         if self.p['export_carbon_ribs']:
             self._generate_carbon_ribs_data(scene_rib_data)
 
-        # 3. 各パーツのメッシュを生成
-        if self.p['joint_length'] > 0: main_spar_centers.insert(0, [0.0, 0.0, 0.0])
+        # 3. 各パーツのメッシュを生成 (根リブ基準: 根リブ Y=0.0。接合部長がある場合は根リブから内側 -joint_length に延伸)
+        joint_len = float(self.p.get('joint_length', 0.0) or 0.0)
+        if not is_center and joint_len > 0:
+            main_spar_centers.insert(0, [0.0, -joint_len, 0.0])
         if self.p['export_main_spar']:
-            dh, dv = self.p['spar_hole_dia'], self.p.get('spar_hole_dv', 0.0)
-            if dv <= 0: dv = dh
-            inner = self.p.get('main_spar_inner_dia', dh - 2.0)
-            other_meshes["Main_Spar"] = Wing3DExporter.generate_pipe_mesh(main_spar_centers, (dh / 2.0, dv / 2.0), (inner / 2.0, inner / 2.0))
+            outer_radii = []
+            inner_radii = []
+            dh_root, dv_root = self.engine.get_main_spar_dia_at_y(self.p, 0.0)
+            inner_val = float(self.p.get('main_spar_inner_dia', 0.0) or 0.0)
+            wall_thick_h = (dh_root - inner_val) / 2.0 if inner_val > 0 else 1.0
+            wall_thick_v = (dv_root - inner_val) / 2.0 if inner_val > 0 else 1.0
+            if wall_thick_h <= 0: wall_thick_h = 1.0
+            if wall_thick_v <= 0: wall_thick_v = 1.0
+            for pt in main_spar_centers:
+                dh_i, dv_i = self.engine.get_main_spar_dia_at_y(self.p, pt[1])
+                outer_radii.append((dh_i / 2.0, dv_i / 2.0))
+                inner_radii.append((max(0.1, dh_i / 2.0 - wall_thick_h), max(0.1, dv_i / 2.0 - wall_thick_v)))
+            other_meshes["Main_Spar"] = Wing3DExporter.generate_pipe_mesh(main_spar_centers, outer_radii, inner_radii)
         if self.p['export_front_spar']:
             inner = self.p.get('front_spar_inner_dia', self.p['front_spar_dia'] - 2.0) / 2.0
             other_meshes["Front_Spar"] = Wing3DExporter.generate_pipe_mesh(front_spar_centers, self.p['front_spar_dia'] / 2.0, inner)
@@ -244,26 +259,54 @@ class Wing3DBuilder:
 
     def _generate_rib_at_y(self, y_local, rib_index, thickness, is_carbon=False, te_cut_override=None):
         res = self.engine.generate_rib_at_y(self.p, y_local, rib_index, thickness, is_carbon, te_cut_override)
-        y_global = y_local + self.p['joint_length']
-        is_tip = (rib_index == len(self.p['y_positions']) - 1)
-        y_ext = y_global + thickness if is_tip else y_global
-        return res, res.c_m, y_ext
+        is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+        wing_type = self.p.get('wing_type', 'Right')
+        total_ribs = len(self.p['y_positions'])
+        align_mode = self.p.get('rib_extrude_align', '中心に合わせる')
+
+        # 根リブ基準: y_s, y_e がそのまま根リブからの区間
+        y_s, y_e = self.engine.get_rib_extrude_range(y_local, rib_index, total_ribs, thickness, align_mode, wing_type)
+        y_global_start = y_s
+        y_global_end = y_e
+
+        if rib_index == 0 or rib_index == total_ribs - 1:
+            y_ext = y_local
+        else:
+            y_ext = (y_global_start + y_global_end) / 2.0
+
+        return res, res.c_m, y_ext, y_global_start, (y_global_end - y_global_start)
 
     def _generate_carbon_ribs_data(self, scene_rib_data):
         c_thick, t_rib = self.p['cr_thick'], self.p['rib_thick']
+        is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+        wing_type = self.p.get('wing_type', 'Right')
+        total_ribs = len(self.p['y_positions'])
+        align_mode = self.p.get('rib_extrude_align', '中心に合わせる')
+
         for cconf in self.p['carbon_rib_configs']:
             if not cconf['act']: continue
-            idx, y_local = cconf['idx'], self.p['y_positions'][cconf['idx']]
-            y_global = y_local + self.p['joint_length']
+            idx = cconf['idx']
+            if idx >= total_ribs: continue
+            y_local = self.p['y_positions'][idx]
             
-            y_3d = y_global
-            if cconf['loc'] == 'root':
-                y_3d = (y_global + t_rib) if cconf['pos'] == 'inner' else (y_global - c_thick)
+            # 根リブ基準
+            y_s, y_e = self.engine.get_rib_extrude_range(y_local, idx, total_ribs, t_rib, align_mode, wing_type)
+            y_std_start = y_s
+            y_std_end = y_e
+
+            if is_center and idx == 0:  # Left tip
+                y_3d = y_std_end if cconf['pos'] == 'inner' else (y_std_start - c_thick)
+            elif is_center and idx == total_ribs - 1:  # Right tip
+                y_3d = (y_std_start - c_thick) if cconf['pos'] == 'inner' else y_std_end
+            elif cconf['loc'] == 'root':
+                y_3d = y_std_end if cconf['pos'] == 'inner' else (y_std_start - c_thick)
             elif cconf['loc'] == 'tip':
-                y_3d = (y_global - c_thick) if cconf['pos'] == 'inner' else (y_global + t_rib)
+                y_3d = (y_std_start - c_thick) if cconf['pos'] == 'inner' else y_std_end
+            else:
+                y_3d = y_std_end if cconf['pos'] == 'inner' else (y_std_start - c_thick)
 
             te_cut_override = self.p['te_cut'] if cconf['te'] else 0.0
-            res, c_m, _ = self._generate_rib_at_y(y_local, idx, c_thick, is_carbon=True, te_cut_override=te_cut_override)
+            res, c_m, _, _, _ = self._generate_rib_at_y(y_local, idx, c_thick, is_carbon=True, te_cut_override=te_cut_override)
             
             rel_outline = self._to_rel(res[0], c_m)
             rel_holes = [self._to_rel(h, c_m) for h in [res[2], res[4], res[6], res[16], res[18]] + res[7] + res[8] + res[19] if len(h) > 0]
@@ -282,15 +325,20 @@ class Wing3DBuilder:
             if y_val < rear_spar_centers[0][1]: return np.array(rear_spar_centers[0])
             return np.array(rear_spar_centers[-1])
 
-        R_main, r_conn = self.p['spar_hole_dia'] / 2.0, self.p['rear_spar_dia'] / 2.0
+        r_conn = self.p['rear_spar_dia'] / 2.0
 
         # Construct solid representation of main and rear spars for boolean difference
-        solid_main = Wing3DExporter.generate_swept_mesh(main_spar_centers, R_main)
+        main_radii = [self.engine.get_main_spar_dia_at_y(self.p, pt[1])[0] / 2.0 for pt in main_spar_centers]
+        solid_main = Wing3DExporter.generate_swept_mesh(main_spar_centers, main_radii)
         solid_rear = Wing3DExporter.generate_swept_mesh(rear_spar_centers, r_conn)
         sub_meshes = [m for m in [solid_main, solid_rear] if m is not None]
 
         for i, (y_c, conn_type) in enumerate(self.p['connectors']):
             if y_c is None or y_c == '': continue # パラメータが空の場合はスキップ
+            try:
+                y_c = float(y_c)
+            except (ValueError, TypeError):
+                continue
             if self.p.get('rear_spar_cutoff_act', False):
                 y_conn_end = self.p.get('rear_spar_main_conn', 800.0)
                 if self.p.get('rear_spar_cutoff_start', 500.0) < y_conn_end and y_c > y_conn_end:
@@ -308,12 +356,14 @@ class Wing3DBuilder:
                 y_down = y_outer if inner_goes_up else y_inner
                 
                 # --- Upper Pipe ---
+                dh_up, dv_up = self.engine.get_main_spar_dia_at_y(self.p, y_up)
                 p_rear_center_up = get_rear_pt(y_up)
-                p_end_upper = np.array([0.0, y_up, R_main - r_conn])
+                p_end_upper = np.array([0.0, y_up, dv_up / 2.0 - r_conn])
                 
                 # --- Lower Pipe ---
+                dh_down, dv_down = self.engine.get_main_spar_dia_at_y(self.p, y_down)
                 p_rear_center_down = get_rear_pt(y_down)
-                p_end_lower = np.array([0.0, y_down, -R_main + r_conn])
+                p_end_lower = np.array([0.0, y_down, -dv_down / 2.0 + r_conn])
                 
                 inner = self.p.get('rear_spar_inner_dia', r_conn*2 - 2.0) / 2.0
                 # リアスパー中心軸から主桁内部までパイプを生成し、ブーリアン差分で両スパーとの重複を除去
@@ -329,9 +379,10 @@ class Wing3DBuilder:
                 meshes[f"Connector_{i}_upper"] = conn_upper
                 
             else:  # Y-Shape
+                dh_c, dv_c = self.engine.get_main_spar_dia_at_y(self.p, y_c)
                 p_rear_center = get_rear_pt(y_c)
-                p_end_lower = np.array([0.0, y_c, -R_main + r_conn])
-                p_end_upper = np.array([0.0, y_c, R_main - r_conn])
+                p_end_lower = np.array([0.0, y_c, -dv_c / 2.0 + r_conn])
+                p_end_upper = np.array([0.0, y_c, dv_c / 2.0 - r_conn])
                 
                 # 1. リアスパー中心軸から主桁下面へのパイプ（主桁・リアスパーとブーリアンで交差除去）
                 inner = self.p.get('rear_spar_inner_dia', r_conn*2 - 2.0) / 2.0
@@ -353,23 +404,26 @@ class Wing3DBuilder:
         p1_r, p2_r = np.array(rear_spar_centers[0]), np.array(rear_spar_centers[-1])
         def get_rear_pt(y): return p1_r + ((y - p1_r[1]) / (p2_r[1] - p1_r[1]) if p2_r[1] != p1_r[1] else 0) * (p2_r - p1_r)
 
-        R_main, r_rear = self.p['spar_hole_dia'] / 2.0, self.p['rear_spar_dia'] / 2.0
+        r_rear = self.p['rear_spar_dia'] / 2.0
         
         # Construct solid representation of main and rear spars for boolean difference
-        solid_main = Wing3DExporter.generate_swept_mesh(main_spar_centers, R_main)
+        main_radii = [self.engine.get_main_spar_dia_at_y(self.p, pt[1])[0] / 2.0 for pt in main_spar_centers]
+        solid_main = Wing3DExporter.generate_swept_mesh(main_spar_centers, main_radii)
         solid_rear = Wing3DExporter.generate_swept_mesh(rear_spar_centers, r_rear)
         sub_meshes = [m for m in [solid_main, solid_rear] if m is not None]
 
         for i, active, Y_m, Y_r, R_diag in [(1, self.p['diag1_active'], self.p['diag1_y_main'], self.p['diag1_y_rear'], self.p['rear_spar_dia']/2.0),
                                              (2, self.p['diag2_active'], self.p['diag2_y_main'], self.p['diag2_y_rear'], self.p['rear_spar_dia']/2.0)]:
             if not active: continue
+            dh_m, _ = self.engine.get_main_spar_dia_at_y(self.p, Y_m)
+            R_main_m = dh_m / 2.0
             p_m, p_r = np.array([0.0, Y_m, 0.0]), get_rear_pt(Y_r)
             vec_xz = np.array([p_r[0] - p_m[0], 0.0, p_r[2] - p_m[2]])
             dist_xz = np.linalg.norm(vec_xz)
             if dist_xz > 1e-5:
                 u_xz = vec_xz / dist_xz
                 # 始点と終点を、各スパーの半径分だけ内側にオフセット
-                p_start, p_end = p_m + u_xz * (R_main - R_diag), p_r - u_xz * (r_rear - R_diag)
+                p_start, p_end = p_m + u_xz * (R_main_m - R_diag), p_r - u_xz * (r_rear - R_diag)
                 if np.linalg.norm(p_end - p_start) > 1e-5:
                     # Use diag1 or diag2 inner dia depending on the diag loop. We don't have the index easily here, so we use diag1 as default.
                     inner = self.p.get('rear_spar_inner_dia', R_diag*2 - 2.0) / 2.0
@@ -397,9 +451,14 @@ class Wing3DBuilder:
         wire_idx = 0
         main_wraps = set()
         conn_wraps = set()
-
+        wing_span_val = float(self.p.get('wing_span', 0.0) or 0.0)
         for y_s, y_e, offset in self.p['xb_zones']:
             if y_s is None or y_e is None: continue
+            try:
+                y_s = float(y_s)
+                y_e = float(y_e)
+            except (ValueError, TypeError):
+                continue
             if self.p.get('rear_spar_cutoff_act', False):
                 y_conn_end = self.p.get('rear_spar_main_conn', 800.0)
                 if self.p.get('rear_spar_cutoff_start', 500.0) < y_conn_end and (y_s > y_conn_end or y_e > y_conn_end):
@@ -417,9 +476,8 @@ class Wing3DBuilder:
 
             for y_val in (y_m_s, y_m_e):
                 if y_val not in main_wraps:
-                    # 主桁巻き付け部を楕円パイプに変更 (主桁形状に合わせる)
-                    dh, dv = self.p['spar_hole_dia'], self.p.get('spar_hole_dv', self.p['spar_hole_dia'])
-                    if dv <= 0: dv = dh
+                    # 主桁巻き付け部を楕円パイプに変更 (局所主桁形状に合わせる)
+                    dh, dv = self.engine.get_main_spar_dia_at_y(self.p, y_val)
                     wrap_m = Wing3DExporter.generate_pipe_mesh([[0.0, y_val - wire_radius, 0.0], [0.0, y_val + wire_radius, 0.0]], (dh/2.0 + wire_radius*2, dv/2.0 + wire_radius*2), (dh/2.0, dv/2.0))
                     if wrap_m: meshes[f"XBraceWire_WrapM_{wire_idx}"] = wrap_m
                     main_wraps.add(y_val); wire_idx += 1
@@ -443,10 +501,12 @@ class Wing3DBuilder:
                     if wrap_c: meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
                     conn_wraps.add(y_c); wire_idx += 1
 
-            p_m1 = np.array([0.0, y_m_s, 0.0]) + u_s * (R_main + wire_radius)
+            R_main_s = self.engine.get_main_spar_dia_at_y(self.p, y_m_s)[0] / 2.0
+            R_main_e = self.engine.get_main_spar_dia_at_y(self.p, y_m_e)[0] / 2.0
+            p_m1 = np.array([0.0, y_m_s, 0.0]) + u_s * (R_main_s + wire_radius)
             p_c1 = c_wrap_e + np.array([0.0, 0.0, r_conn + wire_radius])
             p_c2 = c_wrap_s + np.array([0.0, 0.0, -(r_conn + wire_radius)])
-            p_m2 = np.array([0.0, y_m_e, 0.0]) + u_e * (R_main + wire_radius)
+            p_m2 = np.array([0.0, y_m_e, 0.0]) + u_e * (R_main_e + wire_radius)
             
             meshes[f"XBraceWire_{wire_idx}"] = Wing3DExporter.generate_swept_mesh([p_m1, p_c1], wire_radius); wire_idx += 1
             meshes[f"XBraceWire_{wire_idx}"] = Wing3DExporter.generate_swept_mesh([p_c2, p_m2], wire_radius); wire_idx += 1
@@ -464,7 +524,8 @@ class Wing3DBuilder:
 
         y_conn_global = self.p.get('rear_spar_main_conn', 800.0)
         r_pipe = self.p['rear_spar_dia'] / 2.0
-        R_main = self.p['spar_hole_dia'] / 2.0
+        dh_conn, _ = self.engine.get_main_spar_dia_at_y(self.p, y_conn_global)
+        R_main = dh_conn / 2.0
         inner = self.p.get('rear_spar_inner_dia', self.p['rear_spar_dia'] - 2.0) / 2.0
 
         # 打ち切り開始点の3D座標（rear_spar_centers の最後の点）
@@ -493,7 +554,7 @@ class Wing3DBuilder:
         diag_mesh = Wing3DExporter.generate_pipe_mesh([p_start.tolist(), p_end.tolist()], r_pipe, inner)
 
         # Boolean差分: 主桁・リアスパとの交差部分を除去してきれいな接合にする
-        solid_main = Wing3DExporter.generate_swept_mesh([[0.0, 0.0, 0.0], [0.0, y_conn_global + R_main, 0.0]], R_main)
+        solid_main = Wing3DExporter.generate_swept_mesh([[0.0, 0.0, 0.0], [0.0, y_conn_global + R_main, 0.0]], [self.engine.get_main_spar_dia_at_y(self.p, 0.0)[0] / 2.0, R_main])
         solid_rear = Wing3DExporter.generate_swept_mesh(rear_spar_centers, r_pipe) if len(rear_spar_centers) >= 2 else None
         sub_meshes = [m for m in [solid_main, solid_rear] if m is not None]
 
@@ -509,6 +570,8 @@ class Wing3DBuilder:
         import trimesh
         import numpy as np
 
+        is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+        joint_len = float(self.p.get('joint_length', 0.0) or 0.0)
         R_in = self.p['spar_hole_dia'] / 2.0
 
         for i, js in enumerate(joint_sleeves):
@@ -524,50 +587,91 @@ class Wing3DBuilder:
             t1 = js['t1']
             t2 = js['t2']
 
-            if R_out <= R_in: continue
+            # 根リブ基準: 右翼・左翼の場合、主桁接合部は [-joint_len, 0] に延伸される
+            # スリーブの start/end は接合部先端からの位置 (0 ~ joint_len)
+            if not is_center and joint_len > 0:
+                y_s_actual = -joint_len + y_start
+                y_e_actual = -joint_len + y_end
+            else:
+                y_s_actual = y_start
+                y_e_actual = y_end
+
+            dh_s, dv_s = self.engine.get_main_spar_dia_at_y(self.p, y_s_actual)
+            dh_e, dv_e = self.engine.get_main_spar_dia_at_y(self.p, y_e_actual)
+            r_in_s = (dh_s / 2.0, dv_s / 2.0)
+            r_in_e = (dh_e / 2.0, dv_e / 2.0)
+            r_in_full = [r_in_s, r_in_e]
+
+            if R_out <= max(r_in_s[0], r_in_s[1], r_in_e[0], r_in_e[1]): continue
 
             # 楕円対応のパイプ生成ヘルパー (内径楕円、外径真円に対応)
             # generate_pipe_mesh は Y 軸に沿ってパイプを生成する
-            def place_elliptical_pipe(r_in_tuple, r_out_tuple, height, y_center):
+            def place_elliptical_pipe(r_in_tuple_or_list, r_out_tuple_or_list, height, y_center):
                 if height <= 0: return None
                 pts = [[0.0, y_center - height/2.0, 0.0], [0.0, y_center + height/2.0, 0.0]]
-                return Wing3DExporter.generate_pipe_mesh(pts, r_out_tuple, r_in_tuple)
+                return Wing3DExporter.generate_pipe_mesh(pts, r_out_tuple_or_list, r_in_tuple_or_list)
 
             js_type = js.get('type', 'Foam+Cap')
-            
-            # R_in は楕円なので水平・垂直で分ける
-            dh, dv = self.p['spar_hole_dia'], self.p.get('spar_hole_dv', self.p['spar_hole_dia'])
-            if dv <= 0: dv = dh
-            r_in_ell = (dh / 2.0, dv / 2.0)
-            
-            # 外径は真円
             r_out_circ = (R_out, R_out)
+            y_mid = (y_s_actual + y_e_actual) / 2.0
 
             if js_type == 'Carbon Cylinder':
                 # Type 2: Just carbon cloth, inner = Ellipse, outer = Circle
-                skin_mesh = place_elliptical_pipe(r_in_ell, r_out_circ, L, (y_start + y_end) / 2.0)
+                skin_mesh = place_elliptical_pipe(r_in_full, r_out_circ, L, y_mid)
                 if skin_mesh: meshes[f"JointSleeve_Skin_{i}"] = skin_mesh
             else:
                 # Type 1: Foam + Caps
                 r_skin_in_circ = (R_out - t2, R_out - t2)
                 
                 # 1. Skin (Outer cylinder) - 完全な真円チューブ
-                skin_mesh = place_elliptical_pipe(r_skin_in_circ, r_out_circ, L, (y_start + y_end) / 2.0)
+                skin_mesh = place_elliptical_pipe(r_skin_in_circ, r_out_circ, L, y_mid)
                 if skin_mesh: meshes[f"JointSleeve_Skin_{i}"] = skin_mesh
 
                 # 2. Caps (CFRP Plates) - 内側楕円、外側真円
                 if t1 > 0:
-                    cap_s = place_elliptical_pipe(r_in_ell, r_out_circ, t1, y_start + t1 / 2.0)
+                    cap_s_mid = y_s_actual + t1 / 2.0
+                    dh_cs, dv_cs = self.engine.get_main_spar_dia_at_y(self.p, cap_s_mid)
+                    cap_s = place_elliptical_pipe((dh_cs / 2.0, dv_cs / 2.0), r_out_circ, t1, cap_s_mid)
                     if cap_s: meshes[f"JointSleeve_CapS_{i}"] = cap_s
 
-                    cap_e = place_elliptical_pipe(r_in_ell, r_out_circ, t1, y_end - t1 / 2.0)
+                    cap_e_mid = y_e_actual - t1 / 2.0
+                    dh_ce, dv_ce = self.engine.get_main_spar_dia_at_y(self.p, cap_e_mid)
+                    cap_e = place_elliptical_pipe((dh_ce / 2.0, dv_ce / 2.0), r_out_circ, t1, cap_e_mid)
                     if cap_e: meshes[f"JointSleeve_CapE_{i}"] = cap_e
 
                 # 3. Foam (Core) - 内側楕円、外側真円
                 foam_L = L - 2 * t1
-                if foam_L > 0 and R_out - t2 > max(dh/2.0, dv/2.0):
-                    foam_mesh = place_elliptical_pipe(r_in_ell, r_skin_in_circ, foam_L, (y_start + y_end) / 2.0)
+                if foam_L > 0 and R_out - t2 > max(dh_s/2.0, dv_s/2.0, dh_e/2.0, dv_e/2.0):
+                    dh_fs, dv_fs = self.engine.get_main_spar_dia_at_y(self.p, y_s_actual + t1)
+                    dh_fe, dv_fe = self.engine.get_main_spar_dia_at_y(self.p, y_e_actual - t1)
+                    r_in_foam = [(dh_fs / 2.0, dv_fs / 2.0), (dh_fe / 2.0, dv_fe / 2.0)]
+                    foam_mesh = place_elliptical_pipe(r_in_foam, r_skin_in_circ, foam_L, y_mid)
                     if foam_mesh: meshes[f"JointSleeve_Foam_{i}"] = foam_mesh
+                    if foam_mesh: meshes[f"JointSleeve_Foam_{i}"] = foam_mesh
+
+            # 中央翼の場合、正の側のスリーブを負の側（左翼側）にも対称配置
+            if is_center and (y_start > 0 or y_end > 0):
+                y_center_c = -(y_start + y_end) / 2.0
+                dh_cs_c, dv_cs_c = self.engine.get_main_spar_dia_at_y(self.p, -(y_start + t1 / 2.0))
+                dh_ce_c, dv_ce_c = self.engine.get_main_spar_dia_at_y(self.p, -(y_end - t1 / 2.0))
+                r_in_full_c = [(dh_cs_c / 2.0, dv_cs_c / 2.0), (dh_ce_c / 2.0, dv_ce_c / 2.0)]
+                if js_type == 'Carbon Cylinder':
+                    skin_mesh_c = place_elliptical_pipe(r_in_full_c, r_out_circ, L, y_center_c)
+                    if skin_mesh_c: meshes[f"JointSleeve_Skin_{i}_L"] = skin_mesh_c
+                else:
+                    skin_mesh_c = place_elliptical_pipe(r_skin_in_circ, r_out_circ, L, y_center_c)
+                    if skin_mesh_c: meshes[f"JointSleeve_Skin_{i}_L"] = skin_mesh_c
+                    if t1 > 0:
+                        cap_s_c = place_elliptical_pipe((dh_cs_c / 2.0, dv_cs_c / 2.0), r_out_circ, t1, -(y_start + t1 / 2.0))
+                        if cap_s_c: meshes[f"JointSleeve_CapS_{i}_L"] = cap_s_c
+                        cap_e_c = place_elliptical_pipe((dh_ce_c / 2.0, dv_ce_c / 2.0), r_out_circ, t1, -(y_end - t1 / 2.0))
+                        if cap_e_c: meshes[f"JointSleeve_CapE_{i}_L"] = cap_e_c
+                    if foam_L > 0 and R_out - t2 > max(dh_s/2.0, dv_s/2.0, dh_e/2.0, dv_e/2.0):
+                        dh_fs_c, dv_fs_c = self.engine.get_main_spar_dia_at_y(self.p, -(y_start + t1))
+                        dh_fe_c, dv_fe_c = self.engine.get_main_spar_dia_at_y(self.p, -(y_end - t1))
+                        r_in_foam_c = [(dh_fs_c / 2.0, dv_fs_c / 2.0), (dh_fe_c / 2.0, dv_fe_c / 2.0)]
+                        foam_mesh_c = place_elliptical_pipe(r_in_foam_c, r_skin_in_circ, foam_L, y_center_c)
+                        if foam_mesh_c: meshes[f"JointSleeve_Foam_{i}_L"] = foam_mesh_c
     def _to_rel(self, pts, c_m):
         return np.array(pts) - c_m if pts is not None and len(pts) > 0 else []
 
@@ -799,22 +903,80 @@ class Wing3DExporter:
 
     @staticmethod
     def generate_swept_mesh(points_3d, radius, sections=16):
-        if len(points_3d) < 2 or radius <= 0: return None
+        if len(points_3d) < 2: return None
         try:
             import trimesh
-            
-            p1 = np.array(points_3d[0])
-            p2 = np.array(points_3d[-1])
-            vec = p2 - p1
-            dist = np.linalg.norm(vec)
-            if dist < 1e-6: return None
-            
-            # 環境によるエラーを防ぐため、手動で回転させて円柱を配置します
-            mesh = trimesh.creation.cylinder(radius=radius, height=dist, sections=sections)
-            rot = trimesh.geometry.align_vectors([0, 0, 1], vec / dist)
-            rot[:3, 3] = (p1 + p2) / 2.0
-            mesh.apply_transform(rot)
-            return mesh
+            def _get_r(r_item):
+                if isinstance(r_item, (tuple, list)):
+                    return float(r_item[0])
+                return float(r_item)
+
+            is_r_list = isinstance(radius, (list, tuple)) and len(radius) == len(points_3d)
+            if not is_r_list:
+                r_val = _get_r(radius)
+                if r_val <= 0: return None
+                p1 = np.array(points_3d[0])
+                p2 = np.array(points_3d[-1])
+                vec = p2 - p1
+                dist = np.linalg.norm(vec)
+                if dist < 1e-6: return None
+                mesh = trimesh.creation.cylinder(radius=r_val, height=dist, sections=sections)
+                rot = trimesh.geometry.align_vectors([0, 0, 1], vec / dist)
+                rot[:3, 3] = (p1 + p2) / 2.0
+                mesh.apply_transform(rot)
+                return mesh
+
+            # Variable radius swept solid along points_3d
+            vertices = []
+            faces = []
+            for i in range(len(points_3d)):
+                p1 = np.array(points_3d[i], dtype=float)
+                r_i = _get_r(radius[i])
+                if r_i <= 0: r_i = 1e-3
+                if i < len(points_3d) - 1:
+                    direction = np.array(points_3d[i+1], dtype=float) - p1
+                else:
+                    direction = p1 - np.array(points_3d[i-1], dtype=float)
+                if np.linalg.norm(direction) < 1e-6:
+                    direction = np.array([0, 1, 0])
+                v_ref = np.array([0, 0, 1]) if np.abs(np.dot(direction / np.linalg.norm(direction), [0,0,1])) < 0.9 else np.array([0, 1, 0])
+                u = np.cross(direction, v_ref)
+                u /= np.linalg.norm(u)
+                v = np.cross(direction, u)
+                v /= np.linalg.norm(v)
+
+                for j in range(sections):
+                    angle = 2 * np.pi * j / sections
+                    vertices.append(p1 + r_i * np.cos(angle) * u + r_i * np.sin(angle) * v)
+
+            # Side faces
+            for i in range(len(points_3d) - 1):
+                for j in range(sections):
+                    p_idx = i * sections + j
+                    p_next_idx = i * sections + (j + 1) % sections
+                    s_idx = (i + 1) * sections + j
+                    s_next_idx = (i + 1) * sections + (j + 1) % sections
+                    faces.append([p_idx, p_next_idx, s_idx])
+                    faces.append([p_next_idx, s_next_idx, s_idx])
+
+            # Start cap (pointing outwards: -Y)
+            p_start_center = len(vertices)
+            vertices.append(np.array(points_3d[0], dtype=float))
+            for j in range(sections):
+                p_idx = j
+                p_next_idx = (j + 1) % sections
+                faces.append([p_start_center, p_next_idx, p_idx])
+
+            # End cap (pointing outwards: +Y)
+            p_end_center = len(vertices)
+            vertices.append(np.array(points_3d[-1], dtype=float))
+            start_offset = (len(points_3d) - 1) * sections
+            for j in range(sections):
+                p_idx = start_offset + j
+                p_next_idx = start_offset + (j + 1) % sections
+                faces.append([p_end_center, p_idx, p_next_idx])
+
+            return trimesh.Trimesh(vertices=vertices, faces=faces)
         except Exception as e:
             print("Swept Mesh Error:", e)
             return None
@@ -823,12 +985,20 @@ class Wing3DExporter:
     def generate_pipe_mesh(points_3d, outer_radius, inner_radius, sections=32):
         """
         指定された3D点の経路に沿って、端が閉じていない中空のパイプメッシュを生成します。
-        ブーリアン演算を使用せずに、頂点と面から直接メッシュを構築します。
+        outer_radius / inner_radius は (rx, ry) タプルまたは各点ごとのリストに対応します。
         """
-        rx_out, ry_out = outer_radius if isinstance(outer_radius, tuple) else (outer_radius, outer_radius)
-        rx_in, ry_in = inner_radius if isinstance(inner_radius, tuple) else (inner_radius, inner_radius)
-        
-        if len(points_3d) < 2 or rx_out <= rx_in or ry_out <= ry_in or rx_in < 0 or ry_in < 0:
+        def _get_rad_pair(rad_item):
+            if isinstance(rad_item, (tuple, list)):
+                return float(rad_item[0]), float(rad_item[1])
+            return float(rad_item), float(rad_item)
+
+        is_out_list = isinstance(outer_radius, list) and len(outer_radius) == len(points_3d)
+        is_in_list = isinstance(inner_radius, list) and len(inner_radius) == len(points_3d)
+
+        rx_out_0, ry_out_0 = _get_rad_pair(outer_radius[0]) if is_out_list else _get_rad_pair(outer_radius)
+        rx_in_0, ry_in_0 = _get_rad_pair(inner_radius[0]) if is_in_list else _get_rad_pair(inner_radius)
+
+        if len(points_3d) < 2 or rx_out_0 <= rx_in_0 or ry_out_0 <= ry_in_0 or rx_in_0 < 0 or ry_in_0 < 0:
             return None
         try:
             import trimesh
@@ -836,12 +1006,15 @@ class Wing3DExporter:
             
             # パイプの各セクションの頂点を生成
             for i in range(len(points_3d)):
-                p1 = np.array(points_3d[i])
+                p1 = np.array(points_3d[i], dtype=float)
+                rx_out, ry_out = _get_rad_pair(outer_radius[i]) if is_out_list else _get_rad_pair(outer_radius)
+                rx_in, ry_in = _get_rad_pair(inner_radius[i]) if is_in_list else _get_rad_pair(inner_radius)
+
                 # パイプの方向ベクトルを計算
                 if i < len(points_3d) - 1:
-                    direction = np.array(points_3d[i+1]) - p1
+                    direction = np.array(points_3d[i+1], dtype=float) - p1
                 else: # 最後の点
-                    direction = p1 - np.array(points_3d[i-1])
+                    direction = p1 - np.array(points_3d[i-1], dtype=float)
 
                 if np.linalg.norm(direction) < 1e-6:
                     direction = np.array([0, 1, 0]) # デフォルト方向

@@ -53,9 +53,9 @@ class WeightCalcThread(QThread):
             self.status_signal.emit("3D幾何メッシュを生成中... (Wing3DBuilder)")
             calc_params = self.params.copy()
             for k in [
-                'export_ribs', 'export_te', 'export_film', 'export_stringers',
-                'export_te_caps', 'export_connectors', 'export_diag_spars',
-                'export_xbrace_wires', 'export_joint_sleeves', 'export_te_balsa'
+                'export_ribs', 'export_plank', 'export_te', 'export_film', 'export_stringers',
+                'export_te_caps', 'export_rib_caps', 'export_connectors', 'export_diag_spars',
+                'export_xbrace_wires', 'export_joint_sleeves', 'export_te_balsa', 'export_rear_spar'
             ]:
                 calc_params[k] = True
 
@@ -598,7 +598,7 @@ def load_preset_params(preset_path: str) -> Dict[str, Any]:
 
     float_keys = [
         'joint_length', 'wing_span', 'rib_interval', 'chord_root', 'chord_tip',
-        'spar_pos_root', 'spar_pos_tip', 'washout_root', 'washout_tip', 'base_aoa',
+        'spar_pos_root', 'spar_pos_tip', 'washout_root', 'washout_tip', 'base_aoa', 'airspeed', 'jig_thickness',
         'plank_start', 'plank_end', 'plank_thick', 'plank_part_start', 'plank_part_end',
         'te_cut', 'te_overlap', 'beam_width', 'edge_beam_width', 'margin_spar',
         'margin_bolt', 'margin_outer', 'margin_outer_edge', 'base_truss_angle',
@@ -684,7 +684,27 @@ def load_preset_params(preset_path: str) -> Dict[str, Any]:
         {'loc': 'tip', 'pos': 'outer', 'idx': max(0, y_cnt - 1), 'act': bool(params.get('cr_tip_out_act', False)), 'te': bool(params.get('cr_tip_out_te', False))},
     ]
     params['joint_sleeves'] = []
-    params['stringers_data'] = []
+    str_data = []
+    for name in ["A", "B", "C", "D", "E"]:
+        act = safe_b(params.get(f'str_{name}_active', False))
+        pos_str = str(params.get(f'str_{name}_pos', '')).strip()
+        if not act or not pos_str:
+            continue
+        try:
+            dxf_p = str(params.get(f'str_{name}_dxf', '')).strip()
+            if dxf_p and not os.path.isabs(dxf_p):
+                dxf_p = os.path.abspath(dxf_p)
+            str_data.append({
+                'pos': float(pos_str),
+                'w': safe_f(params.get(f'str_{name}_w'), 5.0),
+                'd': safe_f(params.get(f'str_{name}_d'), 4.0),
+                'plank_int': safe_b(params.get(f'str_{name}_plank_int', False)),
+                'use_dxf': safe_b(params.get(f'str_{name}_use_dxf', False)),
+                'dxf_path': dxf_p,
+            })
+        except Exception:
+            pass
+    params['stringers_data'] = str_data
     params['truss_angles_dict'] = {}
     params['wing_type'] = params.get('wing_type', 'Linear')
     params['root_bolt1'] = (safe_f(params.get('root_bolt1_dx'), None), safe_f(params.get('root_bolt1_dy'), None), safe_f(params.get('root_bolt1_dia'), -1.0))

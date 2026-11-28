@@ -26,7 +26,7 @@
   rulecolor=\color{gray!45}
 }
 
-\title{\textbf{WingGenerator ユーザーマニュアル (Ver.1.1.1)}\\ \large PySide6 CAD/CAM・重量積算・FEA構造解析 統合ガイド}
+\title{\textbf{WingGenerator ユーザーマニュアル (Ver.1.1.2)}\\ \large PySide6 CAD/CAM・重量積算・FEA構造解析 統合ガイド}
 \author{WingGenerator Project}
 \date{\today}
 
@@ -112,11 +112,11 @@ Batch Wing Mode、4-Axis Foam CAM、Wingtip Fin Gen、FEA の各プレビュー�
 \textbf{翼全体} & レイアウト / 翼根 / 翼端 / 前縁補完 &
   翼名、翼長（半スパン）、接合部長、リブ区間長、右左翼（\texttt{Right}/\texttt{Left}）、取り付け迎角（Base AoA）、翼根・翼端の翼型 \texttt{.dat} と弦長・主桁位置(\%)・ねじり下げ角、前縁円弧補完（範囲・分割数）、\textbf{Generate Positions} によるY座標配列再計算。\\
 \textbf{桁} & 主桁 / フロントスパ / リアスパ / ボルト穴 &
-  主桁の水平・垂直外径（\texttt{dh}, \texttt{dv}）と内径、前桁の外径/内径/dX/dY、リアスパの外径/内径/翼根・翼端側 dX・dY および途中打ち切り（開始Y・主桁接続Y）、翼根1・2および翼端1・2のボルト穴（径・X・Y）とスペーサー寸法。\\
+  主桁の翼根・翼端テーパー外径（\texttt{dh\_root}, \texttt{dh\_tip}, \texttt{dv\_root}, \texttt{dv\_tip}、接合部線形補外）と内径、前桁の外径/内径/dX/dY、リアスパの外径/内径/翼根・翼端側 dX・dY および途中打ち切り（開始Y・主桁接続Y）、翼根1・2および翼端1・2のボルト穴（径・X・Y）とスペーサー寸法。\\
 \textbf{プランク・後縁} & プランク / 後縁 / 後縁バルサ / 後縁キャップ / ストリンガー &
   プランク貼付範囲(\%)・切り出し範囲(\%)・厚み、後縁カット長・オーバーラップ長・後縁カーボンキャップ厚み、後縁バルサ（Active・範囲・厚み）、4箇所の後縁キャップ（上前/下前/上後/下後ろ）、ストリンガーA〜E（位置\%・幅・深さ・プランク一体化・外部DXF断面指定）。\\
 \textbf{リブ} & Truss \& Margins / カーボンリブ / リブキャップ / リブ &
-  基本トラス角度、トラス梁厚み（通常・端リブ）、各種マージン（外形・単リブ外形・桁穴・ボルト穴）、Safe Margin、最小穴径、前縁・後縁トラス数およびカンマ区切りの個別縮小率（例: \texttt{0.7, 0.5}）、フィレット半径、翼根/翼端カーボンリブ（Inner/Outer・外側後縁カット）・厚み、リブキャップ1・2（Active・範囲・厚み・幅）、通常リブ厚。\\
+  基本トラス角度、トラス梁厚み（通常・端リブ）、各種マージン（外形・単リブ外形・桁穴・ボルト穴）、Safe Margin、最小穴径、前縁・後縁トラス数およびカンマ区切りの個別縮小率（例: \texttt{0.7, 0.5}）、フィレット半径、翼根/翼端カーボンリブ（Inner/Outer・範囲指定\%・トラス穴包含・外側後縁カット）・厚み、リブキャップ1・2（Active・範囲・厚み・幅）、通常リブ厚。\\
 \textbf{Xブレース・コネクタ} & Xブレース / 接合部1・2 / 斜めコネクタ1・2 / コネクタ &
   Xブレース穴径・ワイヤー径・主桁オフセット・区間 A/B/C（\textbf{自動設定}ボタン付き）、接合部スリーブ1・2（\texttt{Foam+Cap} / \texttt{Carbon Cylinder}・開始/終了Y・外径・板厚）、斜めコネクタ1・2（主桁Y〜リアスパY）、コネクタ1〜4（Y位置と V-Shape / Y-Shape 形状）。\\
 \textbf{ジグ} & ジグ設定 &
@@ -126,7 +126,7 @@ Batch Wing Mode、4-Axis Foam CAM、Wingtip Fin Gen、FEA の各プレビュー�
 \textbf{CNC} & 3-Axis CNC CAM Settings &
   工具径、材料厚、退避高さ（Safe Z）、切削送り速度、スピンドル回転数（RPM）、切り込み余剰深さ（Extra Cut Depth）、切削方向（\texttt{Conventional (Outer CW)} / \texttt{Climb (Outer CCW)}）、Tool Config の保存/読込、切削対象選択、\textbf{Export G-Code}。\\
 \textbf{Foam} & フォームカッター / 切り出し範囲 &
-  熱線カーフ幅、ワイヤー長、Offset X/Y、Entry X/Y、送り速度、対象（\texttt{Plank} / \texttt{TE Part}）、カスタムプランクパス、TE簡略化、開始・終了リブ指定、\textbf{Foam CAMを開く}。\\
+  熱線カーフ幅、ワイヤー長、Offset X/Y、Entry X/Y、送り速度、開始位置移動（\texttt{G0}/\texttt{G1}）・移動送り速度、熱線出力 S値（初期値1000）、対象（\texttt{Plank} / \texttt{TE Part}）、カスタムプランクパス、TE簡略化、開始・終了リブ指定、\textbf{Foam CAMを開く}。\\
 \textbf{DXF} & レイヤー / Options / Selection &
   出力レイヤー（リブ外形・丸穴・トラス\&Xブレース・プランク・後縁材・後縁バルサ・ジグ on Rib）、\textbf{All in one DXF}（1枚のDXFに縦並び配置）、個別リブ/カーボンリブ/ジグ選択チェック、\textbf{Export DXF}。\\
 \textbf{Export3D} & 出力部品 / 材質 &
@@ -161,7 +161,7 @@ Batch Mode の \texttt{Foam} タブから「\textbf{Foam CAMを開く}」を実�
         \texttt{TE Part} かつ \textbf{Simplify TE (2-DOF)} が ON の場合、中央リブ断面を使用して左右タワーを同一断面（2自由度平行カット）として生成します。OFF にすると Root/Tip それぞれの断面を用いた 4-DOF テーパーカットになります。
   \item \textbf{Custom Plank Path}: プランク材の熱線進入・退出に最適な専用パスを生成します（Plank対象時有効）。
   \item \textbf{形状調整}: \texttt{Offset (X, Y)}、\texttt{Entry Point (X, Y)}（2Dビュー上の緑色 $\times$ マークをマウスドラッグして直感的に移動可能）、切削開始位置シフト（0〜100\%）、\texttt{Reverse Direction}（切削方向反転）、\texttt{Rotation}（\textbf{自動最適化}ボタンでブロック高さを最小化する傾き角を探索）、\texttt{Smooth Curves}（Bスプライン補間による滑らか化）。
-  \item \textbf{マシン軸・スピンドル設定}: 4軸名称（初期値 Left: \texttt{X, Y} / Right: \texttt{A, Z}）、熱線出力モード（\texttt{M3} 固定 または \texttt{M4 (Dynamic/Laser)} 動的出力）と \texttt{S} 値、送り速度 \texttt{F (mm/min)}。
+  \item \textbf{マシン軸・スピンドル・開始移動設定}: 4軸名称（初期値 Left: \texttt{X, Y} / Right: \texttt{A, Z}）、開始位置移動コマンド（\texttt{G0 (早送り)} / \texttt{G1 (直線補間)} と移動速度 \texttt{F}）、熱線出力モード（\texttt{M3} 固定 または \texttt{M4 (Dynamic/Laser)} 動的出力）と \texttt{S} 値（初期値1000）、送り速度 \texttt{F (mm/min)}。
   \item \textbf{2D / 3D プレビューと出力}: 左タワー（XY）／右タワー（AZ）切り替え可能な高速 2D CAD ビューと、ワイヤー軌跡を立体表示する \textbf{3D 線織面プレビュー (Ruled Surface)} タブを備えています。「\textbf{Gコードを生成・保存}」から \texttt{.nc} / \texttt{.gcode} を保存します。
 \end{itemize}
 

@@ -432,7 +432,7 @@ class RibFEAEngine:
             f.write(f"{E}, {nu}\n")
             
             if len(self.mesh_data['triTagsPlank']) > 0:
-                E_plank = plank_params.get('E', 3000.0) if plank_params else 3000.0
+                E_plank = plank_params.get('E', 15.0) if plank_params else 15.0
                 f.write(f"*MATERIAL, NAME=MAT_PLANK\n")
                 f.write(f"*ELASTIC\n")
                 f.write(f"{E_plank}, {nu}\n")
@@ -466,7 +466,7 @@ class RibFEAEngine:
             if stringer_pts_list and stringer_params and stringer_params.get('enabled', False):
                 E_str = stringer_params.get('E', 10000.0)
                 L = stringer_params.get('span_L', 1000.0)
-                a = stringer_params.get('rib_pos_a', 500.0)
+                a = abs(stringer_params.get('rib_pos_a', 500.0))
                 b = L - a
                 if a > 0 and b > 0:
                     for i, pts in enumerate(stringer_pts_list):
@@ -525,7 +525,7 @@ class RibFEAEngine:
                         (rib_cap_pts_list, float(rib_cap_params.get('thick', 0.2)) * float(rib_cap_params.get('width', 6.0)))
                     ]
 
-                E_cap = float(rib_cap_params.get('E', 70000.0))
+                E_cap = float(rib_cap_params.get('E', 100000.0))
                 nu_cap = float(rib_cap_params.get('nu', nu))
                 seen_cap_edges = set()
                 rc_el_sections = []

@@ -48,22 +48,25 @@ DEFAULT_MATERIAL_PROPS = {
 
 # パーツ名プレフィックス → カテゴリ のマッピング
 PART_CATEGORY = {
-    'Ribs':         'ribs',
-    'TE_Skin':      'te_skin',
-    'Plank_Skin':   'plank_skin',
-    'Main_Spar':    'main_spar',
-    'Front_Spar':   'front_spar',
-    'Rear_Spar':    'rear_spar',
-    'Stringer_':    'stringer',
-    'Connector_':   'connector',
-    'Diag_Spar_':   'diag_spar',
-    'XBraceWire_':  'xbrace',
-    'CarbonRibs':   'carbon_ribs',
-    'TE_Cap_':      'te_cap',
-    'Rib_Cap':      'rib_cap',
-    'TE_Balsa':     'te_balsa',
-    'Film_Skin':    'film',
-    'JointSleeve_': 'joint_sleeve',
+    'Ribs':           'ribs',
+    'TE_Skin':        'te_skin',
+    'Plank_Skin':     'plank_skin',
+    'Main_Spar':      'main_spar',
+    'Front_Spar':     'front_spar',
+    'Rear_Spar':      'rear_spar',
+    'Stringer_':      'stringer',
+    'Connector_':     'connector',
+    'Diag_Connector': 'connector',
+    'Diag_Spar_':     'diag_spar',
+    'XBraceWire_':    'xbrace',
+    'CarbonRibs':     'carbon_ribs',
+    'TE_Cap_':        'te_cap',
+    'Rib_Cap':        'rib_cap',
+    'TE_Balsa':       'te_balsa',
+    'Film_Skin':      'film',
+    'JointSleeve_':   'joint_sleeve',
+    'Bolt1_Spacer_':  'spacer',
+    'Bolt2_Spacer_':  'spacer',
 }
 
 
@@ -227,20 +230,31 @@ class WeightCalculator:
         results.append(_row('Front_Spar', 'front_spar', '前桁 (Front Spar)',
                             '0g（計算対象外）', 0.0, '固定0g'))
 
-        # Rear Spar: 解析的計算 (Length × CrossArea × Density)
+        # Rear Spar: 体積×密度 (または解析的計算)
         if 'rear_spar' in category_data:
             d = category_data['rear_spar']
-            # リアスパーが後退角などを持つ場合は、3次元的な対角長(diag_m)を使用
+            vol_cm3 = d.get('volume_cm3', 0.0)
             span_m = d.get('bbox_diag_m', d['bbox_span_m'])
             od = wing_params.get('rear_spar_dia', 0.0)
-            t = wing_params.get('rear_spar_thickness', 0.0) # Assumed thickness param if exists
-            if t <= 0: t = 1.0 # Default 1mm thickness
-            id_ = max(0.0, od - 2*t)
-            area_cm2 = (np.pi/4) * (od**2 - id_**2) / 100.0
-            w = (span_m * 100.0) * area_cm2 * rho_ct
-            results.append(_row('Rear_Spar', 'rear_spar', '後桁 (Rear Spar)',
-                                f"L(3D)={span_m*1000:.1f}mm, OD={od}mm, t={t}mm",
-                                w, '解析的計算(円筒) × ρ'))
+            inner_dia = wing_params.get('rear_spar_inner_dia', None)
+            if inner_dia is None or inner_dia < 0:
+                t = wing_params.get('rear_spar_thickness', 1.0)
+                inner_dia = max(0.0, od - 2 * t)
+            else:
+                inner_dia = min(od, float(inner_dia))
+                t = (od - inner_dia) / 2.0
+
+            if vol_cm3 > 0.0:
+                w = vol_cm3 * rho_ct
+                results.append(_row('Rear_Spar', 'rear_spar', '後桁 (Rear Spar)',
+                                    f"V={vol_cm3:.2f}cm³ (OD={od}mm, ID={inner_dia}mm)",
+                                    w, 'V×ρ_carbon_tube'))
+            else:
+                area_cm2 = (np.pi / 4) * (od**2 - inner_dia**2) / 100.0
+                w = (span_m * 100.0) * area_cm2 * rho_ct
+                results.append(_row('Rear_Spar', 'rear_spar', '後桁 (Rear Spar)',
+                                    f"L(3D)={span_m*1000:.1f}mm, OD={od}mm, ID={inner_dia}mm",
+                                    w, '解析的計算(円筒) × ρ'))
 
         # Connectors: 体積×体積密度
         if 'connector' in category_data:
@@ -256,22 +270,55 @@ class WeightCalculator:
             vol_cm3 = d['volume_cm3']
             # If we don't have exact lengths from params, use mesh volume as fallback or approximate length
             w = vol_cm3 * rho_ct
-            od = wing_params.get('diag_spar_dia', 0.0)
+            od = wing_params.get('diag_spar_dia', wing_params.get('rear_spar_dia', 0.0))
             results.append(_row('Diag_Spars', 'diag_spar', '斜めスパー',
                                 f"V={vol_cm3:.2f}cm³ (OD={od}mm)",
                                 w, 'メッシュ体積 × ρ (傾斜のため)'))
 
-        # Stringers: 解析的計算
+        # Spacers (ボルトスペーサー): 体積×カーボンパイプ密度
+        if 'spacer' in category_data:
+            d = category_data['spacer']
+            w = d['volume_cm3'] * rho_ct
+            results.append(_row('Spacers', 'spacer', 'ボルトスペーサー',
+                                f"V={d['volume_cm3']:.2f}cm³ ({len(d['names'])}個)",
+                                w, 'V×ρ_carbon_tube'))
+
+        # Stringers: 体積×体積密度 (3Dメッシュ体積から正確に計算、未生成時は各ストリンガーの断面×長さの総和でフォールバック)
         if 'stringer' in category_data:
             d = category_data['stringer']
-            span_m = d.get('bbox_diag_m', d['bbox_span_m'])
-            s_data = wing_params.get('stringers_data', [])
-            total_area_mm2 = sum(s.get('w', 0) * s.get('d', 0) for s in s_data if not s.get('plank_int', False))
-            area_cm2 = total_area_mm2 / 100.0
-            w = (span_m * 100.0) * area_cm2 * rho_str
-            results.append(_row('Stringers', 'stringer', 'ストリンガー',
-                                f"L(3D)≈{span_m*1000:.1f}mm, Area={total_area_mm2:.1f}mm²",
-                                w, '解析的計算(断面×対角長) × ρ'))
+            vol_cm3 = d.get('volume_cm3', 0.0)
+            if vol_cm3 > 0.0:
+                w = vol_cm3 * rho_str
+                results.append(_row('Stringers', 'stringer', 'ストリンガー',
+                                    f"V={vol_cm3:.2f}cm³",
+                                    w, 'V×ρ_stringer'))
+            else:
+                # メッシュ体積が算出できない場合の解析的フォールバック
+                # 各ストリンガーごとに (長さ × 断面面積) を計算して合算 (Σ[L_i × A_i])
+                s_data = [s for s in wing_params.get('stringers_data', []) if not s.get('plank_int', False)]
+                names = d.get('names', [])
+                vol_fallback = 0.0
+                for i, name in enumerate(names):
+                    mp = mesh_props.get(name, {})
+                    span_m = mp.get('bbox_diag_m', mp.get('bbox_span_m', 0.0))
+                    if i < len(s_data):
+                        area_mm2 = float(s_data[i].get('w', 0.0)) * float(s_data[i].get('d', 0.0))
+                    elif len(s_data) > 0:
+                        area_mm2 = float(s_data[0].get('w', 0.0)) * float(s_data[0].get('d', 0.0))
+                    else:
+                        area_mm2 = 0.0
+                    vol_fallback += (span_m * 100.0) * (area_mm2 / 100.0)
+
+                if vol_fallback <= 0.0 and len(s_data) > 0:
+                    span_m = wing_params.get('wing_span', 0.0) / 1000.0
+                    for s in s_data:
+                        area_mm2 = float(s.get('w', 0.0)) * float(s.get('d', 0.0))
+                        vol_fallback += (span_m * 100.0) * (area_mm2 / 100.0)
+
+                w = vol_fallback * rho_str
+                results.append(_row('Stringers', 'stringer', 'ストリンガー',
+                                    f"V≈{vol_fallback:.2f}cm³ (解析)",
+                                    w, '解析的計算(Σ[L_i × 断面_i]) × ρ'))
 
         # X-Brace Wires: バウンディングの対角線合計×線密度
         if 'xbrace' in category_data:
@@ -306,15 +353,14 @@ class WeightCalculator:
                                 f"A(片面)={one_side_m2*1e4:.1f}cm²",
                                 w, 'A × (σ_carbon + σ_adhesive)'))
 
-        # OPP Film: 表面積×面密度
+        # OPP Film: 表面積×面密度 (翼表面全体のラッピング)
         if 'film' in category_data:
             d = category_data['film']
-            # フィルムは外面のみ: area/2 (上下面のうち外側)
-            outer_area = d['area_m2'] / 2.0
+            outer_area = d['area_m2']
             w = outer_area * sigma_film
             results.append(_row('Film_Skin', 'film', 'OPPフィルム',
-                                f"A(外面)={outer_area*1e4:.1f}cm²",
-                                w, 'A × σ_film'))
+                                f"A={outer_area*1e4:.1f}cm²",
+                                w, 'A(全面) × σ_film'))
 
         # TE Balsa: 体積×体積密度
         rho_balsa = mat_props.get('te_balsa_volume_density', 0.15)

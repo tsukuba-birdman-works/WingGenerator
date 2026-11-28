@@ -412,6 +412,19 @@ class PySideBatchWindow(QMainWindow):
         self._apply_dark_theme()
         self.create_widgets()
         self.calculate_y_positions()
+        self.current_config_path = None
+        self._last_saved_snapshot = self._get_config_snapshot()
+
+    def _get_config_snapshot(self):
+        try:
+            return {k: str(v.get()) for k, v in self.get_all_vars().items()}
+        except Exception:
+            return {}
+
+    def is_config_modified(self):
+        if not hasattr(self, '_last_saved_snapshot') or self._last_saved_snapshot is None:
+            return False
+        return self._get_config_snapshot() != self._last_saved_snapshot
 
     def _cleanup_temp_resources(self):
         remaining = []
@@ -432,6 +445,27 @@ class PySideBatchWindow(QMainWindow):
         self._spawned_temp_resources = remaining
 
     def closeEvent(self, event):
+        if self.is_config_modified():
+            msg = QMessageBox(self)
+            msg.setWindowTitle("未保存の変更")
+            msg.setText("設定が変更されています。\n閉じる前に保存しますか？")
+            msg.setIcon(QMessageBox.Question)
+            btn_save = msg.addButton("保存", QMessageBox.AcceptRole)
+            btn_discard = msg.addButton("保存しない", QMessageBox.DestructiveRole)
+            btn_cancel = msg.addButton("キャンセル", QMessageBox.RejectRole)
+            msg.setDefaultButton(btn_save)
+            msg.exec()
+
+            clicked = msg.clickedButton()
+            if clicked == btn_save:
+                if not self.save_config():
+                    event.ignore()
+                    return
+            elif clicked == btn_cancel:
+                event.ignore()
+                return
+            # btn_discard の場合は保存せずにそのまま閉じる
+
         self._cleanup_temp_resources()
         super().closeEvent(event)
 
@@ -481,13 +515,16 @@ class PySideBatchWindow(QMainWindow):
 
     def save_config(self, filepath=None, show_dialog=True):
         if not filepath:
-            wname = str(getattr(self, 'wing_name', PyVar('')).get()).strip().replace('/', '_').replace('\\', '_')
-            default_cfg = f"{wname}_config.json" if wname else "wing_config.json"
+            if getattr(self, 'current_config_path', None):
+                default_cfg = self.current_config_path
+            else:
+                wname = str(getattr(self, 'wing_name', PyVar('')).get()).strip().replace('/', '_').replace('\\', '_')
+                default_cfg = f"{wname}_config.json" if wname else "wing_config.json"
             filepath, _ = QFileDialog.getSaveFileName(
                 self, "Save Batch Config", default_cfg, "JSON Files (*.json);;All Files (*)"
             )
         if not filepath:
-            return
+            return False
         if not os.path.splitext(filepath)[1]:
             filepath += ".json"
 
@@ -534,13 +571,17 @@ class PySideBatchWindow(QMainWindow):
 
             with open(filepath, "w", encoding="utf-8") as f:
                 json.dump(clean_structured, f, indent=4, ensure_ascii=False)
+            self.current_config_path = filepath
+            self._last_saved_snapshot = self._get_config_snapshot()
             if show_dialog:
                 QMessageBox.information(self, "Success", f"Saved config to:\n{filepath}")
+            return True
         except Exception as e:
             if show_dialog:
                 QMessageBox.critical(self, "Save Error", str(e))
             else:
                 raise e
+            return False
 
     def load_config(self, filepath=None, show_dialog=True):
         if not filepath:
@@ -575,6 +616,17 @@ class PySideBatchWindow(QMainWindow):
                 flat_data['rear_spar_dy_root'] = flat_data['rear_spar_dy']
                 flat_data['rear_spar_dy_tip'] = flat_data['rear_spar_dy']
 
+            if 'spar_hole_dia' in flat_data:
+                if 'spar_hole_dia_root' not in flat_data:
+                    flat_data['spar_hole_dia_root'] = flat_data['spar_hole_dia']
+                if 'spar_hole_dia_tip' not in flat_data:
+                    flat_data['spar_hole_dia_tip'] = flat_data['spar_hole_dia']
+            if 'spar_hole_dv' in flat_data:
+                if 'spar_hole_dv_root' not in flat_data:
+                    flat_data['spar_hole_dv_root'] = flat_data['spar_hole_dv']
+                if 'spar_hole_dv_tip' not in flat_data:
+                    flat_data['spar_hole_dv_tip'] = flat_data['spar_hole_dv']
+
             self.is_updating_ui = True
             vars_dict = self.get_all_vars()
 
@@ -586,6 +638,8 @@ class PySideBatchWindow(QMainWindow):
             self.is_updating_ui = False
             self.calculate_y_positions()
             self.update_preview_full()
+            self.current_config_path = filepath
+            self._last_saved_snapshot = self._get_config_snapshot()
 
             if show_dialog:
                 QMessageBox.information(self, "Success", f"Loaded config from:\n{filepath}")
@@ -743,12 +797,24 @@ class PySideBatchWindow(QMainWindow):
                     pass
 
         # Carbon Rib Configs
-        carbon_rib_configs = [
-            {'loc': 'root', 'pos': 'inner', 'idx': 0, 'act': getattr(self, 'cr_root_in_act', PyVar(False, bool)).get(), 'te': True},
-            {'loc': 'root', 'pos': 'outer', 'idx': 0, 'act': getattr(self, 'cr_root_out_act', PyVar(False, bool)).get(), 'te': getattr(self, 'cr_root_out_te', PyVar(False, bool)).get()},
-            {'loc': 'tip', 'pos': 'inner', 'idx': len(self.y_positions)-1, 'act': getattr(self, 'cr_tip_in_act', PyVar(False, bool)).get(), 'te': True},
-            {'loc': 'tip', 'pos': 'outer', 'idx': len(self.y_positions)-1, 'act': getattr(self, 'cr_tip_out_act', PyVar(False, bool)).get(), 'te': getattr(self, 'cr_tip_out_te', PyVar(False, bool)).get()},
-        ]
+        is_center = getattr(self, 'wing_type', PyVar('Right')).get() in ('Center', '中央', 'center', 'Center (中央)')
+        if is_center and len(self.y_positions) > 0:
+            center_idx = int(np.argmin([abs(y) for y in self.y_positions]))
+            carbon_rib_configs = [
+                {'loc': 'root', 'pos': 'inner', 'idx': center_idx, 'act': getattr(self, 'cr_root_in_act', PyVar(False, bool)).get(), 'te': True},
+                {'loc': 'root', 'pos': 'outer', 'idx': center_idx, 'act': getattr(self, 'cr_root_out_act', PyVar(False, bool)).get(), 'te': getattr(self, 'cr_root_out_te', PyVar(False, bool)).get()},
+                {'loc': 'tip', 'pos': 'inner', 'idx': 0, 'act': getattr(self, 'cr_tip_in_act', PyVar(False, bool)).get(), 'te': True},
+                {'loc': 'tip', 'pos': 'outer', 'idx': 0, 'act': getattr(self, 'cr_tip_out_act', PyVar(False, bool)).get(), 'te': getattr(self, 'cr_tip_out_te', PyVar(False, bool)).get()},
+                {'loc': 'tip', 'pos': 'inner', 'idx': len(self.y_positions)-1, 'act': getattr(self, 'cr_tip_in_act', PyVar(False, bool)).get(), 'te': True},
+                {'loc': 'tip', 'pos': 'outer', 'idx': len(self.y_positions)-1, 'act': getattr(self, 'cr_tip_out_act', PyVar(False, bool)).get(), 'te': getattr(self, 'cr_tip_out_te', PyVar(False, bool)).get()},
+            ]
+        else:
+            carbon_rib_configs = [
+                {'loc': 'root', 'pos': 'inner', 'idx': 0, 'act': getattr(self, 'cr_root_in_act', PyVar(False, bool)).get(), 'te': True},
+                {'loc': 'root', 'pos': 'outer', 'idx': 0, 'act': getattr(self, 'cr_root_out_act', PyVar(False, bool)).get(), 'te': getattr(self, 'cr_root_out_te', PyVar(False, bool)).get()},
+                {'loc': 'tip', 'pos': 'inner', 'idx': len(self.y_positions)-1, 'act': getattr(self, 'cr_tip_in_act', PyVar(False, bool)).get(), 'te': True},
+                {'loc': 'tip', 'pos': 'outer', 'idx': len(self.y_positions)-1, 'act': getattr(self, 'cr_tip_out_act', PyVar(False, bool)).get(), 'te': getattr(self, 'cr_tip_out_te', PyVar(False, bool)).get()},
+            ]
 
         # Diagonal Spars
         diag1_ym, diag1_yr = self.safe_float(self.diag1_y_main), self.safe_float(self.diag1_y_rear)
@@ -762,19 +828,19 @@ class PySideBatchWindow(QMainWindow):
 
         wing_name = str(getattr(self, 'wing_name', PyVar('')).get()).strip().replace('/', '_').replace('\\', '_')
 
-        return {
+        ret = {
             'file1': os.path.abspath(self.file1_path.get()) if self.file1_path.get() else '',
             'file2': os.path.abspath(self.file2_path.get()) if self.file2_path.get() else '',
             'y_positions': self.y_positions,
             'truss_angles_dict': getattr(self, 'truss_angles_dict', {}),
             'stringers_data': self.get_stringers_data(),
-            'wing_type': getattr(self, 'wing_type', PyVar("Linear")).get(),
+            'wing_type': getattr(self, 'wing_type', PyVar("Right")).get(),
             'wing_name': wing_name,
-            **{k: self.safe_float(getattr(self, k)) for k in ['joint_length', 'wing_span', 'chord_root', 'chord_tip', 'spar_pos_root', 'spar_pos_tip', 'washout_root', 'washout_tip', 'base_aoa', 'plank_start', 'plank_end', 'plank_thick', 'plank_part_start', 'plank_part_end', 'te_cut', 'te_overlap', 'beam_width', 'edge_beam_width', 'margin_spar', 'margin_bolt', 'margin_outer', 'margin_outer_edge', 'base_truss_angle', 'truss_fillet', 'min_hole_dia', 'xbrace_offset', 'rib_thick', 'cr_thick', 'te_cap_thick', 'rc1_start', 'rc1_end', 'rc1_thick', 'rc1_width', 'rc2_start', 'rc2_end', 'rc2_thick', 'rc2_width', 'te_balsa_start', 'te_balsa_end', 'te_balsa_thick', 'le_interp_range', 'le_interp_divisions'] if hasattr(self, k)},
+            **{k: self.safe_float(getattr(self, k)) for k in ['joint_length', 'wing_span', 'chord_root', 'chord_tip', 'spar_pos_root', 'spar_pos_tip', 'washout_root', 'washout_tip', 'base_aoa', 'airspeed', 'jig_thickness', 'plank_start', 'plank_end', 'plank_thick', 'plank_part_start', 'plank_part_end', 'te_cut', 'te_overlap', 'beam_width', 'edge_beam_width', 'margin_spar', 'margin_bolt', 'margin_outer', 'margin_outer_edge', 'base_truss_angle', 'truss_fillet', 'min_hole_dia', 'xbrace_offset', 'rib_thick', 'cr_thick', 'cr_start', 'cr_end', 'te_cap_thick', 'rc1_start', 'rc1_end', 'rc1_thick', 'rc1_width', 'rc2_start', 'rc2_end', 'rc2_thick', 'rc2_width', 'te_balsa_start', 'te_balsa_end', 'te_balsa_thick', 'le_interp_range', 'le_interp_divisions'] if hasattr(self, k)},
             **{k: self.safe_float(getattr(self, k), default=None) for k in ['front_spar_dx', 'front_spar_dy', 'front_spar_dx_root', 'front_spar_dy_root', 'front_spar_dx_tip', 'front_spar_dy_tip', 'rear_spar_dx_root', 'rear_spar_dy_root', 'rear_spar_dx_tip', 'rear_spar_dy_tip', 'rear_spar_dx', 'rear_spar_dy'] if hasattr(self, k)},
-            **{k: self.safe_float(getattr(self, k), default=-1.0) for k in ['spar_hole_dia', 'spar_hole_dv', 'front_spar_dia', 'rear_spar_dia', 'xbrace_dia', 'xbrace_wire_dia'] if hasattr(self, k)},
+            **{k: self.safe_float(getattr(self, k), default=-1.0) for k in ['spar_hole_dia_root', 'spar_hole_dia_tip', 'spar_hole_dv_root', 'spar_hole_dv_tip', 'spar_hole_dia', 'spar_hole_dv', 'front_spar_dia', 'rear_spar_dia', 'xbrace_dia', 'xbrace_wire_dia'] if hasattr(self, k)},
             **{k: self.safe_int(getattr(self, k)) for k in ['truss_front_n', 'truss_rear_n'] if hasattr(self, k)},
-            **{k: self.pm.vars[k].get() for k in ['safe_margin_var', 'truss_scale_front', 'truss_scale_rear', 'te_cap_uf_act', 'te_cap_lf_act', 'te_cap_ur_act', 'te_cap_lr_act', 'rc1_act', 'rc2_act', 'te_balsa_act', 'diag1_active', 'diag2_active', 'jig_y_positions', 'jig_base_height', 'jig_base_thickness', 'jig_wall_thickness', 'jig_pillar_angle', 'jig_te_stopper_height', 'jig_slot_interval', 'jig_slot_width', 'jig_slot_depth', 'dxf_layer_rib_outline', 'dxf_layer_holes', 'dxf_layer_truss', 'dxf_layer_plank', 'dxf_layer_te_part', 'dxf_layer_te_balsa', 'dxf_layer_jig_outline', 'dxf_all_in_one', 'le_interp_active', 'rear_spar_cutoff_act', 'cr_root_in_act', 'cr_root_out_act', 'cr_tip_in_act', 'cr_tip_out_act'] if k in self.pm.vars},
+            **{k: self.pm.vars[k].get() for k in ['safe_margin_var', 'truss_scale_front', 'truss_scale_rear', 'te_cap_uf_act', 'te_cap_lf_act', 'te_cap_ur_act', 'te_cap_lr_act', 'rc1_act', 'rc2_act', 'te_balsa_act', 'diag1_active', 'diag2_active', 'jig_y_positions', 'jig_base_height', 'jig_base_thickness', 'jig_wall_thickness', 'jig_pillar_angle', 'jig_te_stopper_height', 'jig_slot_interval', 'jig_slot_width', 'jig_slot_depth', 'dxf_layer_rib_outline', 'dxf_layer_holes', 'dxf_layer_truss', 'dxf_layer_plank', 'dxf_layer_te_part', 'dxf_layer_te_balsa', 'dxf_layer_jig_outline', 'dxf_all_in_one', 'dxf_output_target', 'le_interp_active', 'rear_spar_cutoff_act', 'cr_root_in_act', 'cr_root_out_act', 'cr_tip_in_act', 'cr_tip_out_act', 'rib_extrude_align', 'jig_extrude_align'] if k in self.pm.vars},
             **{k: float(self.pm.vars[k].get()) for k in ['rear_spar_cutoff_start', 'rear_spar_main_conn'] if k in self.pm.vars and str(self.pm.vars[k].get()).replace('.', '', 1).isdigit()},
             'dxf_selections': {k: v.get() for k, v in getattr(self, 'dxf_selection_vars', {}).items()},
             'cnc_selections': {k: v.get() for k, v in getattr(self, 'cnc_selection_vars', {}).items()},
@@ -818,6 +884,29 @@ class PySideBatchWindow(QMainWindow):
             'spar_bridge_padding': self.safe_float(getattr(self, 'spar_bridge_padding', PyVar("0.5")), 0.5),
             'spar_bridge_thickness': self.safe_float(getattr(self, 'spar_bridge_thickness', PyVar("3.0")), 3.0),
         }
+
+        dh_root = ret.get('spar_hole_dia_root', -1.0)
+        if dh_root <= 0:
+            dh_root = ret.get('spar_hole_dia', -1.0)
+            ret['spar_hole_dia_root'] = dh_root
+        dh_tip = ret.get('spar_hole_dia_tip', -1.0)
+        if dh_tip <= 0:
+            dh_tip = dh_root
+            ret['spar_hole_dia_tip'] = dh_tip
+
+        dv_root = ret.get('spar_hole_dv_root', -1.0)
+        if dv_root <= 0:
+            dv_root = ret.get('spar_hole_dv', -1.0)
+            if dv_root <= 0: dv_root = dh_root
+            ret['spar_hole_dv_root'] = dv_root
+        dv_tip = ret.get('spar_hole_dv_tip', -1.0)
+        if dv_tip <= 0:
+            dv_tip = dv_root
+            ret['spar_hole_dv_tip'] = dv_tip
+
+        ret['spar_hole_dia'] = dh_root
+        ret['spar_hole_dv'] = dv_root
+        return ret
 
     # ==========================================
     # UI 構築 (create_widgets)
@@ -940,6 +1029,7 @@ class PySideBatchWindow(QMainWindow):
         self.combo_main_view_mode = QComboBox()
         self.combo_main_view_mode.addItems([
             "2D Preview",
+            "2D Planform (平面形)",
             "3D Single Model",
             "3D Full Wing"
         ])
@@ -1043,6 +1133,25 @@ class PySideBatchWindow(QMainWindow):
         lay_3d_f.addWidget(self.btn_update_wing_3d)
 
         self.mode_ctrl_stack.addWidget(self.frame_3d_full)
+
+        # --- 2D Planform用: Fit & Update ---
+        self.frame_planform_ctrl = QWidget()
+        lay_pf = QHBoxLayout(self.frame_planform_ctrl)
+        lay_pf.setContentsMargins(0, 0, 0, 0)
+        lay_pf.setSpacing(4)
+        btn_fit_pf = QPushButton("Fit")
+        btn_fit_pf.setProperty("compact", "true")
+        btn_fit_pf.setToolTip("平面形を画面全体に自動フィット (視点リセット)")
+        btn_fit_pf.clicked.connect(lambda: (setattr(self.cad_view, 'user_zoomed', False), self.cad_view.fit_to_data()))
+        lay_pf.addWidget(btn_fit_pf)
+
+        self.btn_update_pf = QPushButton("Update")
+        set_button_cta(self.btn_update_pf, "blue")
+        self.btn_update_pf.setToolTip("平面形プレビューを最新パラメータで再描画")
+        self.btn_update_pf.clicked.connect(lambda: self.update_preview_full())
+        lay_pf.addWidget(self.btn_update_pf)
+
+        self.mode_ctrl_stack.addWidget(self.frame_planform_ctrl)
         ctrl_lay.addWidget(self.mode_ctrl_stack)
 
         # 5. 背景色選択 (Dark / Gray / Light / Navy / Custom...)
@@ -1089,6 +1198,8 @@ class PySideBatchWindow(QMainWindow):
         # 自動プレビュー更新トリガーの接続
         for var in self.pm.vars.values():
             var.trace_add("write", lambda *args: self.update_preview_fast())
+        if hasattr(self, 'wing_type'):
+            self.wing_type.trace_add("write", lambda *args: (self.calculate_y_positions(), self.update_preview_full()))
         for d in self.str_vars.values():
             for var in d.values():
                 var.trace_add("write", lambda *args: self.update_preview_fast())
@@ -1343,6 +1454,22 @@ class PySideBatchWindow(QMainWindow):
     def _build_dxf_tab_custom(self, parent_container):
         self.create_dxf_selection_ui(parent_container)
 
+        if 'dxf_output_target' in self.pm.vars:
+            def _on_target_changed(val):
+                if val == 'リブのみ':
+                    self._set_dxf_selection_by_filter('rib')
+                elif val == 'リブ全種':
+                    self._set_dxf_selection_by_filter('ribs_all')
+                elif val == 'ジグのみ':
+                    self._set_dxf_selection_by_filter('jig')
+                elif val == 'カーボンのみ':
+                    self._set_dxf_selection_by_filter('carbon')
+                elif val == '後縁バルサのみ':
+                    self._set_dxf_selection_by_filter('te_balsa')
+                elif val == 'すべて':
+                    self._set_dxf_selection_by_filter('all')
+            self.pm.vars['dxf_output_target'].changed.connect(_on_target_changed)
+
         btn_dxf = QPushButton("Export DXF")
         set_button_cta(btn_dxf, "green")
         btn_dxf.setStyleSheet("padding: 7px;")
@@ -1374,16 +1501,42 @@ class PySideBatchWindow(QMainWindow):
         lay = QVBoxLayout(grp)
         lay.setContentsMargins(6, 12, 6, 6)
 
-        h_btn = QWidget()
-        h_btn_lay = QHBoxLayout(h_btn)
-        h_btn_lay.setContentsMargins(0, 0, 0, 0)
-        btn_all = QPushButton("Select All")
-        btn_all.clicked.connect(lambda: self._set_all_dxf_selection(True))
-        btn_none = QPushButton("Deselect All")
-        btn_none.clicked.connect(lambda: self._set_all_dxf_selection(False))
-        h_btn_lay.addWidget(btn_all)
-        h_btn_lay.addWidget(btn_none)
-        lay.addWidget(h_btn)
+        btn_grid = QWidget()
+        btn_grid_lay = QGridLayout(btn_grid)
+        btn_grid_lay.setContentsMargins(0, 0, 0, 0)
+        btn_grid_lay.setSpacing(4)
+
+        btn_all = QPushButton("全選択")
+        btn_all.setToolTip("すべての項目を選択")
+        btn_all.clicked.connect(lambda: self._set_dxf_selection_by_filter('all'))
+        btn_none = QPushButton("全解除")
+        btn_none.setToolTip("すべての選択を解除")
+        btn_none.clicked.connect(lambda: self._set_dxf_selection_by_filter('none'))
+        btn_ribs_all = QPushButton("リブ全種")
+        btn_ribs_all.setToolTip("通常リブとカーボンリブを選択")
+        btn_ribs_all.clicked.connect(lambda: self._set_dxf_selection_by_filter('ribs_all'))
+
+        btn_rib = QPushButton("通常リブのみ")
+        btn_rib.setToolTip("通常リブのみ選択")
+        btn_rib.clicked.connect(lambda: self._set_dxf_selection_by_filter('rib'))
+        btn_jig = QPushButton("ジグのみ")
+        btn_jig.setToolTip("ジグのみ選択")
+        btn_jig.clicked.connect(lambda: self._set_dxf_selection_by_filter('jig'))
+        btn_carbon = QPushButton("CFRPのみ")
+        btn_carbon.setToolTip("カーボンリブのみ選択")
+        btn_carbon.clicked.connect(lambda: self._set_dxf_selection_by_filter('carbon'))
+        btn_balsa = QPushButton("バルサのみ")
+        btn_balsa.setToolTip("後縁バルサのみ選択")
+        btn_balsa.clicked.connect(lambda: self._set_dxf_selection_by_filter('te_balsa'))
+
+        btn_grid_lay.addWidget(btn_all, 0, 0)
+        btn_grid_lay.addWidget(btn_none, 0, 1)
+        btn_grid_lay.addWidget(btn_ribs_all, 0, 2)
+        btn_grid_lay.addWidget(btn_rib, 1, 0)
+        btn_grid_lay.addWidget(btn_jig, 1, 1)
+        btn_grid_lay.addWidget(btn_carbon, 1, 2)
+        btn_grid_lay.addWidget(btn_balsa, 2, 0, 1, 3)
+        lay.addWidget(btn_grid)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1400,9 +1553,25 @@ class PySideBatchWindow(QMainWindow):
         )
         self.dxf_selection_vars = {}
 
+    def _set_dxf_selection_by_filter(self, filter_type):
+        for key, var in self.dxf_selection_vars.items():
+            if filter_type == 'all':
+                var.set(True)
+            elif filter_type == 'none':
+                var.set(False)
+            elif filter_type == 'ribs_all':
+                var.set(key.startswith('rib___') or key.startswith('carbon_'))
+            elif filter_type == 'rib':
+                var.set(key.startswith('rib___'))
+            elif filter_type == 'carbon':
+                var.set(key.startswith('carbon_'))
+            elif filter_type == 'jig':
+                var.set(key.startswith('jig_'))
+            elif filter_type == 'te_balsa':
+                var.set(key.startswith('te_balsa_'))
+
     def _set_all_dxf_selection(self, state):
-        for var in self.dxf_selection_vars.values():
-            var.set(state)
+        self._set_dxf_selection_by_filter('all' if state else 'none')
 
     def update_dxf_selection_ui(self):
         if not hasattr(self, 'dxf_scroll_layout'):
@@ -1422,6 +1591,8 @@ class PySideBatchWindow(QMainWindow):
                     key = f"jig_{item['jig_idx']}"
                 elif item['type'] == 'carbon':
                     key = f"carbon_{item['loc']}_{item['pos']}_{item['idx']}"
+                elif item['type'] == 'te_balsa':
+                    key = f"te_balsa_{item['idx']}"
                 else:
                     key = f"rib___{item['idx']}"
                 var = PyVar(prev_selections.get(key, True), bool)
@@ -1436,16 +1607,42 @@ class PySideBatchWindow(QMainWindow):
         lay = QVBoxLayout(grp)
         lay.setContentsMargins(6, 12, 6, 6)
 
-        h_btn = QWidget()
-        h_btn_lay = QHBoxLayout(h_btn)
-        h_btn_lay.setContentsMargins(0, 0, 0, 0)
-        btn_all = QPushButton("Select All")
-        btn_all.clicked.connect(lambda: self._set_all_cnc_selection(True))
-        btn_none = QPushButton("Deselect All")
-        btn_none.clicked.connect(lambda: self._set_all_cnc_selection(False))
-        h_btn_lay.addWidget(btn_all)
-        h_btn_lay.addWidget(btn_none)
-        lay.addWidget(h_btn)
+        btn_grid = QWidget()
+        btn_grid_lay = QGridLayout(btn_grid)
+        btn_grid_lay.setContentsMargins(0, 0, 0, 0)
+        btn_grid_lay.setSpacing(4)
+
+        btn_all = QPushButton("全選択")
+        btn_all.setToolTip("すべての項目を選択")
+        btn_all.clicked.connect(lambda: self._set_cnc_selection_by_filter('all'))
+        btn_none = QPushButton("全解除")
+        btn_none.setToolTip("すべての選択を解除")
+        btn_none.clicked.connect(lambda: self._set_cnc_selection_by_filter('none'))
+        btn_ribs_all = QPushButton("リブ全種")
+        btn_ribs_all.setToolTip("通常リブとカーボンリブを選択")
+        btn_ribs_all.clicked.connect(lambda: self._set_cnc_selection_by_filter('ribs_all'))
+
+        btn_rib = QPushButton("通常リブのみ")
+        btn_rib.setToolTip("通常リブのみ選択")
+        btn_rib.clicked.connect(lambda: self._set_cnc_selection_by_filter('rib'))
+        btn_jig = QPushButton("ジグのみ")
+        btn_jig.setToolTip("ジグのみ選択")
+        btn_jig.clicked.connect(lambda: self._set_cnc_selection_by_filter('jig'))
+        btn_carbon = QPushButton("CFRPのみ")
+        btn_carbon.setToolTip("カーボンリブのみ選択")
+        btn_carbon.clicked.connect(lambda: self._set_cnc_selection_by_filter('carbon'))
+        btn_balsa = QPushButton("バルサのみ")
+        btn_balsa.setToolTip("後縁バルサのみ選択")
+        btn_balsa.clicked.connect(lambda: self._set_cnc_selection_by_filter('te_balsa'))
+
+        btn_grid_lay.addWidget(btn_all, 0, 0)
+        btn_grid_lay.addWidget(btn_none, 0, 1)
+        btn_grid_lay.addWidget(btn_ribs_all, 0, 2)
+        btn_grid_lay.addWidget(btn_rib, 1, 0)
+        btn_grid_lay.addWidget(btn_jig, 1, 1)
+        btn_grid_lay.addWidget(btn_carbon, 1, 2)
+        btn_grid_lay.addWidget(btn_balsa, 2, 0, 1, 3)
+        lay.addWidget(btn_grid)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1460,9 +1657,25 @@ class PySideBatchWindow(QMainWindow):
         parent_widget.layout().addWidget(grp)
         self.cnc_selection_vars = {}
 
+    def _set_cnc_selection_by_filter(self, filter_type):
+        for key, var in self.cnc_selection_vars.items():
+            if filter_type == 'all':
+                var.set(True)
+            elif filter_type == 'none':
+                var.set(False)
+            elif filter_type == 'ribs_all':
+                var.set(key.startswith('rib___') or key.startswith('carbon_'))
+            elif filter_type == 'rib':
+                var.set(key.startswith('rib___'))
+            elif filter_type == 'carbon':
+                var.set(key.startswith('carbon_'))
+            elif filter_type == 'jig':
+                var.set(key.startswith('jig_'))
+            elif filter_type == 'te_balsa':
+                var.set(key.startswith('te_balsa_'))
+
     def _set_all_cnc_selection(self, state):
-        for var in self.cnc_selection_vars.values():
-            var.set(state)
+        self._set_cnc_selection_by_filter('all' if state else 'none')
 
     def update_cnc_selection_ui(self):
         if not hasattr(self, 'cnc_scroll_layout'):
@@ -1517,6 +1730,7 @@ class PySideBatchWindow(QMainWindow):
             getattr(self, 'cr_tip_out_act', PyVar(False)).get(),
         )
         curr_p = (
+            getattr(self, 'wing_type', PyVar('Right')).get(),
             self.safe_float(self.wing_span),
             self.safe_float(self.rib_interval),
             self.safe_float(self.joint_length),
@@ -1543,54 +1757,109 @@ class PySideBatchWindow(QMainWindow):
             span = self.safe_float(self.wing_span)
             interval = self.safe_float(self.rib_interval)
             joint = self.safe_float(self.joint_length)
+            is_center = getattr(self, 'wing_type', PyVar('Right')).get() in ('Center', '中央', 'center', 'Center (中央)')
 
             if span <= 0 or interval <= 0:
                 self.y_positions = []
                 self.combo_rib.clear()
                 return
 
-            y_pos = []
-            rem = span % interval
-            if rem < 1e-3 or abs(interval - rem) < 1e-3:
-                y_pos = list(np.arange(0, span + 1e-3, interval))
-            else:
-                edge = (rem + interval) / 2.0
-                y_pos.append(0.0)
-                if span > edge:
-                    y_pos.append(edge)
-                    curr = edge
-                    while curr + interval < span - edge + 1e-3:
+            if is_center:
+                half_span = span / 2.0
+                rem = half_span % interval
+                if rem < 1e-3 or abs(interval - rem) < 1e-3:
+                    y_half = list(np.arange(0, half_span + 1e-3, interval))
+                else:
+                    y_half = [0.0]
+                    curr = 0.0
+                    while curr + interval < half_span - 1e-3:
                         curr += interval
-                        y_pos.append(curr)
-                if abs(y_pos[-1] - span) > 1e-3:
-                    y_pos.append(span)
+                        y_half.append(round(curr, 4))
+                    if abs(y_half[-1] - half_span) > 1e-3:
+                        if (half_span - y_half[-1]) < 1.0 and len(y_half) > 1:
+                            y_half[-1] = half_span
+                        else:
+                            y_half.append(half_span)
 
-            self.y_positions = y_pos
+                y_left = [-float(y) for y in reversed(y_half) if y > 0]
+                y_right = [float(y) for y in y_half if y > 0]
+                self.y_positions = y_left + [0.0] + y_right
+            else:
+                y_pos = []
+                rem = span % interval
+                if rem < 1e-3 or abs(interval - rem) < 1e-3:
+                    y_pos = list(np.arange(0, span + 1e-3, interval))
+                else:
+                    edge = (rem + interval) / 2.0
+                    y_pos.append(0.0)
+                    if span > edge:
+                        y_pos.append(edge)
+                        curr = edge
+                        while curr + interval < span - edge + 1e-3:
+                            curr += interval
+                            y_pos.append(curr)
+                    if abs(y_pos[-1] - span) > 1e-3:
+                        y_pos.append(span)
+
+                self.y_positions = [float(y) for y in y_pos]
 
             items = []
             for i, y in enumerate(self.y_positions):
-                items.append({'type': 'rib', 'idx': i, 'y_local': y, 'label': f"Rib {i} (Y={y + joint:.1f}mm)"})
+                if is_center:
+                    if y < -1e-3:
+                        lbl = f"Rib {i} (Left, Y={y:.1f}mm)"
+                    elif y > 1e-3:
+                        lbl = f"Rib {i} (Right, Y=+{y:.1f}mm)"
+                    else:
+                        lbl = f"Rib {i} (Center, Y=0.0mm)"
+                    items.append({'type': 'rib', 'idx': i, 'y_local': y, 'label': lbl})
+                else:
+                    items.append({'type': 'rib', 'idx': i, 'y_local': y, 'label': f"Rib {i} (Y={y + joint:.1f}mm)"})
 
-            if self.cr_root_in_act.get() and len(self.y_positions) > 0:
-                items.append({'type': 'carbon', 'loc': 'root', 'pos': 'inner', 'idx': 0, 'y_local': self.y_positions[0], 'label': f"C-Rib Root Inner (Y={self.y_positions[0] + joint:.1f}mm)"})
-            if self.cr_root_out_act.get() and len(self.y_positions) > 0:
-                items.append({'type': 'carbon', 'loc': 'root', 'pos': 'outer', 'idx': 0, 'y_local': self.y_positions[0], 'label': f"C-Rib Root Outer (Y={self.y_positions[0] + joint:.1f}mm)"})
-            if self.cr_tip_in_act.get() and len(self.y_positions) > 0:
-                items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'inner', 'idx': len(self.y_positions)-1, 'y_local': self.y_positions[-1], 'label': f"C-Rib Tip Inner (Y={self.y_positions[-1] + joint:.1f}mm)"})
-            if self.cr_tip_out_act.get() and len(self.y_positions) > 0:
-                items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'outer', 'idx': len(self.y_positions)-1, 'y_local': self.y_positions[-1], 'label': f"C-Rib Tip Outer (Y={self.y_positions[-1] + joint:.1f}mm)"})
+            if is_center:
+                center_idx = int(np.argmin([abs(y) for y in self.y_positions])) if self.y_positions else 0
+                y_center = self.y_positions[center_idx] if self.y_positions else 0.0
+                if self.cr_root_in_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'root', 'pos': 'inner', 'idx': center_idx, 'y_local': y_center, 'label': f"C-Rib Center Inner (Y={y_center:.1f}mm)"})
+                if self.cr_root_out_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'root', 'pos': 'outer', 'idx': center_idx, 'y_local': y_center, 'label': f"C-Rib Center Outer (Y={y_center:.1f}mm)"})
+                if self.cr_tip_in_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'inner', 'idx': 0, 'y_local': self.y_positions[0], 'label': f"C-Rib Left Tip Inner (Y={self.y_positions[0]:.1f}mm)"})
+                    items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'inner', 'idx': len(self.y_positions)-1, 'y_local': self.y_positions[-1], 'label': f"C-Rib Right Tip Inner (Y={self.y_positions[-1]:.1f}mm)"})
+                if self.cr_tip_out_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'outer', 'idx': 0, 'y_local': self.y_positions[0], 'label': f"C-Rib Left Tip Outer (Y={self.y_positions[0]:.1f}mm)"})
+                    items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'outer', 'idx': len(self.y_positions)-1, 'y_local': self.y_positions[-1], 'label': f"C-Rib Right Tip Outer (Y={self.y_positions[-1]:.1f}mm)"})
+            else:
+                if self.cr_root_in_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'root', 'pos': 'inner', 'idx': 0, 'y_local': self.y_positions[0], 'label': f"C-Rib Root Inner (Y={self.y_positions[0] + joint:.1f}mm)"})
+                if self.cr_root_out_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'root', 'pos': 'outer', 'idx': 0, 'y_local': self.y_positions[0], 'label': f"C-Rib Root Outer (Y={self.y_positions[0] + joint:.1f}mm)"})
+                if self.cr_tip_in_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'inner', 'idx': len(self.y_positions)-1, 'y_local': self.y_positions[-1], 'label': f"C-Rib Tip Inner (Y={self.y_positions[-1] + joint:.1f}mm)"})
+                if self.cr_tip_out_act.get() and len(self.y_positions) > 0:
+                    items.append({'type': 'carbon', 'loc': 'tip', 'pos': 'outer', 'idx': len(self.y_positions)-1, 'y_local': self.y_positions[-1], 'label': f"C-Rib Tip Outer (Y={self.y_positions[-1] + joint:.1f}mm)"})
 
             # TE Balsa
             te_balsa_active = self.pm.vars.get('te_balsa_act').get() if 'te_balsa_act' in self.pm.vars else False
             if te_balsa_active and len(self.y_positions) > 0:
                 root_cr = self.cr_root_in_act.get() or self.cr_root_out_act.get()
                 tip_cr = self.cr_tip_in_act.get() or self.cr_tip_out_act.get()
+                center_idx = int(np.argmin([abs(y) for y in self.y_positions])) if is_center else 0
                 for i, y in enumerate(self.y_positions):
-                    is_root = (i == 0)
-                    is_tip = (i == len(self.y_positions) - 1)
+                    is_root = (i == center_idx) if is_center else (i == 0)
+                    is_tip = (i == 0 or i == len(self.y_positions) - 1) if is_center else (i == len(self.y_positions) - 1)
                     if (is_root and root_cr) or (is_tip and tip_cr):
                         continue
-                    items.append({'type': 'te_balsa', 'idx': i, 'y_local': y, 'label': f"TE Balsa {i} (Y={y + joint:.1f}mm)"})
+                    if is_center:
+                        if y < -1e-3:
+                            lbl = f"TE Balsa {i} (Left, Y={y:.1f}mm)"
+                        elif y > 1e-3:
+                            lbl = f"TE Balsa {i} (Right, Y=+{y:.1f}mm)"
+                        else:
+                            lbl = f"TE Balsa {i} (Center, Y=0.0mm)"
+                        items.append({'type': 'te_balsa', 'idx': i, 'y_local': y, 'label': lbl})
+                    else:
+                        items.append({'type': 'te_balsa', 'idx': i, 'y_local': y, 'label': f"TE Balsa {i} (Y={y + joint:.1f}mm)"})
 
             # Jigs
             try:
@@ -1604,7 +1873,8 @@ class PySideBatchWindow(QMainWindow):
                             if abs(ry - jy) < min_dist:
                                 min_dist = abs(ry - jy)
                                 closest_idx = r_idx
-                        items.append({'type': 'jig', 'idx': closest_idx, 'jig_idx': j_idx, 'y_local': jy, 'label': f"Jig {j_idx} (Y={jy + joint:.1f}mm)"})
+                        jy_label = jy if is_center else (jy + joint)
+                        items.append({'type': 'jig', 'idx': closest_idx, 'jig_idx': j_idx, 'y_local': jy, 'label': f"Jig {j_idx} (Y={jy_label:.1f}mm)"})
             except Exception as e:
                 print("Jig extraction error:", e)
 
@@ -1623,8 +1893,13 @@ class PySideBatchWindow(QMainWindow):
                 self.combo_foam_end.clear()
                 self.combo_foam_end.addItems(rib_only_values)
                 if rib_only_values:
-                    self.combo_foam_start.setCurrentIndex(0)
-                    self.combo_foam_end.setCurrentIndex(len(rib_only_values) - 1)
+                    if is_center and len(rib_only_values) > 1:
+                        c_idx = int(np.argmin([abs(y) for y in self.y_positions]))
+                        self.combo_foam_start.setCurrentIndex(c_idx)
+                        self.combo_foam_end.setCurrentIndex(len(rib_only_values) - 1)
+                    else:
+                        self.combo_foam_start.setCurrentIndex(0)
+                        self.combo_foam_end.setCurrentIndex(len(rib_only_values) - 1)
 
             if len(c_values) > 0:
                 current = self.current_rib_idx.get()
@@ -1806,7 +2081,7 @@ class PySideBatchWindow(QMainWindow):
             self.cad_view.set_background_theme(theme, custom_color)
 
     def _on_main_view_mode_changed(self, idx):
-        """プレビュー表示モード（2D / 3D Single / 3D Full Wing）の切り替え"""
+        """プレビュー表示モード（2D Preview / 2D Planform / 3D Single / 3D Full Wing）の切り替え"""
         mode = self.combo_main_view_mode.currentText()
         if mode == "2D Preview":
             self.preview_stack.setCurrentIndex(0)
@@ -1817,6 +2092,18 @@ class PySideBatchWindow(QMainWindow):
             self.combo_preview_mode.show()
             self.combo_3d_style.hide()
             self.btn_gen_all.show()
+            self.cad_view.user_zoomed = False
+            self.update_preview_full()
+        elif mode == "2D Planform (平面形)":
+            self.preview_stack.setCurrentIndex(0)
+            self.mode_ctrl_stack.setCurrentIndex(3)
+            self.lbl_select_rib.hide()
+            self.combo_rib.hide()
+            self.lbl_view_style.hide()
+            self.combo_preview_mode.hide()
+            self.combo_3d_style.hide()
+            self.btn_gen_all.hide()
+            self.cad_view.user_zoomed = False
             self.update_preview_full()
         elif mode == "3D Single Model":
             self.preview_stack.setCurrentIndex(1)
@@ -1862,6 +2149,16 @@ class PySideBatchWindow(QMainWindow):
                 self.draw_3d_full_wing(p, fast_mode=fast_mode)
             except Exception as e:
                 logging.exception(f"3D Full Wing build error: {e}")
+            return
+
+        # 2D Planform (平面形) モードの場合もリブ選択なしで即実行
+        if mode_text == "2D Planform (平面形)":
+            try:
+                p = self._get_builder_params()
+                p['fast_mode'] = fast_mode
+                self.draw_2d_planform(p, fast_mode=fast_mode)
+            except Exception as e:
+                logging.exception(f"2D Planform build error: {e}")
             return
 
         if not hasattr(self, 'preview_items'):
@@ -1924,8 +2221,8 @@ class PySideBatchWindow(QMainWindow):
                 self._cached_single_result = res
                 self._cached_single_params = p
                 self.last_warnings = res.warnings_list
-                chord, spar_pct, washout, blend, local_xb_pct, x_dia = self.get_local_params(y_local)
-                title = f"{item['label']} - Chord: {chord:.1f}mm, Washout: {washout:.2f}°" + (" [FAST PREVIEW]" if fast_mode else "")
+                chord, spar_pct, local_aoa, blend, local_xb_pct, x_dia = self.get_local_params(y_local)
+                title = f"{item['label']} - Chord: {chord:.1f}mm, AoA: {local_aoa:.2f}°" + (" [FAST PREVIEW]" if fast_mode else "")
 
                 self.cad_view.clear()
                 self.cad_view.set_title(title)
@@ -1949,8 +2246,8 @@ class PySideBatchWindow(QMainWindow):
             if item.get('type') == 'jig':
                 res_jig = self.engine.generate_jig_at_y(p, y_local, return_full=True)
                 self.last_warnings = []
-                chord, spar_pct, washout, blend, local_xb_pct, x_dia = self.get_local_params(y_local)
-                title = f"{item['label']} - Chord: {chord:.1f}mm, Washout: {washout:.2f}°" + (" [FAST PREVIEW]" if fast_mode else "")
+                chord, spar_pct, local_aoa, blend, local_xb_pct, x_dia = self.get_local_params(y_local)
+                title = f"{item['label']} - Chord: {chord:.1f}mm, AoA: {local_aoa:.2f}°" + (" [FAST PREVIEW]" if fast_mode else "")
 
                 dummy_pts = np.array([])
                 c_m = np.array(res_jig['c_m']) if res_jig and 'c_m' in res_jig else dummy_pts
@@ -2154,7 +2451,7 @@ class PySideBatchWindow(QMainWindow):
                     self.cad_view.add_polyline(line_coords, "#ec4899", width=2.0, style=Qt.DashLine, label="Support Snap Grooves")
 
             c_m = res.c_m
-            d_m = float(p.get('spar_hole_dia', 0.0))
+            d_m = float(getattr(res, 'spar_hole_dia', p.get('spar_hole_dia', 0.0)) or 0.0)
             if d_m > 0:
                 ang = np.linspace(0, 2*np.pi, 60)
                 hm = np.column_stack((c_m[0] + (d_m/2)*np.cos(ang), c_m[1] + (d_m/2)*np.sin(ang)))
@@ -2459,8 +2756,9 @@ class PySideBatchWindow(QMainWindow):
             # 3. 隣接カーボンリブ (Carbon Ribs: ルート/翼端で外側/内側に積層)
             if not is_carbon and p.get('export_carbon_ribs', True):
                 y_pos_list = p.get('y_positions', [])
-                is_root_rib = (idx == 0)
-                is_tip_rib = (len(y_pos_list) > 0 and idx == len(y_pos_list) - 1)
+                is_c_wing = p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+                is_root_rib = (abs(y_local) < 1e-3) if is_c_wing else (idx == 0)
+                is_tip_rib = (idx == 0 or idx == len(y_pos_list) - 1) if is_c_wing else (len(y_pos_list) > 0 and idx == len(y_pos_list) - 1)
                 cr_out = (is_root_rib and getattr(self, 'cr_root_out_act', PyVar(False)).get()) or (is_tip_rib and getattr(self, 'cr_tip_out_act', PyVar(False)).get())
                 cr_in = (is_root_rib and getattr(self, 'cr_root_in_act', PyVar(False)).get()) or (is_tip_rib and getattr(self, 'cr_tip_in_act', PyVar(False)).get())
 
@@ -2485,10 +2783,11 @@ class PySideBatchWindow(QMainWindow):
             y_pipe_start = t_rib / 2.0 - pipe_len / 2.0
             y_pipe_end = t_rib / 2.0 + pipe_len / 2.0
 
-            spar_dia = p.get('spar_hole_dia', 40.0)
+            spar_dia = float(getattr(res, 'spar_hole_dia', p.get('spar_hole_dia', 40.0)) or 40.0)
+            spar_dv = float(getattr(res, 'spar_hole_dv', p.get('spar_hole_dv', spar_dia)) or spar_dia)
             if res.c_m is not None and spar_dia > 0:
                 p_m = [[res.c_m[0], y_pipe_start, res.c_m[1]], [res.c_m[0], y_pipe_end, res.c_m[1]]]
-                other_meshes['Main_Spar'] = Wing3DExporter.generate_pipe_mesh(p_m, spar_dia / 2.0, max(0.1, spar_dia / 2.0 - 1.5))
+                other_meshes['Main_Spar'] = Wing3DExporter.generate_pipe_mesh(p_m, (spar_dia / 2.0, spar_dv / 2.0), (max(0.1, spar_dia / 2.0 - 1.5), max(0.1, spar_dv / 2.0 - 1.5)))
 
             f_dia = p.get('front_spar_dia', 0.0)
             if res.c_f is not None and f_dia > 0:
@@ -2533,6 +2832,539 @@ class PySideBatchWindow(QMainWindow):
             tab_info = " [With Tabs]" if effective_mode == "tabs_supports" else ""
             title = f"{item['label']} - 3D Solid Model (t={t_rib:.1f}mm){tab_info}"
             self.cad_3d_view.set_single_model(single_geoms, title=title, aux_lines=aux_lines)
+
+    def draw_2d_planform(self, p=None, fast_mode=False):
+        """
+        翼全体の2D平面形（Top-Down Planform）を2D CADビューにパラメトリック描画。
+        桁（Main Spar）、F/Rスパー（Front/Rear Spar）、リブ（Ribs / Carbon Ribs）、
+        後縁（TE / TE Cut / Plank）、Xブレース（X-Braces）、ジグ（Jigs）を真上から見た図。
+        """
+        if p is None:
+            p = self._get_builder_params()
+        p['fast_mode'] = fast_mode
+
+        self.cad_view.clear()
+
+        wing_type = p.get('wing_type', 'Right')
+        is_left = wing_type in ('Left', '左', 'left', 'Left (左翼)')
+        is_center = wing_type in ('Center', '中央', 'center', 'Center (中央)')
+        effective_joint = 0.0 if is_center else float(p.get('joint_length', 0.0))
+        wing_span = float(p.get('wing_span', 3000.0))
+        y_positions = p.get('y_positions', [])
+        if not y_positions:
+            self.cad_view.set_title("No rib positions calculated")
+            self.cad_view.update()
+            return
+
+        def to_global(y_local):
+            if is_center:
+                return float(y_local)
+            elif is_left:
+                return -float(y_local)
+            else:
+                return float(y_local)
+
+        f1 = p.get('file1', '')
+        f2 = p.get('file2', '')
+        pts1 = self.engine.load_dat(f1) if f1 else []
+        pts2 = self.engine.load_dat(f2) if f2 else []
+        if len(pts1) == 0 or len(pts2) == 0:
+            self.cad_view.set_title("Missing valid airfoil .dat files")
+            self.cad_view.update()
+            return
+
+        y_global_list = []
+        y_cad_le_list = []
+        y_cad_te_orig_list = []
+        y_cad_te_cut_list = []
+        y_cad_plank_list = []
+        y_cad_front_list = []
+        y_cad_rear_list = []
+
+        te_cut = float(p.get('te_cut', 0.0))
+        plank_end = float(p.get('plank_end', 0.0))
+        t_rib = float(p.get('rib_thick', 3.0))
+        cr_thick = float(p.get('cr_thick', 1.0))
+        carbon_rib_configs = p.get('carbon_rib_configs', [])
+
+        front_dx_root = float(p.get('front_spar_dx_root', p.get('front_spar_dx', 0.0)) or 0.0)
+        front_dx_tip = float(p.get('front_spar_dx_tip', p.get('front_spar_dx', 0.0)) or 0.0)
+        front_dy_root = float(p.get('front_spar_dy_root', p.get('front_spar_dy', 0.0)) or 0.0)
+        front_dy_tip = float(p.get('front_spar_dy_tip', p.get('front_spar_dy', 0.0)) or 0.0)
+
+        rear_dx_root = float(p.get('rear_spar_dx_root', p.get('rear_spar_dx', 0.0)) or 0.0)
+        rear_dx_tip = float(p.get('rear_spar_dx_tip', p.get('rear_spar_dx', 0.0)) or 0.0)
+        rear_dy_root = float(p.get('rear_spar_dy_root', p.get('rear_spar_dy', 0.0)) or 0.0)
+        rear_dy_tip = float(p.get('rear_spar_dy_tip', p.get('rear_spar_dy', 0.0)) or 0.0)
+
+        # 1. 翼ステーションごとの計算 & リブ矩形描画
+        for i, y_local in enumerate(y_positions):
+            chord, spar_pct, washout, blend, xb_t, x_dia = self.engine.get_local_params(p, y_local)
+            b_pts = self.engine.resample_airfoil(pts1, 200) * (1.0 - blend) + self.engine.resample_airfoil(pts2, 200) * blend
+            scaled = b_pts * chord
+
+            le_idx = np.argmin(scaled[:, 0])
+            u_x_orig, u_y_orig = scaled[:le_idx+1, 0][::-1], scaled[:le_idx+1, 1][::-1]
+            l_x_orig, l_y_orig = scaled[le_idx:, 0], scaled[le_idx:, 1]
+
+            if p.get('le_interp_active', False):
+                u_x_orig, u_y_orig, l_x_orig, l_y_orig = self.engine.interpolate_leading_edge(
+                    u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord,
+                    float(p.get('le_interp_range', 10.0)), int(p.get('le_interp_divisions', 50))
+                )
+
+            spar_x = chord * (spar_pct / 100.0)
+            spar_y = (np.interp(spar_x, u_x_orig, u_y_orig) + np.interp(spar_x, l_x_orig, l_y_orig)) / 2.0
+
+            w_th = np.radians(-washout)
+            R = np.array([[np.cos(w_th), -np.sin(w_th)], [np.sin(w_th), np.cos(w_th)]])
+
+            scaled_orig = np.vstack((
+                np.column_stack((u_x_orig[::-1], u_y_orig[::-1])),
+                np.column_stack((l_x_orig[1:], l_y_orig[1:]))
+            ))
+            rot_orig = (scaled_orig - [spar_x, spar_y]).dot(R.T)
+            x_le_rel = rot_orig[:, 0].min()
+            x_te_orig_rel = rot_orig[:, 0].max()
+
+            if te_cut > 0:
+                u_pts_rev = np.column_stack((u_x_orig[::-1], u_y_orig[::-1]))
+                dist_u = np.zeros(len(u_pts_rev))
+                dist_u[1:] = np.cumsum(np.linalg.norm(np.diff(u_pts_rev, axis=0), axis=1))
+                cut_u_x = np.interp(te_cut, dist_u, u_pts_rev[:, 0])
+                cut_u_y = np.interp(te_cut, dist_u, u_pts_rev[:, 1])
+                P_u_rot_rel = (np.array([cut_u_x, cut_u_y]) - [spar_x, spar_y]).dot(R.T)
+                x_te_cut_rel = P_u_rot_rel[0]
+            else:
+                x_te_cut_rel = x_te_orig_rel
+
+            if plank_end > 0:
+                u_pts = np.column_stack((u_x_orig, u_y_orig))
+                dist_u_fwd = np.zeros(len(u_pts))
+                dist_u_fwd[1:] = np.cumsum(np.linalg.norm(np.diff(u_pts, axis=0), axis=1))
+                p_u_end_x = np.interp(plank_end, dist_u_fwd, u_x_orig)
+                p_u_end_y = np.interp(plank_end, dist_u_fwd, u_y_orig)
+                P_plank_rel = (np.array([p_u_end_x, p_u_end_y]) - [spar_x, spar_y]).dot(R.T)
+                x_plank_end_rel = P_plank_rel[0]
+            else:
+                x_plank_end_rel = x_le_rel
+
+            t_val = blend
+            f_dx = front_dx_root * (1.0 - t_val) + front_dx_tip * t_val
+            f_dy = front_dy_root * (1.0 - t_val) + front_dy_tip * t_val
+            c_f_rel = np.array([f_dx, f_dy]).dot(R.T)
+
+            r_dx = rear_dx_root * (1.0 - t_val) + rear_dx_tip * t_val
+            r_dy = rear_dy_root * (1.0 - t_val) + rear_dy_tip * t_val
+            c_r_rel = np.array([r_dx, r_dy]).dot(R.T)
+
+            yg = to_global(y_local)
+            y_cad_le = -x_le_rel
+            y_cad_te_orig = -x_te_orig_rel
+            y_cad_te_cut = -x_te_cut_rel
+            y_cad_plank = -x_plank_end_rel
+            y_cad_front = -c_f_rel[0]
+            y_cad_rear = -c_r_rel[0]
+
+            y_global_list.append(yg)
+            y_cad_le_list.append(y_cad_le)
+            y_cad_te_orig_list.append(y_cad_te_orig)
+            y_cad_te_cut_list.append(y_cad_te_cut)
+            y_cad_plank_list.append(y_cad_plank)
+            y_cad_front_list.append(y_cad_front)
+            y_cad_rear_list.append(y_cad_rear)
+
+            # リブ矩形 (標準リブ)
+            rib_align = p.get('rib_extrude_align', '中心に合わせる')
+            y_s_loc, y_e_loc = self.engine.get_rib_extrude_range(y_local, i, len(y_positions), t_rib, rib_align, wing_type)
+            yg_s = to_global(y_s_loc)
+            yg_e = to_global(y_e_loc)
+            y0_rib = min(yg_s, yg_e)
+            y1_rib = max(yg_s, yg_e)
+            rib_box = [(y0_rib, y_cad_te_cut), (y1_rib, y_cad_te_cut), (y1_rib, y_cad_le), (y0_rib, y_cad_le)]
+            self.cad_view.add_polygon(rib_box, fill_color="#334155", border_color="#64748b", border_width=1.0, alpha=0.7, label="Ribs (リブ)")
+
+            # カーボンリブ
+            cconfs = [c for c in carbon_rib_configs if c.get('act') and c.get('idx') == i]
+            for cconf in cconfs:
+                if is_left:
+                    y0_cr = y1_rib if cconf.get('pos') == 'inner' else (y0_rib - cr_thick)
+                    y1_cr = y0_cr + cr_thick
+                elif is_center and i == 0:  # Left tip
+                    y0_cr = y1_rib if cconf.get('pos') == 'inner' else (y0_rib - cr_thick)
+                    y1_cr = y0_cr + cr_thick
+                elif (is_center and i == len(y_positions) - 1) or cconf.get('loc') == 'tip':
+                    y0_cr = (y0_rib - cr_thick) if cconf.get('pos') == 'inner' else y1_rib
+                    y1_cr = y0_cr + cr_thick
+                else:  # root or intermediate
+                    y0_cr = y1_rib if cconf.get('pos') == 'inner' else (y0_rib - cr_thick)
+                    y1_cr = y0_cr + cr_thick
+                # 範囲指定の反映
+                s1_cr = float(p.get('cr_start', 0.0) if p.get('cr_start') not in (None, '') else 0.0)
+                s2_cr = float(p.get('cr_end', 100.0) if p.get('cr_end') not in (None, '') else 100.0)
+                if (s1_cr < 0 and s2_cr > 0) or (s2_cr < 0 and s1_cr > 0):
+                    pct_cr_s = (abs(s1_cr) + abs(s2_cr)) / 2.0
+                    pct_cr_e = 100.0
+                else:
+                    pct_cr_s = min(abs(s1_cr), abs(s2_cr))
+                    pct_cr_e = max(abs(s1_cr), abs(s2_cr))
+
+                y_cr_start = y_cad_le + (y_cad_te_orig - y_cad_le) * (pct_cr_s / 100.0)
+                y_cr_end = y_cad_le + (y_cad_te_orig - y_cad_le) * (pct_cr_e / 100.0)
+                if cconf.get('te', False) and pct_cr_e >= 100.0:
+                    y_cr_end = min(y_cr_end, y_cad_te_cut)
+                cr_box = [(y0_cr, y_cr_end), (y1_cr, y_cr_end), (y1_cr, y_cr_start), (y0_cr, y_cr_start)]
+                self.cad_view.add_polygon(cr_box, fill_color="#0284c7", border_color="#38bdf8", border_width=1.0, alpha=0.85, label="Carbon Rib (カーボンリブ)")
+
+        # 2. ジグ（Jigs）の描画
+        jig_str = p.get('jig_y_positions', '')
+        t_jig = float(p.get('jig_thickness', 20.0))
+        jig_align = p.get('jig_extrude_align', '中心に合わせる')
+        if jig_str:
+            jigs = [float(v.strip()) for v in str(jig_str).split(',') if v.strip()]
+            jig_stations = []
+            for jy in jigs:
+                jig_stations.append(jy)
+                if is_center and jy > 0 and -jy not in jigs:
+                    jig_stations.append(-jy)
+            for jy in jig_stations:
+                jy_s_loc, jy_e_loc = self.engine.get_jig_extrude_range(jy, t_jig, jig_align, wing_type)
+                jyg_s = to_global(jy_s_loc)
+                jyg_e = to_global(jy_e_loc)
+                y_j0 = min(jyg_s, jyg_e)
+                y_j1 = max(jyg_s, jyg_e)
+                jy_g = to_global(jy)
+
+                res_jig = self.engine.generate_jig_at_y(p, jy, return_full=True)
+                if res_jig and res_jig.get('jig_pts'):
+                    j_pts = np.array(res_jig['jig_pts'])
+                    c_m = res_jig.get('c_m', [0, 0])
+                    y_cad_front = -(j_pts[:, 0].min() - c_m[0])
+                    y_cad_back = -(j_pts[:, 0].max() - c_m[0])
+                    c_f_jig = res_jig.get('c_f')
+                    c_r_jig = res_jig.get('c_r')
+                else:
+                    y_cad_front = float(np.interp(abs(jy), np.abs(y_positions), y_cad_le_list)) + 10.0
+                    y_cad_back = float(np.interp(abs(jy), np.abs(y_positions), y_cad_te_orig_list)) - 10.0
+                    c_f_jig, c_r_jig = None, None
+
+                jbox = [(y_j0, y_cad_back), (y_j1, y_cad_back), (y_j1, y_cad_front), (y_j0, y_cad_front)]
+                self.cad_view.add_polygon(jbox, fill_color="#ef4444", border_color="#dc2626", border_width=1.5, alpha=0.25, label="Jig (ジグ)")
+
+                self.cad_view.add_marker(jy_g, 0.0, shape='+', color='#dc2626', size=8, label=None)
+                if c_f_jig is not None and float(p.get('front_spar_dia', 0.0)) > 0:
+                    self.cad_view.add_marker(jy_g, -(c_f_jig[0] - c_m[0]), shape='+', color='#10b981', size=6, label=None)
+                if c_r_jig is not None and float(p.get('rear_spar_dia', 0.0)) > 0:
+                    self.cad_view.add_marker(jy_g, -(c_r_jig[0] - c_m[0]), shape='+', color='#ef4444', size=6, label=None)
+
+        # 3. 主桁（Main Spar）
+        joint_len = float(p.get('joint_length', 0.0) or 0.0)
+        if is_center:
+            y_ms0 = -wing_span / 2.0
+            y_ms1 = wing_span / 2.0
+            dh_0, _ = self.engine.get_main_spar_dia_at_y(p, 0.0)
+            dh_tip, _ = self.engine.get_main_spar_dia_at_y(p, wing_span / 2.0)
+            ms_poly = [
+                (y_ms0, -dh_tip/2.0), (0.0, -dh_0/2.0), (y_ms1, -dh_tip/2.0),
+                (y_ms1, dh_tip/2.0), (0.0, dh_0/2.0), (y_ms0, dh_tip/2.0)
+            ]
+        elif is_left:
+            y_ms0 = -wing_span
+            y_ms1 = joint_len
+            dh_0, _ = self.engine.get_main_spar_dia_at_y(p, 0.0)
+            dh_tip, _ = self.engine.get_main_spar_dia_at_y(p, wing_span)
+            dh_j, _ = self.engine.get_main_spar_dia_at_y(p, -joint_len)
+            ms_poly = [
+                (y_ms0, -dh_tip/2.0), (0.0, -dh_0/2.0), (y_ms1, -dh_j/2.0),
+                (y_ms1, dh_j/2.0), (0.0, dh_0/2.0), (y_ms0, dh_tip/2.0)
+            ]
+        else:
+            y_ms0 = -joint_len
+            y_ms1 = wing_span
+            dh_0, _ = self.engine.get_main_spar_dia_at_y(p, 0.0)
+            dh_tip, _ = self.engine.get_main_spar_dia_at_y(p, wing_span)
+            dh_j, _ = self.engine.get_main_spar_dia_at_y(p, -joint_len)
+            ms_poly = [
+                (y_ms0, -dh_j/2.0), (0.0, -dh_0/2.0), (y_ms1, -dh_tip/2.0),
+                (y_ms1, dh_tip/2.0), (0.0, dh_0/2.0), (y_ms0, dh_j/2.0)
+            ]
+
+        self.cad_view.add_polygon(ms_poly, fill_color="#f59e0b", border_color="#f59e0b", border_width=1.5, alpha=0.18, label="Main Spar (主桁)")
+        self.cad_view.add_polyline([(y_ms0, 0.0), (y_ms1, 0.0)], "#f59e0b", width=1.0, style=Qt.DashLine)
+
+        # 3.1 主桁接合部（Joint Sleeves）
+        joint_sleeves = p.get('joint_sleeves', [])
+        for js in joint_sleeves:
+            js_s = float(js.get('start', 0.0) or 0.0)
+            js_e = float(js.get('end', 0.0) or 0.0)
+            out_dia = float(js.get('out_dia', 0.0) or 0.0)
+            if out_dia <= 0:
+                dh_js, _ = self.engine.get_main_spar_dia_at_y(p, 0.0)
+                out_dia = dh_js + 10.0
+            r_out = out_dia / 2.0
+            if js_s != js_e:
+                if is_center:
+                    js_y0 = min(js_s, js_e)
+                    js_y1 = max(js_s, js_e)
+                    js_box = [(js_y0, -r_out), (js_y1, -r_out), (js_y1, r_out), (js_y0, r_out)]
+                    self.cad_view.add_polygon(js_box, fill_color="#64748b", border_color="#94a3b8", border_width=1.2, alpha=0.35, label="Joint Sleeve (主桁接合部)")
+                    js_box_c = [(-js_y1, -r_out), (-js_y0, -r_out), (-js_y0, r_out), (-js_y1, r_out)]
+                    self.cad_view.add_polygon(js_box_c, fill_color="#64748b", border_color="#94a3b8", border_width=1.2, alpha=0.35, label="Joint Sleeve (主桁接合部)")
+                elif is_left:
+                    js_y0 = joint_len - max(js_s, js_e)
+                    js_y1 = joint_len - min(js_s, js_e)
+                    js_box = [(js_y0, -r_out), (js_y1, -r_out), (js_y1, r_out), (js_y0, r_out)]
+                    self.cad_view.add_polygon(js_box, fill_color="#64748b", border_color="#94a3b8", border_width=1.2, alpha=0.35, label="Joint Sleeve (主桁接合部)")
+                else:
+                    js_y0 = -joint_len + min(js_s, js_e)
+                    js_y1 = -joint_len + max(js_s, js_e)
+                    js_box = [(js_y0, -r_out), (js_y1, -r_out), (js_y1, r_out), (js_y0, r_out)]
+                    self.cad_view.add_polygon(js_box, fill_color="#64748b", border_color="#94a3b8", border_width=1.2, alpha=0.35, label="Joint Sleeve (主桁接合部)")
+
+        # 4. 前桁（Front Spar）
+        d_f = float(p.get('front_spar_dia', 0.0))
+        if d_f > 0:
+            pts_f_upper = [(yg, yc + d_f/2.0) for yg, yc in zip(y_global_list, y_cad_front_list)]
+            pts_f_lower = [(yg, yc - d_f/2.0) for yg, yc in zip(y_global_list, y_cad_front_list)]
+            pts_f_poly = pts_f_upper + pts_f_lower[::-1]
+            self.cad_view.add_polygon(pts_f_poly, fill_color="#10b981", border_color="#10b981", border_width=1.5, alpha=0.18, label="Front Spar (前桁)")
+            self.cad_view.add_polyline(list(zip(y_global_list, y_cad_front_list)), "#10b981", width=1.0, style=Qt.DashLine)
+
+        # 5. 後桁（Rear Spar）& 斜めリアスパ・コネクタ
+        d_r = float(p.get('rear_spar_dia', 0.0))
+        cutoff_active = bool(p.get('rear_spar_cutoff_act', False))
+        y_start_cutoff = float(p.get('rear_spar_cutoff_start', 500.0))
+        y_conn_main = float(p.get('rear_spar_main_conn', 800.0))
+
+        if d_r > 0:
+            if cutoff_active and y_start_cutoff < y_conn_main:
+                y_co_yc = float(np.interp(y_start_cutoff, np.abs(y_positions), y_cad_rear_list))
+
+                if is_center:
+                    # 中央翼: -y_start_cutoff から +y_start_cutoff まで
+                    rs_pts_g = []
+                    rs_pts_yc = []
+                    for y_loc, yg, yc in zip(y_positions, y_global_list, y_cad_rear_list):
+                        if abs(y_loc) <= y_start_cutoff:
+                            rs_pts_g.append(yg)
+                            rs_pts_yc.append(yc)
+
+                    if not rs_pts_g or rs_pts_g[0] > -y_start_cutoff:
+                        rs_pts_g.insert(0, -y_start_cutoff)
+                        rs_pts_yc.insert(0, y_co_yc)
+                    if rs_pts_g[-1] < y_start_cutoff:
+                        rs_pts_g.append(y_start_cutoff)
+                        rs_pts_yc.append(y_co_yc)
+
+                    if len(rs_pts_g) >= 2:
+                        pts_r_upper = [(yg, yc + d_r/2.0) for yg, yc in zip(rs_pts_g, rs_pts_yc)]
+                        pts_r_lower = [(yg, yc - d_r/2.0) for yg, yc in zip(rs_pts_g, rs_pts_yc)]
+                        self.cad_view.add_polygon(pts_r_upper + pts_r_lower[::-1], fill_color="#ef4444", border_color="#ef4444", border_width=1.5, alpha=0.18, label="Rear Spar (後桁)")
+                        self.cad_view.add_polyline(list(zip(rs_pts_g, rs_pts_yc)), "#ef4444", width=1.0, style=Qt.DashLine)
+
+                    # 右側 斜めコネクタ (+y_start_cutoff -> +y_conn_main)
+                    p_co_r = np.array([y_start_cutoff, y_co_yc])
+                    p_conn_r = np.array([y_conn_main, 0.0])
+                    vec_r = p_conn_r - p_co_r
+                    L_r = np.linalg.norm(vec_r)
+                    if L_r > 1e-3:
+                        n_r = np.array([-vec_r[1], vec_r[0]]) / L_r * (d_r / 2.0)
+                        diag_poly_r = [(p_co_r - n_r).tolist(), (p_conn_r - n_r).tolist(), (p_conn_r + n_r).tolist(), (p_co_r + n_r).tolist()]
+                        self.cad_view.add_polygon(diag_poly_r, fill_color="#f97316", border_color="#ea580c", border_width=1.5, alpha=0.28, label="Diag Connector (斜めリアスパコネクタ)")
+                        self.cad_view.add_polyline([p_co_r.tolist(), p_conn_r.tolist()], "#f97316", width=1.0, style=Qt.DashLine)
+
+                    # 左側 斜めコネクタ (-y_start_cutoff -> -y_conn_main)
+                    p_co_l = np.array([-y_start_cutoff, y_co_yc])
+                    p_conn_l = np.array([-y_conn_main, 0.0])
+                    vec_l = p_conn_l - p_co_l
+                    L_l = np.linalg.norm(vec_l)
+                    if L_l > 1e-3:
+                        n_l = np.array([-vec_l[1], vec_l[0]]) / L_l * (d_r / 2.0)
+                        diag_poly_l = [(p_co_l - n_l).tolist(), (p_conn_l - n_l).tolist(), (p_conn_l + n_l).tolist(), (p_co_l + n_l).tolist()]
+                        self.cad_view.add_polygon(diag_poly_l, fill_color="#f97316", border_color="#ea580c", border_width=1.5, alpha=0.28, label="Diag Connector (斜めリアスパコネクタ)")
+                        self.cad_view.add_polyline([p_co_l.tolist(), p_conn_l.tolist()], "#f97316", width=1.0, style=Qt.DashLine)
+                else:
+                    # 右翼または左翼
+                    rs_pts_g = []
+                    rs_pts_yc = []
+                    for y_loc, yg, yc in zip(y_positions, y_global_list, y_cad_rear_list):
+                        if abs(y_loc) <= y_start_cutoff:
+                            rs_pts_g.append(yg)
+                            rs_pts_yc.append(yc)
+
+                    y_co_g = to_global(y_start_cutoff)
+                    if not rs_pts_g or abs(rs_pts_g[-1] - y_co_g) > 1e-3:
+                        rs_pts_g.append(y_co_g)
+                        rs_pts_yc.append(y_co_yc)
+
+                    if len(rs_pts_g) >= 2:
+                        pts_r_upper = [(yg, yc + d_r/2.0) for yg, yc in zip(rs_pts_g, rs_pts_yc)]
+                        pts_r_lower = [(yg, yc - d_r/2.0) for yg, yc in zip(rs_pts_g, rs_pts_yc)]
+                        self.cad_view.add_polygon(pts_r_upper + pts_r_lower[::-1], fill_color="#ef4444", border_color="#ef4444", border_width=1.5, alpha=0.18, label="Rear Spar (後桁)")
+                        self.cad_view.add_polyline(list(zip(rs_pts_g, rs_pts_yc)), "#ef4444", width=1.0, style=Qt.DashLine)
+
+                    # 斜めコネクタ (打ち切り端点 -> 主桁接続点)
+                    p_co = np.array([y_co_g, y_co_yc])
+                    p_conn = np.array([to_global(y_conn_main), 0.0])
+                    vec = p_conn - p_co
+                    L = np.linalg.norm(vec)
+                    if L > 1e-3:
+                        n = np.array([-vec[1], vec[0]]) / L * (d_r / 2.0)
+                        diag_poly = [(p_co - n).tolist(), (p_conn - n).tolist(), (p_conn + n).tolist(), (p_co + n).tolist()]
+                        self.cad_view.add_polygon(diag_poly, fill_color="#f97316", border_color="#ea580c", border_width=1.5, alpha=0.28, label="Diag Connector (斜めリアスパコネクタ)")
+                        self.cad_view.add_polyline([p_co.tolist(), p_conn.tolist()], "#f97316", width=1.0, style=Qt.DashLine)
+            else:
+                pts_r_upper = [(yg, yc + d_r/2.0) for yg, yc in zip(y_global_list, y_cad_rear_list)]
+                pts_r_lower = [(yg, yc - d_r/2.0) for yg, yc in zip(y_global_list, y_cad_rear_list)]
+                self.cad_view.add_polygon(pts_r_upper + pts_r_lower[::-1], fill_color="#ef4444", border_color="#ef4444", border_width=1.5, alpha=0.18, label="Rear Spar (後桁)")
+                self.cad_view.add_polyline(list(zip(y_global_list, y_cad_rear_list)), "#ef4444", width=1.0, style=Qt.DashLine)
+
+        # 6. 斜めコネクタ（Diagonal Spars / Connectors 1 & 2）
+        for d_idx, (act_k, ym_k, yr_k) in enumerate([
+            (p.get('diag1_active', False), p.get('diag1_y_main', 0.0), p.get('diag1_y_rear', 0.0)),
+            (p.get('diag2_active', False), p.get('diag2_y_main', 0.0), p.get('diag2_y_rear', 0.0))
+        ], start=1):
+            if not act_k:
+                continue
+            ym = float(ym_k or 0.0)
+            yr = float(yr_k or 0.0)
+            if ym == 0.0 and yr == 0.0:
+                continue
+            if cutoff_active and y_start_cutoff < y_conn_main and yr > y_conn_main:
+                continue
+
+            y_r_pos = float(np.interp(abs(yr), np.abs(y_positions), y_cad_rear_list))
+            p_m = np.array([to_global(ym), 0.0])
+            p_r = np.array([to_global(yr), y_r_pos])
+            vec_d = p_r - p_m
+            L_d = np.linalg.norm(vec_d)
+            if L_d > 1e-3:
+                pipe_w = d_r if d_r > 0 else 13.4
+                n_d = np.array([-vec_d[1], vec_d[0]]) / L_d * (pipe_w / 2.0)
+                diag_box = [(p_m - n_d).tolist(), (p_r - n_d).tolist(), (p_r + n_d).tolist(), (p_m + n_d).tolist()]
+                self.cad_view.add_polygon(diag_box, fill_color="#8b5cf6", border_color="#7c3aed", border_width=1.5, alpha=0.35, label="Diag Spar (斜めコネクタ)")
+                self.cad_view.add_polyline([p_m.tolist(), p_r.tolist()], "#8b5cf6", width=1.0, style=Qt.DashLine)
+
+                if is_center:
+                    p_m_c = np.array([-p_m[0], p_m[1]])
+                    p_r_c = np.array([-p_r[0], p_r[1]])
+                    vec_dc = p_r_c - p_m_c
+                    n_dc = np.array([-vec_dc[1], vec_dc[0]]) / L_d * (pipe_w / 2.0)
+                    diag_box_c = [(p_m_c - n_dc).tolist(), (p_r_c - n_dc).tolist(), (p_r_c + n_dc).tolist(), (p_m_c + n_dc).tolist()]
+                    self.cad_view.add_polygon(diag_box_c, fill_color="#8b5cf6", border_color="#7c3aed", border_width=1.5, alpha=0.35, label="Diag Spar (斜めコネクタ)")
+                    self.cad_view.add_polyline([p_m_c.tolist(), p_r_c.tolist()], "#8b5cf6", width=1.0, style=Qt.DashLine)
+
+        # 7. コネクタ（Connectors 1〜4: 主桁〜リアスパ）
+        connectors_list = p.get('connectors', [])
+        if not connectors_list:
+            for idx in range(1, 5):
+                y_val = p.get(f'conn{idx}_y', None)
+                if y_val is not None:
+                    try:
+                        y_f = float(y_val)
+                        if y_f > 0:
+                            t_val = str(p.get(f'conn{idx}_type', 'V-Shape'))
+                            connectors_list.append((y_f, t_val))
+                    except (ValueError, TypeError):
+                        pass
+
+        r_conn = (d_r if d_r > 0 else 13.4) / 2.0
+
+        for y_c, conn_type in connectors_list:
+            if y_c is None:
+                continue
+            try:
+                y_c_val = float(y_c)
+            except (ValueError, TypeError):
+                continue
+            if y_c_val <= 0 or y_c_val > wing_span:
+                continue
+            if cutoff_active and y_start_cutoff < y_conn_main and y_c_val > y_conn_main:
+                continue
+
+            conn_type_str = str(conn_type or 'V-Shape')
+            if conn_type_str.startswith("V-Shape"):
+                # V-Shape: 2本のパイプ (y_c - r_conn, y_c + r_conn)
+                sub_ys = [y_c_val - r_conn, y_c_val + r_conn]
+            else:
+                # Y-Shape / 単一パイプ
+                sub_ys = [y_c_val]
+
+            for sub_y in sub_ys:
+                sub_yg = to_global(sub_y)
+                sub_x_rear = float(np.interp(abs(sub_y), np.abs(y_positions), y_cad_rear_list))
+                # 主桁(X=0)からリアスパ(X=sub_x_rear)への矩形
+                p_cbox = [
+                    (sub_yg - r_conn, sub_x_rear),
+                    (sub_yg + r_conn, sub_x_rear),
+                    (sub_yg + r_conn, 0.0),
+                    (sub_yg - r_conn, 0.0)
+                ]
+                self.cad_view.add_polygon(p_cbox, fill_color="#06b6d4", border_color="#0891b2", border_width=1.2, alpha=0.35, label="Connector (コネクタ)")
+                self.cad_view.add_polyline([(sub_yg, sub_x_rear), (sub_yg, 0.0)], "#0891b2", width=1.0, style=Qt.DashLine)
+
+                if is_center:
+                    p_cbox_c = [
+                        (-sub_yg - r_conn, sub_x_rear),
+                        (-sub_yg + r_conn, sub_x_rear),
+                        (-sub_yg + r_conn, 0.0),
+                        (-sub_yg - r_conn, 0.0)
+                    ]
+                    self.cad_view.add_polygon(p_cbox_c, fill_color="#06b6d4", border_color="#0891b2", border_width=1.2, alpha=0.35, label="Connector (コネクタ)")
+                    self.cad_view.add_polyline([(-sub_yg, sub_x_rear), (-sub_yg, 0.0)], "#0891b2", width=1.0, style=Qt.DashLine)
+
+        # 8. Xブレース（X-Brace wires）
+        xb_zones = p.get('xb_zones', [])
+        for y_s, y_e, offset in xb_zones:
+            if y_s is None or y_e is None:
+                continue
+            try:
+                y_s_val = float(y_s)
+                y_e_val = float(y_e)
+            except (ValueError, TypeError):
+                continue
+            if cutoff_active and y_start_cutoff < y_conn_main:
+                if y_s_val > y_conn_main or y_e_val > y_conn_main:
+                    continue
+            y_r_s = float(np.interp(y_s_val, np.abs(y_positions), y_cad_rear_list))
+            y_r_e = float(np.interp(y_e_val, np.abs(y_positions), y_cad_rear_list))
+            y_m_s = y_s_val - offset
+            y_m_e = y_e_val + offset
+
+            p_m1 = [to_global(y_m_s), 0.0]
+            p_c1 = [to_global(y_e_val), y_r_e]
+            p_c2 = [to_global(y_s_val), y_r_s]
+            p_m2 = [to_global(y_m_e), 0.0]
+
+            self.cad_view.add_polyline([p_m1, p_c1], "#fbbf24", width=1.5, label="X-Brace (Xブレース)")
+            self.cad_view.add_polyline([p_c2, p_m2], "#fbbf24", width=1.5, label="X-Brace (Xブレース)")
+
+            if is_center:
+                self.cad_view.add_polyline([[-p_m1[0], p_m1[1]], [-p_c1[0], p_c1[1]]], "#fbbf24", width=1.5, label="X-Brace (Xブレース)")
+                self.cad_view.add_polyline([[-p_c2[0], p_c2[1]], [-p_m2[0], p_m2[1]]], "#fbbf24", width=1.5, label="X-Brace (Xブレース)")
+
+        # 7. 翼外形線（Envelope lines）
+        self.cad_view.add_polyline(list(zip(y_global_list, y_cad_le_list)), "#38bdf8", width=2.0, label="Leading Edge (前縁)")
+        if te_cut > 0:
+            self.cad_view.add_polyline(list(zip(y_global_list, y_cad_te_cut_list)), "#06b6d4", width=2.0, label="Cut Trailing Edge (リブ後縁)")
+            self.cad_view.add_polyline(list(zip(y_global_list, y_cad_te_orig_list)), "#94a3b8", width=1.0, style=Qt.DashLine, label="Theoretical TE (設計後縁)")
+        else:
+            self.cad_view.add_polyline(list(zip(y_global_list, y_cad_te_orig_list)), "#38bdf8", width=2.0, label="Trailing Edge (後縁)")
+
+        # Root & Tip border
+        self.cad_view.add_polyline([(y_global_list[0], y_cad_le_list[0]), (y_global_list[0], y_cad_te_cut_list[0])], "#38bdf8", width=1.5)
+        self.cad_view.add_polyline([(y_global_list[-1], y_cad_le_list[-1]), (y_global_list[-1], y_cad_te_cut_list[-1])], "#38bdf8", width=1.5)
+
+        if plank_end > 0:
+            self.cad_view.add_polyline(list(zip(y_global_list, y_cad_plank_list)), "#a855f7", width=1.2, style=Qt.DashLine, label="Plank Line (プランク後端)")
+
+        self.cad_view.set_labels("Span Y (mm)", "Chord X (mm) [▲ LE: 前縁 / ▼ TE: 後縁]")
+        self.cad_view.set_title(f"Wing Planform 2D (平面形) - {wing_type} Wing (Span={wing_span:.1f}mm, Ribs={len(y_positions)})")
+
+        if not getattr(self.cad_view, 'user_zoomed', False):
+            self.cad_view.fit_to_data()
+        else:
+            self.cad_view.update()
 
     def draw_3d_full_wing(self, p=None, force_rebuild=False, fast_mode=False):
         """設計中の翼全体を 3D プレビュー"""
@@ -2628,9 +3460,20 @@ class PySideBatchWindow(QMainWindow):
             else:
                 rib_spacing = self.safe_float(self.rib_interval) or 100.0
 
-            chord_loc, washout_loc, blend_loc = None, 0.0, 0.0
+            chord_loc, local_aoa, blend_loc = None, 0.0, 0.0
+            local_washout = 0.0
+            is_center = p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
             try:
-                chord_loc, _, washout_loc, blend_loc, _, _ = self.engine.get_local_params(p, y_local)
+                chord_loc, _, local_aoa, blend_loc, _, _ = self.engine.get_local_params(p, y_local)
+                if is_center:
+                    half_span = p.get('wing_span', 0.0) / 2.0 if p.get('wing_span', 0.0) > 0 else 1.0
+                    t_ratio = min(max(abs(y_local) / half_span, 0.0), 1.0)
+                else:
+                    t_ratio = y_local / p['wing_span'] if p.get('wing_span', 0.0) > 0 else 0.0
+                w_root = self.safe_float(getattr(self, 'washout_root', 0.0))
+                w_tip = self.safe_float(getattr(self, 'washout_tip', 0.0))
+                w_exp = self.safe_float(getattr(self, 'washout_exp', 1.0), 1.0)
+                local_washout = w_root + (w_tip - w_root) * (t_ratio ** w_exp)
             except Exception:
                 pass
 
@@ -2638,13 +3481,19 @@ class PySideBatchWindow(QMainWindow):
             has_rc_geom = bool(
                 isinstance(rc_tuple, (tuple, list)) and any(len(g) > 0 for g in rc_tuple if g is not None)
             )
+            fea_y_local = abs(y_local)
+            fea_wing_span = (float(p.get('wing_span', 1000.0)) / 2.0) if is_center else float(p.get('wing_span', 1000.0))
+
             rib_context = {
                 'rib_label': rib_label,
                 'idx': idx,
-                'y_local': y_local,
-                'wing_span': float(p.get('wing_span', 1000.0)),
+                'y_local': fea_y_local,
+                'wing_span': fea_wing_span,
                 'chord': float(chord_loc) if chord_loc is not None else None,
-                'washout_deg': float(washout_loc),
+                'aoa': self.safe_float(getattr(self, 'base_aoa', 0.0)),
+                'airspeed': self.safe_float(getattr(self, 'airspeed', 8.0), 8.0),
+                'washout_deg': float(local_washout),
+                'local_aoa': float(local_aoa),
                 'blend_ratio': float(blend_loc),
                 'file1': p.get('file1', ''),
                 'file2': p.get('file2', ''),
@@ -2694,7 +3543,10 @@ class PySideBatchWindow(QMainWindow):
             params = self._get_builder_params()
             exporter = WingDXFExporter(self.engine, params)
             exported_count = exporter.export_all_ribs(dir_path)
-            QMessageBox.information(self, "Success", f"Exported {exported_count} ribs to:\n{dir_path}")
+            if params.get('dxf_all_in_one', False):
+                QMessageBox.information(self, "Success", f"Exported {exported_count} parts into All_in_One.dxf at:\n{dir_path}")
+            else:
+                QMessageBox.information(self, "Success", f"Exported {exported_count} files to:\n{dir_path}")
         except Exception as e:
             QMessageBox.critical(self, "Export Error", str(e))
 
@@ -2753,14 +3605,17 @@ class PySideBatchWindow(QMainWindow):
             all_warnings = []
             selections = params.get('cnc_selections', {})
 
-            # 1. Normal Ribs
+            is_center = params.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+            effective_joint = 0.0 if is_center else params.get('joint_length', 0.0)
+
+            # 1. Normal Ribs (根リブ基準)
             for i, y_local in enumerate(params['y_positions']):
                 key = f"rib___{i}"
                 if selections and not selections.get(key, True):
                     continue
                 res = self.engine.generate_rib_at_y(params, y_local, i, params['rib_thick'])
                 gcode_str, warnings = cam.generate_gcode(res, params)
-                y_global = y_local + params['joint_length']
+                y_global = y_local
                 filename = f"Rib_{i:02d}_Y{y_global:.1f}.gcode"
                 filepath = os.path.join(dir_path, filename)
                 with open(filepath, "w", encoding="utf-8") as f:
@@ -2782,7 +3637,7 @@ class PySideBatchWindow(QMainWindow):
                 te_cut_override = params['te_cut'] if cconf['te'] else 0.0
                 res = self.engine.generate_rib_at_y(params, y_local, idx, params['cr_thick'], is_carbon=True, te_cut_override=te_cut_override)
                 gcode_str, warnings = cam.generate_gcode(res, params)
-                y_global = y_local + params['joint_length']
+                y_global = y_local
                 filename = f"CarbonRib_{cconf['loc'].capitalize()}_{cconf['pos'].capitalize()}_Y{y_global:.1f}.gcode"
                 filepath = os.path.join(dir_path, filename)
                 with open(filepath, "w", encoding="utf-8") as f:
@@ -2794,7 +3649,6 @@ class PySideBatchWindow(QMainWindow):
             # 3. Jigs
             jig_str = params.get('jig_y_positions', '')
             if jig_str:
-                joint = float(params.get('joint_length', 0.0))
                 jigs = [float(v.strip()) for v in str(jig_str).split(',') if v.strip()]
                 for j_idx, jy in enumerate(jigs):
                     key = f"jig_{j_idx}"
@@ -2804,7 +3658,7 @@ class PySideBatchWindow(QMainWindow):
                     if not res_jig or not res_jig.get('jig_pts'):
                         continue
                     gcode_str, warnings = cam.generate_jig_gcode(res_jig['jig_pts'], res_jig['c_m'], params)
-                    y_global = jy + joint
+                    y_global = jy
                     filename = f"Jig_{j_idx:02d}_Y{y_global:.1f}.gcode"
                     filepath = os.path.join(dir_path, filename)
                     with open(filepath, "w", encoding="utf-8") as f:
@@ -2828,8 +3682,8 @@ class PySideBatchWindow(QMainWindow):
                     key = f"te_balsa_{i}"
                     if selections and not selections.get(key, True):
                         continue
-                    is_root = (i == 0)
-                    is_tip = (i == len(params['y_positions']) - 1)
+                    is_root = (abs(y_local) < 1e-3) if is_center else (i == 0)
+                    is_tip = (i == 0 or i == len(params['y_positions']) - 1) if is_center else (i == len(params['y_positions']) - 1)
                     if (is_root and root_cr) or (is_tip and tip_cr):
                         continue
                     res = self.engine.generate_rib_at_y(params, y_local, i, params['rib_thick'])
@@ -2838,7 +3692,7 @@ class PySideBatchWindow(QMainWindow):
                         continue
                     te_balsa_holes = getattr(res, 'te_balsa_holes', None) or []
                     gcode_str, warnings = cam.generate_te_balsa_gcode(te_balsa_pts, te_balsa_holes, params)
-                    y_global = y_local + params['joint_length']
+                    y_global = y_local
                     filename = f"TE_Balsa_{i:02d}_Y{y_global:.1f}.gcode"
                     filepath = os.path.join(dir_path, filename)
                     with open(filepath, "w", encoding="utf-8") as f:
@@ -2870,6 +3724,19 @@ class PySideBatchWindow(QMainWindow):
             QMessageBox.critical(self, "Error", "Please load Airfoil profiles first.")
             return
 
+        is_center = getattr(self, 'wing_type', PyVar('Right')).get() in ('Center', '中央', 'center', 'Center (中央)')
+        y_s = self.y_positions[idx_start]
+        y_e = self.y_positions[idx_end]
+
+        if is_center and ((y_s < -1e-4 and y_e > 1e-4) or (y_s > 1e-4 and y_e < -1e-4)):
+            QMessageBox.warning(
+                self,
+                "切り出しエラー",
+                "中央翼では中心 (Y=0) を跨ぐフォーム切り出しは禁止されています。\n"
+                "左翼側 (Y <= 0) または右翼側 (Y >= 0) の範囲内で開始・終了リブを選択してください。"
+            )
+            return
+
         target = self.foam_target.get()
 
         def get_poly(idx):
@@ -2889,7 +3756,7 @@ class PySideBatchWindow(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Could not extract {target} polygon. Ensure its settings (Thickness/TE Cut) are configured.")
                 return
 
-            if idx_start <= idx_end:
+            if abs(y_s) <= abs(y_e):
                 poly_root, c_m_root, poly_tip, c_m_tip = poly1, c_m1, poly2, c_m2
             else:
                 poly_root, c_m_root, poly_tip, c_m_tip = poly2, c_m2, poly1, c_m1
@@ -2929,9 +3796,14 @@ class PySideBatchWindow(QMainWindow):
             root_f = temp_center if (use_simplify_te and temp_center) else temp_root
             tip_f = temp_center if (use_simplify_te and temp_center) else temp_tip
 
+            if is_center:
+                cam_wing_type = "Left" if (y_s <= 1e-4 and y_e <= 1e-4) else "Right"
+            else:
+                cam_wing_type = self.wing_type.get()
+
             cfg = {
                 'root_file': root_f, 'tip_file': tip_f, 'block_width': calc_width,
-                'wing_type': self.wing_type.get(), 'target_type': target, 'target_thickness': t_thick,
+                'wing_type': cam_wing_type, 'target_type': target, 'target_thickness': t_thick,
                 'cut_kerf': self.safe_float(self.foam_cut_kerf, 1.5),
                 'wire_dist': self.safe_float(self.foam_wire_dist, 1000.0),
                 'offset_x': self.safe_float(self.foam_offset_x, 0.0),
@@ -2939,6 +3811,9 @@ class PySideBatchWindow(QMainWindow):
                 'entry_x': self.safe_float(self.foam_entry_x, 0.0),
                 'entry_y': self.safe_float(self.foam_entry_y, 0.0),
                 'feedrate': self.safe_float(self.foam_feedrate, 100.0),
+                'start_move_cmd': getattr(self, 'foam_start_move_cmd', PyVar('G0')).get(),
+                'start_feedrate': self.safe_float(getattr(self, 'foam_start_feedrate', None), 100.0),
+                's_value': self.safe_float(getattr(self, 'foam_s_val', None), 1000.0),
                 'custom_plank_path': use_custom_plank,
                 'simplify_te': use_simplify_te,
                 'center_file': temp_center,
@@ -2981,7 +3856,8 @@ class PySideBatchWindow(QMainWindow):
             QMessageBox.critical(self, "Error", f"Failed to launch PySide6 Weight Window:\n{e}")
 
     def return_to_launcher(self):
-        self.close()
+        if not self.close():
+            return
         base_dir = os.path.dirname(os.path.dirname(__file__))
         cmd = [sys.executable, os.path.join(base_dir, "main.py")]
         subprocess.Popen(cmd)

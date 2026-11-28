@@ -96,7 +96,8 @@ def _extract_coords_from_rib_result(rib_result: Any, washout_deg: float = 0.0) -
     if abs(washout_deg) > 1e-9:
         c_m = getattr(rib_result, "c_m", None)
         pivot = np.asarray(c_m[:2], dtype=float) if c_m is not None else pts.mean(axis=0)
-        theta = np.radians(-washout_deg)
+        # Rib was rotated by -washout_deg in engine.py; undo with +washout_deg
+        theta = np.radians(washout_deg)
         r_mat = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
         pts = (pts - pivot).dot(r_mat.T) + pivot
 

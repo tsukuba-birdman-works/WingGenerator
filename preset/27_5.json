@@ -1,30 +1,31 @@
 {
     "Project Settings": {
         "Paths": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_center_XGAG_1.23 _11.61_48.5.dat",
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_1st-tip_XGAG_1.183 _11.3.dat",
+            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/34_v1.dat",
+            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/45_v1.dat",
             "export_dir": ""
         }
     },
     "翼全体": {
         "レイアウト": {
-            "wing_name": "right1",
-            "wing_span": "3400",
-            "joint_length": "300",
-            "rib_interval": "262",
+            "wing_name": "27_5",
+            "wing_span": "2200",
+            "joint_length": "0.0",
+            "rib_interval": "200",
             "wing_type": "Right",
-            "base_aoa": "0.0"
+            "base_aoa": "3.4",
+            "airspeed": "8.0"
         },
         "翼根": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_center_XGAG_1.23 _11.61_48.5.dat",
-            "chord_root": "1050",
-            "spar_pos_root": "41.5",
+            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/34_v1.dat",
+            "chord_root": "770",
+            "spar_pos_root": "39.87",
             "washout_root": "0.0"
         },
         "翼端": {
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_1st-tip_XGAG_1.183 _11.3.dat",
-            "chord_tip": "1030",
-            "spar_pos_tip": "40.5",
+            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/45_v1.dat",
+            "chord_tip": "600",
+            "spar_pos_tip": "38.59",
             "washout_tip": "0.0"
         },
         "前縁補完": {
@@ -35,23 +36,30 @@
     },
     "桁": {
         "主桁": {
-            "spar_hole_dia": "107",
-            "spar_hole_dv": "107",
-            "main_spar_inner_dia": "106"
+            "spar_hole_dia_root": "62.276",
+            "spar_hole_dia_tip": "61.138",
+            "spar_hole_dv_root": "62.276",
+            "spar_hole_dv_tip": "61.138",
+            "spar_hole_dia": "113.386",
+            "spar_hole_dv": "0.0",
+            "main_spar_inner_dia": "110"
         },
         "フロントスパ": {
             "front_spar_dia": "10.0",
             "front_spar_inner_dia": "8.0",
-            "front_spar_dx": "-330",
-            "front_spar_dy": "-30"
+            "front_spar_dx": "-350",
+            "front_spar_dy": "-40"
         },
         "リアスパ": {
             "rear_spar_dia": "13.4",
             "rear_spar_inner_dia": "10.0",
-            "rear_spar_dx_root": "400",
-            "rear_spar_dy_root": "-28",
-            "rear_spar_dx_tip": "400",
-            "rear_spar_dy_tip": "-28"
+            "rear_spar_dx_root": "370",
+            "rear_spar_dy_root": "-20",
+            "rear_spar_dx_tip": "370",
+            "rear_spar_dy_tip": "-20",
+            "rear_spar_cutoff_act": false,
+            "rear_spar_cutoff_start": "500.0",
+            "rear_spar_main_conn": "800.0"
         },
         "ボルト穴": {
             "root_bolt1_dia": "6.0",
@@ -80,7 +88,14 @@
         },
         "後縁": {
             "te_cap_thick": "0.2",
-            "te_cut": "40"
+            "te_cut": "40",
+            "te_overlap": "15"
+        },
+        "後縁バルサ": {
+            "te_balsa_act": true,
+            "te_balsa_end": "70",
+            "te_balsa_start": "-76",
+            "te_balsa_thick": "1.0"
         },
         "後縁キャップ": {
             "te_cap_uf_act": true,
@@ -97,13 +112,13 @@
         "Truss & Margins": {
             "base_truss_angle": "60",
             "beam_width": "10",
-            "edge_beam_width": "20",
-            "margin_outer": "10",
-            "margin_outer_edge": "20",
-            "margin_spar": "10",
-            "margin_bolt": "10",
-            "min_hole_dia": "0.0",
-            "truss_front_n": "2",
+            "edge_beam_width": "25",
+            "margin_outer": "20",
+            "margin_outer_edge": "25",
+            "margin_spar": "20",
+            "margin_bolt": "20",
+            "min_hole_dia": "3",
+            "truss_front_n": "0",
             "truss_rear_n": "3",
             "truss_scale_front": "",
             "truss_scale_rear": "",
@@ -111,8 +126,8 @@
             "safe_margin_var": true
         },
         "翼根カーボンリブ": {
-            "cr_root_in_act": true,
-            "cr_root_out_act": true,
+            "cr_root_in_act": false,
+            "cr_root_out_act": false,
             "cr_root_out_te": false
         },
         "翼端カーボンリブ": {
@@ -121,24 +136,27 @@
             "cr_tip_out_te": false
         },
         "カーボンリブ": {
-            "cr_thick": "0.3"
+            "cr_thick": "0.3",
+            "cr_end": "100.0",
+            "cr_start": "0.0"
         },
         "リブキャップ1": {
             "rc1_act": true,
             "rc1_end": "-100",
             "rc1_start": "-10",
             "rc1_thick": "0.2",
-            "rc1_width": "8"
+            "rc1_width": "5.0"
         },
         "リブキャップ2": {
             "rc2_act": true,
             "rc2_end": "100",
             "rc2_start": "65",
             "rc2_thick": "0.2",
-            "rc2_width": "8"
+            "rc2_width": "5.0"
         },
         "リブ": {
-            "rib_thick": "10"
+            "rib_thick": "7",
+            "rib_extrude_align": "中心に合わせる"
         }
     },
     "Xブレース・コネクタ": {
@@ -146,50 +164,50 @@
             "xbrace_dia": "30",
             "xbrace_wire_dia": "1",
             "xbrace_offset": "0.0",
-            "xb_start_a": "429.5",
-            "xb_start_b": "1476.0",
-            "xb_start_c": "2524.0",
-            "xb_end_a": "1476.0",
-            "xb_end_b": "2524.0",
-            "xb_end_c": "3570.5"
+            "xb_start_a": "-1570.5",
+            "xb_start_b": "",
+            "xb_start_c": "524.0",
+            "xb_end_a": "-524.0",
+            "xb_end_b": "",
+            "xb_end_c": "1570.5"
         },
         "接合部1": {
-            "js1_act": true,
+            "js1_act": false,
             "js1_type": "Foam+Cap",
-            "js1_start": "10",
-            "js1_end": "130",
-            "js1_out_dia": "110",
-            "js1_t1": "0",
+            "js1_start": "0.0",
+            "js1_end": "0.0",
+            "js1_out_dia": "20.0",
+            "js1_t1": "2.0",
             "js1_t2": "0.5"
         },
         "接合部2": {
-            "js2_act": true,
+            "js2_act": false,
             "js2_type": "Foam+Cap",
-            "js2_start": "170",
-            "js2_end": "290",
-            "js2_out_dia": "110",
-            "js2_t1": "0",
+            "js2_start": "0.0",
+            "js2_end": "0.0",
+            "js2_out_dia": "20.0",
+            "js2_t1": "2.0",
             "js2_t2": "0.5"
         },
         "斜めコネクタ1": {
-            "diag1_active": false,
-            "diag1_y_main": "0.0",
-            "diag1_y_rear": "0.0"
+            "diag1_active": true,
+            "diag1_y_main": "524",
+            "diag1_y_rear": "60.5"
         },
         "斜めコネクタ2": {
-            "diag2_active": false,
-            "diag2_y_main": "0.0",
-            "diag2_y_rear": "0.0"
+            "diag2_active": true,
+            "diag2_y_main": "-524",
+            "diag2_y_rear": "-60.5"
         },
         "コネクタ": {
             "conn1_type": "Y-Shape",
-            "conn1_y": "429.5",
-            "conn2_type": "V-Shape (In-up)",
-            "conn2_y": "1476",
-            "conn3_type": "V-Shape (In-up)",
-            "conn3_y": "2524",
+            "conn1_y": "-1570.5",
+            "conn2_type": "V-Shape",
+            "conn2_y": "-524",
+            "conn3_type": "V-Shape",
+            "conn3_y": "524",
             "conn4_type": "Y-Shape",
-            "conn4_y": "3570.5"
+            "conn4_y": "1570.5"
         }
     },
     "Foam": {
@@ -201,7 +219,11 @@
             "foam_entry_x": "0.0",
             "foam_entry_y": "0.0",
             "foam_feedrate": "100.0",
-            "foam_target": "Plank"
+            "foam_start_move_cmd": "G0",
+            "foam_start_feedrate": "100.0",
+            "foam_target": "Plank",
+            "foam_custom_plank_path": true,
+            "foam_simplify_te": true
         }
     },
     "Export3D": {
@@ -218,6 +240,7 @@
             "export_ribs": true,
             "export_stringers": true,
             "export_te": true,
+            "export_te_balsa": true,
             "export_te_caps": true,
             "export_xbrace_wires": true,
             "export_joint_sleeves": true
@@ -238,6 +261,7 @@
             "mat_ribs": "Styrofoam (Blue)",
             "mat_stringers": "Wood (Brown)",
             "mat_te": "Styrofoam (Blue)",
+            "mat_te_balsa": "Wood (Brown)",
             "mat_te_caps": "Carbon (Gloss)",
             "mat_xbrace_wires": "Kevlar (Yellow)"
         }
@@ -245,6 +269,8 @@
     "ジグ": {
         "ジグ設定": {
             "jig_y_positions": "50, 200, 400",
+            "jig_thickness": "9",
+            "jig_extrude_align": "中心に合わせる",
             "jig_base_height": "100.0",
             "jig_base_thickness": "25.0",
             "jig_wall_thickness": "10.0",
@@ -262,39 +288,46 @@
             "dxf_layer_truss": true,
             "dxf_layer_plank": true,
             "dxf_layer_te_part": true,
+            "dxf_layer_te_balsa": true,
             "dxf_layer_jig_outline": true
         },
         "Options": {
-            "dxf_all_in_one": false
+            "dxf_all_in_one": false,
+            "dxf_output_target": "リブのみ"
         }
     },
     "Extras": {
         "Custom Features": {
             "str_A_active": true,
-            "str_A_pos": "-10.0",
-            "str_A_w": "5.0",
-            "str_A_d": "4.0",
+            "str_A_plank_int": false,
+            "str_A_pos": "-10",
+            "str_A_w": "3",
+            "str_A_d": "5",
             "str_A_use_dxf": false,
             "str_A_dxf": "",
             "str_B_active": true,
-            "str_B_pos": "10.0",
-            "str_B_w": "5.0",
-            "str_B_d": "4.0",
+            "str_B_plank_int": false,
+            "str_B_pos": "10",
+            "str_B_w": "3",
+            "str_B_d": "5",
             "str_B_use_dxf": false,
             "str_B_dxf": "",
             "str_C_active": true,
-            "str_C_pos": "30",
-            "str_C_w": "5.0",
-            "str_C_d": "4.0",
+            "str_C_plank_int": false,
+            "str_C_pos": "65",
+            "str_C_w": "3",
+            "str_C_d": "5",
             "str_C_use_dxf": false,
             "str_C_dxf": "",
-            "str_D_active": true,
-            "str_D_pos": "65",
+            "str_D_active": false,
+            "str_D_plank_int": false,
+            "str_D_pos": "",
             "str_D_w": "5.0",
             "str_D_d": "4.0",
             "str_D_use_dxf": false,
             "str_D_dxf": "",
             "str_E_active": false,
+            "str_E_plank_int": false,
             "str_E_pos": "",
             "str_E_w": "5.0",
             "str_E_d": "4.0",

@@ -6,6 +6,7 @@ PySide6 (Qt6) による CalculiX FEA 解析ウィンドウ
 
 import os
 import sys
+import json
 import atexit
 import shutil
 import tempfile
@@ -135,7 +136,7 @@ class AnalysisWorker(QObject):
             stringer_params = {
                 'enabled': self.params['str_enabled'],
                 'span_L': self.params['str_L'],
-                'rib_pos_a': self.params['str_a'],
+                'rib_pos_a': abs(self.params['str_a']),
                 'E': self.params['str_E']
             }
             stringer_pts_list = getattr(self.rib_result, 'stringer_pts_list', [])
@@ -270,10 +271,10 @@ class PySideFEAWindow(QDialog):
         if 'ethylene' in key or 'エスレン' in key:
             return 20.0
         if 'carbon' in key or 'カーボン' in key:
-            return 120000.0 if role == 'stringer' else 70000.0
+            return 120000.0 if role == 'stringer' else 100000.0
         if 'kevlar' in key or 'ケブラー' in key:
             return 60000.0 if role == 'stringer' else 30000.0
-        if 'wood' in key or 'balsa' in key or '木' in key:
+        if 'wood' in key or 'balsa' in key or '木' in key or 'hinoki' in key or 'ひのき' in key:
             return 10000.0 if role == 'stringer' else 3000.0
         return default_val
 
@@ -286,8 +287,10 @@ class PySideFEAWindow(QDialog):
         mat_plank = ctx.get('mat_plank') or p.get('mat_plank', 'Styrofoam (Blue)')
         mat_str = ctx.get('mat_stringer') or p.get('mat_stringers', 'Wood (Brown)')
 
+        is_center = p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
         rib_thick = float(ctx.get('rib_thick', p.get('rib_thick', 5.0)))
-        wing_span = float(ctx.get('wing_span', p.get('wing_span', 1000.0)))
+        raw_span = float(ctx.get('wing_span', p.get('wing_span', 1000.0)))
+        wing_span = (raw_span / 2.0) if (is_center and 'wing_span' not in ctx) else raw_span
         y_local = ctx.get('y_local')
         if y_local is None:
             y_pos = p.get('y_positions', [])
@@ -295,6 +298,7 @@ class PySideFEAWindow(QDialog):
             y_local = float(y_pos[idx]) if (y_pos and 0 <= idx < len(y_pos)) else wing_span * 0.5
         else:
             y_local = float(y_local)
+        y_local = abs(y_local)
 
         rib_spacing = ctx.get('rib_spacing')
         if rib_spacing is None:
@@ -332,6 +336,18 @@ class PySideFEAWindow(QDialog):
             else:
                 chord_val = 1000.0
 
+        aoa_val = float(ctx.get('aoa', p.get('base_aoa', 3.0)))
+        airspeed_val = float(ctx.get('airspeed', p.get('airspeed', 8.0)))
+        washout_val = float(ctx.get('washout_deg', 0.0))
+
+        mat_rib_lower = str(mat_rib).lower()
+        if 'carbon' in mat_rib_lower or 'カーボン' in mat_rib_lower:
+            allow_stress_val = 400.0
+        elif 'wood' in mat_rib_lower or 'balsa' in mat_rib_lower or '木' in mat_rib_lower:
+            allow_stress_val = 15.0
+        else:
+            allow_stress_val = 0.3  # スタイロフォーム (XPS) 標準許容応力
+
         return {
             'rib_label': ctx.get('rib_label', 'Rib'),
             'mat_rib': mat_rib,
@@ -339,9 +355,12 @@ class PySideFEAWindow(QDialog):
             'mat_str': mat_str,
             'mat_rc': mat_rc,
             'E': self._estimate_youngs_modulus(mat_rib, 'rib', 15.0),
+            'allow_stress': allow_stress_val,
             'thick': rib_thick,
             'chord': float(chord_val),
-            'washout_deg': float(ctx.get('washout_deg', 0.0)),
+            'aoa': aoa_val,
+            'airspeed': airspeed_val,
+            'washout_deg': washout_val,
             'blend_ratio': float(ctx.get('blend_ratio', 0.0)),
             'file1': ctx.get('file1') or p.get('file1', ''),
             'file2': ctx.get('file2') or p.get('file2', ''),
@@ -350,11 +369,11 @@ class PySideFEAWindow(QDialog):
             'str_a': y_local,
             'str_E': self._estimate_youngs_modulus(mat_str, 'stringer', 10000.0),
             'plank_enabled': bool(ctx.get('plank_active', has_plk)),
-            'plank_E': self._estimate_youngs_modulus(mat_plank, 'plank', 3000.0),
+            'plank_E': self._estimate_youngs_modulus(mat_plank, 'plank', 15.0),
             'plank_width': rib_spacing,
             'has_rc': has_rc,
             'rc_enabled': bool(ctx.get('rc_active', has_rc) and has_rc),
-            'rc_E': self._estimate_youngs_modulus(mat_rc, 'rib_cap', 70000.0),
+            'rc_E': self._estimate_youngs_modulus(mat_rc, 'rib_cap', 100000.0),
             'rc_thick': rc_thick,
             'rc_width': rc_width,
         }
@@ -375,7 +394,7 @@ class PySideFEAWindow(QDialog):
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
 
-        # Inherited Context Summary
+        # Inherited Context Summary & Presets
         ctx_text = (
             f"Target: {defaults['rib_label']}  |  "
             f"Rib Mat: {defaults['mat_rib']} (t={defaults['thick']:g}mm)  |  "
@@ -386,7 +405,26 @@ class PySideFEAWindow(QDialog):
             ctx_text += "  [Note: End rib (a=0 or L) skips beam spring]"
         lbl_ctx = QLabel(ctx_text)
         set_widget_role(lbl_ctx, "muted")
-        grid.addWidget(lbl_ctx, 0, 0, 1, 5)
+
+        h_top = QWidget()
+        lay_top = QHBoxLayout(h_top)
+        lay_top.setContentsMargins(0, 0, 0, 0)
+        lay_top.setSpacing(8)
+        lay_top.addWidget(lbl_ctx, stretch=1)
+
+        btn_load_preset = QPushButton("プリセット読込")
+        btn_load_preset.setProperty("compact", "true")
+        btn_load_preset.setToolTip("FEA物性値・空力設定プリセット (*.json) を読み込み")
+        btn_load_preset.clicked.connect(self.load_preset)
+        lay_top.addWidget(btn_load_preset)
+
+        btn_save_preset = QPushButton("プリセット保存")
+        btn_save_preset.setProperty("compact", "true")
+        btn_save_preset.setToolTip("現在のFEA物性値・空力設定をプリセット (*.json) として保存")
+        btn_save_preset.clicked.connect(self.save_preset)
+        lay_top.addWidget(btn_save_preset)
+
+        grid.addWidget(h_top, 0, 0, 1, 5)
 
         # Load Source Mode Switcher
         grid.addWidget(QLabel("Load Source:"), 1, 0, Qt.AlignRight)
@@ -408,7 +446,7 @@ class PySideFEAWindow(QDialog):
         foil_txt = f"Airfoil: {f1_name}"
         if f2_name and defaults['file2'] != defaults['file1'] and defaults['blend_ratio'] > 0.0:
             foil_txt += f" + {f2_name} ({defaults['blend_ratio']:.0%})"
-        foil_txt += f"  |  c={defaults['chord']:.1f}mm, washout={defaults['washout_deg']:g}deg"
+        foil_txt += f"  |  c={defaults['chord']:.1f}mm, Base AoA={defaults['aoa']:.2f}deg, washout={defaults['washout_deg']:g}deg"
         lbl_foil_ref = QLabel(foil_txt)
         set_widget_role(lbl_foil_ref, "muted")
         lay_mode.addWidget(lbl_foil_ref)
@@ -438,12 +476,12 @@ class PySideFEAWindow(QDialog):
         row_a1.setContentsMargins(0, 0, 0, 0)
         row_a1.setSpacing(6)
         row_a1.addWidget(QLabel("Airspeed V (m/s):"))
-        self.txt_aero_v = QLineEdit("8.0")
+        self.txt_aero_v = QLineEdit(f"{defaults['airspeed']:.1f}" if isinstance(defaults.get('airspeed'), (int, float)) else "8.0")
         self.txt_aero_v.setFixedWidth(58)
         row_a1.addWidget(self.txt_aero_v)
 
         row_a1.addWidget(QLabel("AoA (deg):"))
-        self.txt_aero_aoa = QLineEdit("3.0")
+        self.txt_aero_aoa = QLineEdit(f"{defaults['aoa']:.2f}" if isinstance(defaults.get('aoa'), (int, float)) else "3.0")
         self.txt_aero_aoa.setFixedWidth(54)
         row_a1.addWidget(self.txt_aero_aoa)
 
@@ -475,8 +513,9 @@ class PySideFEAWindow(QDialog):
         row_a2.addWidget(self.chk_aero_spacing)
 
         self.chk_aero_washout = QCheckBox("Subtract Washout")
-        self.chk_aero_washout.setChecked(False)
-        self.chk_aero_washout.setToolTip("翼根/翼端ねじり下げ角（正=前縁下がり）を局所実効迎角から差し引く (AoA_eff = AoA - washout)")
+        has_washout = abs(defaults.get('washout_deg', 0.0)) > 1e-4
+        self.chk_aero_washout.setChecked(has_washout)
+        self.chk_aero_washout.setToolTip(f"翼根/翼端ねじり下げ角（正=前縁下がり）を局所実効迎角から差し引く (AoA_eff = AoA - washout: 現在 {defaults.get('washout_deg', 0.0):.2f}°)")
         row_a2.addWidget(self.chk_aero_washout)
 
         btn_aero_prev = QPushButton("Preview Cp")
@@ -512,7 +551,8 @@ class PySideFEAWindow(QDialog):
         grid.addWidget(self.txt_thick, 5, 1)
 
         grid.addWidget(QLabel("Allowable Stress (MPa):"), 5, 2, Qt.AlignRight)
-        self.txt_allow_stress = QLineEdit("10.0")
+        self.txt_allow_stress = QLineEdit(f"{defaults.get('allow_stress', 0.3):g}")
+        self.txt_allow_stress.setToolTip("リブの許容応力 (MPa) [スタイロフォーム標準: 0.2〜0.3 MPa]")
         grid.addWidget(self.txt_allow_stress, 5, 3)
 
         # Stringers Checkbox & inputs
@@ -816,7 +856,7 @@ class PySideFEAWindow(QDialog):
                 'allow_stress': self._parse_float_strict(self.txt_allow_stress, "Allowable Stress", 1e-6),
                 'str_enabled': self.chk_str.isChecked(),
                 'str_L': self._parse_float_strict(self.txt_str_L, "Span L", 1e-6) if self.chk_str.isChecked() else self._safe_float(self.txt_str_L, 1000.0),
-                'str_a': self._parse_float_strict(self.txt_str_a, "Pos a", 0.0) if self.chk_str.isChecked() else self._safe_float(self.txt_str_a, 500.0),
+                'str_a': abs(self._parse_float_strict(self.txt_str_a, "Pos a")) if self.chk_str.isChecked() else abs(self._safe_float(self.txt_str_a, 500.0)),
                 'str_E': self._parse_float_strict(self.txt_str_E, "Stringer E", 0.0) if self.chk_str.isChecked() else self._safe_float(self.txt_str_E, 10000.0),
                 'plank_enabled': self.chk_plank.isChecked(),
                 'plank_E': self._parse_float_strict(self.txt_plank_E, "Plank E", 1e-6) if self.chk_plank.isChecked() else self._safe_float(self.txt_plank_E, 3000.0),
@@ -862,9 +902,127 @@ class PySideFEAWindow(QDialog):
         )
         self.lbl_status.setText("Analysis Complete.")
 
+    def get_preset_data(self) -> dict:
+        """機体諸元に関係ないFEA解析・物性値・空力条件パラメータを辞書形式で取得"""
+        return {
+            'E': self._safe_float(self.txt_e, 15.0),
+            'nu': self._safe_float(self.txt_nu, 0.3),
+            'allow_stress': self._safe_float(self.txt_allow_stress, 0.3),
+            'str_enabled': self.chk_str.isChecked(),
+            'str_E': self._safe_float(self.txt_str_E, 10000.0),
+            'plank_enabled': self.chk_plank.isChecked(),
+            'plank_E': self._safe_float(self.txt_plank_E, 15.0),
+            'rc_enabled': self.chk_rc.isChecked(),
+            'rc_E': self._safe_float(self.txt_rc_E, 100000.0),
+            'load_mode': self.combo_load_mode.currentIndex(),
+            'airspeed': self._safe_float(self.txt_aero_v, 8.0),
+            'aoa': self._safe_float(self.txt_aero_aoa, 3.0),
+            'load_factor': self._safe_float(self.txt_aero_nz, 1.0),
+            'solver': self.combo_aero_solver.currentIndex(),
+            'rho': self._safe_float(self.txt_aero_rho, 1.225),
+            'scale_by_rib_spacing': self.chk_aero_spacing.isChecked(),
+            'subtract_washout': self.chk_aero_washout.isChecked(),
+            'show_rf': self.chk_rf.isChecked(),
+            'disp_scale': self.combo_scale.currentIndex(),
+            'fix_color': self.chk_fix_color.isChecked(),
+        }
+
+    def apply_preset_data(self, data: dict):
+        """プリセット辞書の内容をUIウィジェットに反映（機体形状寸法は保持）"""
+        if not isinstance(data, dict):
+            return
+        if 'E' in data:
+            self.txt_e.setText(f"{float(data['E']):g}")
+        if 'nu' in data:
+            self.txt_nu.setText(f"{float(data['nu']):g}")
+        if 'allow_stress' in data:
+            self.txt_allow_stress.setText(f"{float(data['allow_stress']):g}")
+        if 'str_enabled' in data:
+            self.chk_str.setChecked(bool(data['str_enabled']))
+        if 'str_E' in data:
+            self.txt_str_E.setText(f"{float(data['str_E']):g}")
+        if 'plank_enabled' in data:
+            self.chk_plank.setChecked(bool(data['plank_enabled']))
+        if 'plank_E' in data:
+            self.txt_plank_E.setText(f"{float(data['plank_E']):g}")
+        if 'rc_enabled' in data and self.chk_rc.isEnabled():
+            self.chk_rc.setChecked(bool(data['rc_enabled']))
+        if 'rc_E' in data:
+            self.txt_rc_E.setText(f"{float(data['rc_E']):g}")
+        if 'load_mode' in data:
+            idx = int(data['load_mode'])
+            if 0 <= idx < self.combo_load_mode.count():
+                self.combo_load_mode.setCurrentIndex(idx)
+        if 'airspeed' in data:
+            self.txt_aero_v.setText(f"{float(data['airspeed']):g}")
+        if 'aoa' in data:
+            self.txt_aero_aoa.setText(f"{float(data['aoa']):g}")
+        if 'load_factor' in data:
+            self.txt_aero_nz.setText(f"{float(data['load_factor']):g}")
+        if 'solver' in data:
+            idx = int(data['solver'])
+            if 0 <= idx < self.combo_aero_solver.count():
+                self.combo_aero_solver.setCurrentIndex(idx)
+        if 'rho' in data:
+            self.txt_aero_rho.setText(f"{float(data['rho']):g}")
+        if 'scale_by_rib_spacing' in data:
+            self.chk_aero_spacing.setChecked(bool(data['scale_by_rib_spacing']))
+        if 'subtract_washout' in data:
+            self.chk_aero_washout.setChecked(bool(data['subtract_washout']))
+        if 'show_rf' in data:
+            self.chk_rf.setChecked(bool(data['show_rf']))
+        if 'disp_scale' in data:
+            idx = int(data['disp_scale'])
+            if 0 <= idx < self.combo_scale.count():
+                self.combo_scale.setCurrentIndex(idx)
+        if 'fix_color' in data:
+            self.chk_fix_color.setChecked(bool(data['fix_color']))
+        self._update_aero_hint()
+
+    def save_preset(self):
+        preset_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "preset")
+        os.makedirs(preset_dir, exist_ok=True)
+        default_path = os.path.join(preset_dir, "fea_preset.json")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "FEAプリセットを保存", default_path, "JSON Files (*.json);;All Files (*)"
+        )
+        if not path:
+            return
+        if not path.endswith('.json'):
+            path += '.json'
+        try:
+            data = self.get_preset_data()
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=4, ensure_ascii=False)
+            QMessageBox.information(self, "保存完了", f"FEAプリセットを保存しました:\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "保存エラー", f"保存に失敗しました:\n{e}")
+
+    def load_preset(self, filepath=None):
+        if not filepath:
+            preset_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "preset")
+            path, _ = QFileDialog.getOpenFileName(
+                self, "FEAプリセットを読込", preset_dir, "JSON Files (*.json);;All Files (*)"
+            )
+        else:
+            path = filepath
+        if not path:
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.apply_preset_data(data)
+            if not filepath:
+                QMessageBox.information(self, "読込完了", f"FEAプリセットを読み込みました:\n{path}")
+        except Exception as e:
+            if not filepath:
+                QMessageBox.critical(self, "読込エラー", f"読込に失敗しました:\n{e}")
+            else:
+                raise e
+
     def _replot(self):
         if self.last_disp is not None and self.canvas.has_data:
-            allow_s = self._safe_float(self.txt_allow_stress, 10.0)
+            allow_s = self._safe_float(self.txt_allow_stress, 0.3)
             self.canvas.update_display_options(
                 disp_scale_mode=self.combo_scale.currentText(),
                 fix_color=self.chk_fix_color.isChecked(),
@@ -872,7 +1030,7 @@ class PySideFEAWindow(QDialog):
                 allow_stress=allow_s
             )
 
-    def _plot_results(self, disp, stress, rf, loads=None, allow_stress=10.0, thick=5.0):
+    def _plot_results(self, disp, stress, rf, loads=None, allow_stress=0.3, thick=5.0):
         self.last_disp = disp
         self.last_stress = stress
         self.last_rf = rf

@@ -13,7 +13,8 @@
             "joint_length": "300",
             "rib_interval": "210",
             "wing_type": "Right",
-            "base_aoa": "0.0"
+            "base_aoa": "0.0",
+            "airspeed": "8.0"
         },
         "翼根": {
             "file1_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_2nd-tip_XGAG_1.155 _11.74_46.5.dat",
@@ -147,7 +148,8 @@
             "rc2_width": "6"
         },
         "リブ": {
-            "rib_thick": "7"
+            "rib_thick": "7",
+            "rib_extrude_align": "中心に合わせる"
         }
     },
     "Xブレース・コネクタ": {
@@ -155,11 +157,11 @@
             "xbrace_dia": "30",
             "xbrace_wire_dia": "1",
             "xbrace_offset": "0.0",
-            "xb_start_a": "400.0",
-            "xb_start_b": "1650.0",
+            "xb_start_a": "100.0",
+            "xb_start_b": "1350.0",
             "xb_start_c": "",
-            "xb_end_a": "1650.0",
-            "xb_end_b": "2900.0",
+            "xb_end_a": "1350.0",
+            "xb_end_b": "2600.0",
             "xb_end_c": ""
         },
         "接合部1": {
@@ -192,11 +194,11 @@
         },
         "コネクタ": {
             "conn1_type": "Y-Shape",
-            "conn1_y": "400",
+            "conn1_y": "100.0",
             "conn2_type": "V-Shape (In-up)",
-            "conn2_y": "1650",
+            "conn2_y": "1350.0",
             "conn3_type": "Y-Shape",
-            "conn3_y": "2900",
+            "conn3_y": "2600.0",
             "conn4_type": "V-Shape",
             "conn4_y": ""
         }
@@ -265,7 +267,9 @@
             "jig_te_stopper_height": "10.0",
             "jig_slot_interval": "690",
             "jig_slot_width": "10",
-            "jig_slot_depth": "30"
+            "jig_slot_depth": "30",
+            "jig_thickness": "20.0",
+            "jig_extrude_align": "中心に合わせる"
         }
     },
     "DXF": {

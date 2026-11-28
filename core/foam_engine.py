@@ -8,6 +8,12 @@ try:
 except ImportError:
     ezdxf = None
 
+try:
+    from shapely.geometry import Polygon, LineString
+    SHAPELY_AVAILABLE = True
+except ImportError:
+    SHAPELY_AVAILABLE = False
+
 
 # ==========================================
 # 1. コアロジック層
@@ -99,7 +105,7 @@ class FoamCutterEngine:
         if distances[-1] == 0:
             return np.full((target_count, 2), points[0])
 
-        target_distances = np.linspace(0, distances[-1], target_count)
+        total_dist = distances[-1]
 
         # 鋭角の角を検出して保護する（面取り防止）
         corner_indices = [0]
@@ -114,12 +120,26 @@ class FoamCutterEngine:
                     corner_indices.append(i)
         corner_indices.append(len(points)-1)
 
-        for idx in corner_indices:
-            c_dist = distances[idx]
-            t_idx = np.argmin(np.abs(target_distances - c_dist))
-            if t_idx > 0 and c_dist <= target_distances[t_idx-1]: continue
-            if t_idx < target_count - 1 and c_dist >= target_distances[t_idx+1]: continue
-            target_distances[t_idx] = c_dist
+        c_dists = [distances[idx] for idx in corner_indices]
+
+        # 角の順序を完全に保証し、重なり・反転を防ぐターゲットインデックス計算
+        best_t_indices = [int(np.round(cd / total_dist * (target_count - 1))) for cd in c_dists]
+        for i in range(1, len(best_t_indices)):
+            if best_t_indices[i] <= best_t_indices[i-1]:
+                best_t_indices[i] = best_t_indices[i-1] + 1
+        if best_t_indices[-1] > target_count - 1:
+            best_t_indices[-1] = target_count - 1
+            for i in range(len(best_t_indices)-2, -1, -1):
+                if best_t_indices[i] >= best_t_indices[i+1]:
+                    best_t_indices[i] = best_t_indices[i+1] - 1
+
+        target_distances = np.zeros(target_count)
+        for k in range(len(best_t_indices)-1):
+            i_start = best_t_indices[k]
+            i_end = best_t_indices[k+1]
+            d_start = c_dists[k]
+            d_end = c_dists[k+1]
+            target_distances[i_start:i_end+1] = np.linspace(d_start, d_end, i_end - i_start + 1)
 
         if not smooth:
             x_interp = np.interp(target_distances, distances, points[:, 0])
@@ -133,16 +153,13 @@ class FoamCutterEngine:
             for k in range(len(corner_indices)-1):
                 start_i = corner_indices[k]
                 end_i = corner_indices[k+1]
+                t_start = best_t_indices[k]
+                t_end = best_t_indices[k+1]
                 
-                d_start = distances[start_i]
-                d_end = distances[end_i]
-                
-                t_mask = (target_distances >= d_start) & (target_distances <= d_end)
-                t_segment = target_distances[t_mask]
-                
+                t_segment = target_distances[t_start:t_end+1]
                 if len(t_segment) == 0:
                     continue
-                    
+
                 seg_points = points[start_i:end_i+1]
                 seg_dists = distances[start_i:end_i+1]
                 
@@ -150,23 +167,168 @@ class FoamCutterEngine:
                 seg_dists = seg_dists[unique_idx]
                 seg_points = seg_points[unique_idx]
                 
-                if len(seg_points) < 2:
-                    x_interp[t_mask] = seg_points[0, 0]
-                    y_interp[t_mask] = seg_points[0, 1]
-                elif len(seg_points) < 4:
-                    x_interp[t_mask] = np.interp(t_segment, seg_dists, seg_points[:, 0])
-                    y_interp[t_mask] = np.interp(t_segment, seg_dists, seg_points[:, 1])
+                if len(seg_points) < 4:
+                    x_interp[t_start:t_end+1] = np.interp(t_segment, seg_dists, seg_points[:, 0])
+                    y_interp[t_start:t_end+1] = np.interp(t_segment, seg_dists, seg_points[:, 1])
                 else:
                     try:
                         spline_x = make_interp_spline(seg_dists, seg_points[:, 0], k=3)
                         spline_y = make_interp_spline(seg_dists, seg_points[:, 1], k=3)
-                        x_interp[t_mask] = spline_x(t_segment)
-                        y_interp[t_mask] = spline_y(t_segment)
+                        x_interp[t_start:t_end+1] = spline_x(t_segment)
+                        y_interp[t_start:t_end+1] = spline_y(t_segment)
                     except Exception:
-                        x_interp[t_mask] = np.interp(t_segment, seg_dists, seg_points[:, 0])
-                        y_interp[t_mask] = np.interp(t_segment, seg_dists, seg_points[:, 1])
+                        x_interp[t_start:t_end+1] = np.interp(t_segment, seg_dists, seg_points[:, 0])
+                        y_interp[t_start:t_end+1] = np.interp(t_segment, seg_dists, seg_points[:, 1])
                         
             return np.column_stack((x_interp, y_interp))
+
+    def _resample_pair_synchronized(self, pts1, pts2, target_pitch=0.5, smooth=False):
+        """
+        4軸熱線CNC加工における Left/Right プロファイルの幾何特徴（コーナー、前縁、端点）を
+        完全に同一のサンプルインデックスに同期させてリサンプリングする。
+        これにより、テーパー翼や異形断面の切り出し時に熱線がコーナーを同時に通過し、
+        タワー軌道の跳ね・スパイクやガタガタ、フォーム内の斜めえぐれを完全に根絶する。
+        """
+        if len(pts1) < 2 or len(pts2) < 2:
+            return pts1, pts2
+
+        is_closed_1 = np.linalg.norm(pts1[0] - pts1[-1]) < 1e-3
+        is_closed_2 = np.linalg.norm(pts2[0] - pts2[-1]) < 1e-3
+        is_closed = is_closed_1 and is_closed_2
+
+        def extract_features(pts):
+            feats = [0]
+            # 鋭角コーナーの抽出 (40度以上の曲がり)
+            for i in range(1, len(pts) - 1):
+                v1 = pts[i] - pts[i - 1]
+                v2 = pts[i + 1] - pts[i]
+                n1 = np.linalg.norm(v1)
+                n2 = np.linalg.norm(v2)
+                if n1 > 1e-5 and n2 > 1e-5:
+                    cos_th = np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0)
+                    if np.arccos(cos_th) >= 0.7:  # 約40.1度以上
+                        feats.append(i)
+            # 開パスの場合、前縁（最小X点）を同期基準点として追加
+            if not is_closed:
+                min_x_i = int(np.argmin(pts[:, 0]))
+                if 2 < min_x_i < len(pts) - 3:
+                    if not any(abs(min_x_i - f) <= 2 for f in feats):
+                        feats.append(min_x_i)
+            feats.append(len(pts) - 1)
+            return sorted(list(set(feats)))
+
+        f1 = extract_features(pts1)
+        f2 = extract_features(pts2)
+
+        d1 = np.insert(np.cumsum(np.linalg.norm(np.diff(pts1, axis=0), axis=1)), 0, 0)
+        total_d1 = d1[-1] if d1[-1] > 1e-6 else 1.0
+        s1 = d1 / total_d1
+
+        d2 = np.insert(np.cumsum(np.linalg.norm(np.diff(pts2, axis=0), axis=1)), 0, 0)
+        total_d2 = d2[-1] if d2[-1] > 1e-6 else 1.0
+        s2 = d2 / total_d2
+
+        matched_pairs = [(0, 0), (len(pts1) - 1, len(pts2) - 1)]
+
+        # コーナー数が一致し、相対位置が順序通り対応している場合
+        if len(f1) == len(f2) and all(abs(s1[f1[k]] - s2[f2[k]]) < 0.20 for k in range(len(f1))):
+            for k in range(len(f1)):
+                matched_pairs.append((f1[k], f2[k]))
+        else:
+            # コーナー数が異なる場合、近傍対応付けを行い、未対応コーナーは他方に補間点を生成して同期
+            matched_2 = set()
+            for idx1 in f1:
+                if idx1 in (0, len(pts1) - 1):
+                    continue
+                pos1 = s1[idx1]
+                cands = [idx2 for idx2 in f2 if idx2 not in matched_2 and idx2 not in (0, len(pts2) - 1)]
+                if cands:
+                    best_2 = min(cands, key=lambda idx2: abs(s2[idx2] - pos1))
+                    if abs(s2[best_2] - pos1) < 0.08:
+                        matched_pairs.append((idx1, best_2))
+                        matched_2.add(best_2)
+                        continue
+                # pts2側に対応する弧長位置の点を同期ポイントとして設定
+                idx2_interp = int(np.argmin(np.abs(s2 - pos1)))
+                matched_pairs.append((idx1, idx2_interp))
+
+            for idx2 in f2:
+                if idx2 in matched_2 or idx2 in (0, len(pts2) - 1):
+                    continue
+                pos2 = s2[idx2]
+                idx1_interp = int(np.argmin(np.abs(s1 - pos2)))
+                matched_pairs.append((idx1_interp, idx2))
+
+        pairs = sorted(list(set(matched_pairs)))
+        clean_pairs = [pairs[0]]
+        for p in pairs[1:]:
+            if p[0] > clean_pairs[-1][0] and p[1] > clean_pairs[-1][1]:
+                clean_pairs.append(p)
+        if clean_pairs[-1] != (len(pts1) - 1, len(pts2) - 1):
+            clean_pairs.append((len(pts1) - 1, len(pts2) - 1))
+
+        new_p1, new_p2 = [], []
+        for k in range(len(clean_pairs) - 1):
+            i1_s, i1_e = clean_pairs[k][0], clean_pairs[k + 1][0]
+            i2_s, i2_e = clean_pairs[k][1], clean_pairs[k + 1][1]
+
+            seg1 = pts1[i1_s : i1_e + 1]
+            seg2 = pts2[i2_s : i2_e + 1]
+
+            l1 = np.sum(np.linalg.norm(np.diff(seg1, axis=0), axis=1))
+            l2 = np.sum(np.linalg.norm(np.diff(seg2, axis=0), axis=1))
+            len_seg = max(l1, l2)
+
+            n_pts = max(2, int(np.round(len_seg / target_pitch)) + 1)
+
+            d_seg1 = np.insert(np.cumsum(np.linalg.norm(np.diff(seg1, axis=0), axis=1)), 0, 0)
+            d_seg2 = np.insert(np.cumsum(np.linalg.norm(np.diff(seg2, axis=0), axis=1)), 0, 0)
+
+            t1 = np.linspace(0, d_seg1[-1], n_pts)
+            t2 = np.linspace(0, d_seg2[-1], n_pts)
+
+            # seg1 interpolation
+            if not smooth or len(seg1) < 4:
+                r1 = np.column_stack([np.interp(t1, d_seg1, seg1[:, 0]), np.interp(t1, d_seg1, seg1[:, 1])])
+            else:
+                try:
+                    from scipy.interpolate import make_interp_spline
+                    u_d, u_idx = np.unique(d_seg1, return_index=True)
+                    u_seg = seg1[u_idx]
+                    if len(u_seg) >= 4:
+                        sp_x = make_interp_spline(u_d, u_seg[:, 0], k=3)
+                        sp_y = make_interp_spline(u_d, u_seg[:, 1], k=3)
+                        r1 = np.column_stack([sp_x(t1), sp_y(t1)])
+                    else:
+                        r1 = np.column_stack([np.interp(t1, d_seg1, seg1[:, 0]), np.interp(t1, d_seg1, seg1[:, 1])])
+                except Exception:
+                    r1 = np.column_stack([np.interp(t1, d_seg1, seg1[:, 0]), np.interp(t1, d_seg1, seg1[:, 1])])
+
+            # seg2 interpolation
+            if not smooth or len(seg2) < 4:
+                r2 = np.column_stack([np.interp(t2, d_seg2, seg2[:, 0]), np.interp(t2, d_seg2, seg2[:, 1])])
+            else:
+                try:
+                    from scipy.interpolate import make_interp_spline
+                    u_d, u_idx = np.unique(d_seg2, return_index=True)
+                    u_seg = seg2[u_idx]
+                    if len(u_seg) >= 4:
+                        sp_x = make_interp_spline(u_d, u_seg[:, 0], k=3)
+                        sp_y = make_interp_spline(u_d, u_seg[:, 1], k=3)
+                        r2 = np.column_stack([sp_x(t2), sp_y(t2)])
+                    else:
+                        r2 = np.column_stack([np.interp(t2, d_seg2, seg2[:, 0]), np.interp(t2, d_seg2, seg2[:, 1])])
+                except Exception:
+                    r2 = np.column_stack([np.interp(t2, d_seg2, seg2[:, 0]), np.interp(t2, d_seg2, seg2[:, 1])])
+
+            if k == 0:
+                new_p1.append(r1)
+                new_p2.append(r2)
+            else:
+                new_p1.append(r1[1:])
+                new_p2.append(r2[1:])
+
+        return np.vstack(new_p1), np.vstack(new_p2)
 
     def _shift_path(self, pts, shift_pct):
         if len(pts) <= 1 or shift_pct == 0.0:
@@ -182,20 +344,40 @@ class FoamCutterEngine:
         else:
             return np.roll(pts, -idx, axis=0)
 
-    def _apply_kerf_offset(self, points, kerf):
+    def _apply_kerf_offset(self, points, kerf, target_count=None):
         if kerf == 0 or len(points) < 2:
             return points
         n_pts = len(points)
         is_closed = np.linalg.norm(points[0] - points[-1]) < 1e-3
 
         if is_closed and n_pts >= 4:
-            x = points[:, 0]
-            y = points[:, 1]
-            is_ccw = np.sum(x[:-1] * y[1:] - x[1:] * y[:-1]) > 0
-            # For closed loop exterior cutting, kerf offset must expand outwards into the waste material.
-            # In Cartesian coords:
-            # - For CCW polygon, left normal (+n) points INWARDS. Thus outward expansion requires -n (-kerf).
-            # - For CW polygon, left normal (+n) points OUTWARDS. Thus outward expansion requires +n (+kerf).
+            if SHAPELY_AVAILABLE:
+                try:
+                    poly = Polygon(points)
+                    if not poly.is_valid:
+                        poly = poly.buffer(0)
+                    x = points[:, 0]
+                    y = points[:, 1]
+                    is_ccw = np.sum(x[:-1] * y[1:] - x[1:] * y[:-1]) > 0
+                    offset = abs(kerf / 2.0)
+                    # 閉ループ外形切削：外側（切り落とし材側）へ拡張
+                    buffered = poly.buffer(offset, join_style='mitre', mitre_limit=3.0)
+                    if buffered.is_empty:
+                        buffered = poly.buffer(offset, join_style='round')
+                    if getattr(buffered, 'geom_type', '') == 'MultiPolygon':
+                        buffered = max(buffered.geoms, key=lambda a: a.area)
+                    if getattr(buffered, 'geom_type', '') == 'Polygon' and not buffered.is_empty:
+                        coords = np.array(buffered.exterior.coords)
+                        x_b, y_b = coords[:, 0], coords[:, 1]
+                        b_is_ccw = np.sum(x_b[:-1] * y_b[1:] - x_b[1:] * y_b[:-1]) > 0
+                        if b_is_ccw != is_ccw:
+                            coords = coords[::-1]
+                        if target_count is not None:
+                            return self._resample_points(coords, target_count, smooth=False)
+                        return coords
+                except Exception:
+                    pass
+
             eff_kerf = -kerf if is_ccw else kerf
             offset = eff_kerf / 2.0
 
@@ -223,6 +405,25 @@ class FoamCutterEngine:
             offset_core = p1 + n * offset
             return np.vstack([offset_core, [offset_core[0]]])
         else:
+            if SHAPELY_AVAILABLE:
+                try:
+                    line = LineString(points)
+                    offset = kerf / 2.0
+                    off_geom = line.offset_curve(offset, join_style='mitre', mitre_limit=3.0)
+                    if off_geom.is_empty:
+                        off_geom = line.offset_curve(offset, join_style='round')
+                    if getattr(off_geom, 'geom_type', '') == 'MultiLineString':
+                        off_geom = max(off_geom.geoms, key=lambda g: g.length)
+                    off_pts = np.array(off_geom.coords)
+                    if len(off_pts) >= 2:
+                        if np.linalg.norm(points[0] - off_pts[0]) > np.linalg.norm(points[0] - off_pts[-1]):
+                            off_pts = off_pts[::-1]
+                        if target_count is not None:
+                            return self._resample_points(off_pts, target_count, smooth=False)
+                        return off_pts
+                except Exception:
+                    pass
+
             offset = kerf / 2.0
             p0 = np.vstack([points[0:1], points[:-1]])
             p1 = points
@@ -387,22 +588,14 @@ class FoamCutterEngine:
                 out1, in1 = split1
                 out2, in2 = split2
 
-                len_in = max(self._get_path_length(in1), self._get_path_length(in2))
-                max_in = max(len(in1), len(in2), int(len_in / 0.5))
+                # Apply robust kerf offset to clean surfaces FIRST before resampling
+                in1_kerf_raw = self._apply_kerf_offset(in1, kerf)
+                in2_kerf_raw = self._apply_kerf_offset(in2, kerf)
+                out1_kerf_raw = self._apply_kerf_offset(out1, -kerf)
+                out2_kerf_raw = self._apply_kerf_offset(out2, -kerf)
 
-                len_out = max(self._get_path_length(out1), self._get_path_length(out2))
-                max_out = max(len(out1), len(out2), int(len_out / 0.5))
-
-                in1_res = self._resample_points(in1, max_in, smooth=smooth_curves)
-                in2_res = self._resample_points(in2, max_in, smooth=smooth_curves)
-                out1_res = self._resample_points(out1, max_out, smooth=smooth_curves)
-                out2_res = self._resample_points(out2, max_out, smooth=smooth_curves)
-
-                # Kerf offset: inner path towards cavity (+kerf), outer path towards air (-kerf)
-                in1_kerf = self._apply_kerf_offset(in1_res, kerf)
-                in2_kerf = self._apply_kerf_offset(in2_res, kerf)
-                out1_kerf = self._apply_kerf_offset(out1_res, -kerf)
-                out2_kerf = self._apply_kerf_offset(out2_res, -kerf)
+                in1_kerf, in2_kerf = self._resample_pair_synchronized(in1_kerf_raw, in2_kerf_raw, target_pitch=0.5, smooth=smooth_curves)
+                out1_kerf, out2_kerf = self._resample_pair_synchronized(out1_kerf_raw, out2_kerf_raw, target_pitch=0.5, smooth=smooth_curves)
 
                 ext_d = max(kerf, 2.0)
                 in1_ext = self._extend_open_path(in1_kerf, ext_dist=ext_d)
@@ -410,9 +603,19 @@ class FoamCutterEngine:
                 out1_ext = self._extend_open_path(out1_kerf, ext_dist=ext_d)
                 out2_ext = self._extend_open_path(out2_kerf, ext_dist=ext_d)
 
-                # Sequence: inner (upper->LE->lower) -> step across open TE gap (2.9mm) -> outer (lower->LE->upper)
-                pts1 = np.vstack([in1_ext, out1_ext[::-1]])
-                pts2 = np.vstack([in2_ext, out2_ext[::-1]])
+                # Sequence: inner (upper->LE->lower) -> return to inner start (upper) -> step to outer start (upper) -> outer (upper->LE->lower) -> close lower edge -> overshoot 5mm
+                diff_close1 = in1_ext[-1] - out1_ext[-1]
+                norm_close1 = np.linalg.norm(diff_close1)
+                u_close1 = diff_close1 / norm_close1 if norm_close1 > 1e-6 else np.array([0.0, 1.0])
+                pt1_overshoot = in1_ext[-1] + u_close1 * 5.0
+
+                diff_close2 = in2_ext[-1] - out2_ext[-1]
+                norm_close2 = np.linalg.norm(diff_close2)
+                u_close2 = diff_close2 / norm_close2 if norm_close2 > 1e-6 else np.array([0.0, 1.0])
+                pt2_overshoot = in2_ext[-1] + u_close2 * 5.0
+
+                pts1 = np.vstack([in1_ext, [in1_ext[0]], out1_ext, [in1_ext[-1]], [pt1_overshoot]])
+                pts2 = np.vstack([in2_ext, [in2_ext[0]], out2_ext, [in2_ext[-1]], [pt2_overshoot]])
                 is_custom_applied = True
 
         if reverse_path:
@@ -437,16 +640,13 @@ class FoamCutterEngine:
         pts2[:, 0] += ox; pts2[:, 1] += oy
 
         if not is_custom_applied:
-            len1 = self._get_path_length(pts1)
-            len2 = self._get_path_length(pts2)
-            density_pts = int(max(len1, len2) / 0.5)
-            max_pts = max(len(pts1), len(pts2), density_pts)
-
-            pts1 = self._shift_path(self._resample_points(pts1, max_pts, smooth=smooth_curves), shift_pct)
-            pts2 = self._shift_path(self._resample_points(pts2, max_pts, smooth=smooth_curves), shift_pct)
-
             pts1 = self._apply_kerf_offset(pts1, kerf)
             pts2 = self._apply_kerf_offset(pts2, kerf)
+
+            pts1, pts2 = self._resample_pair_synchronized(pts1, pts2, target_pitch=0.5, smooth=smooth_curves)
+            if shift_pct != 0.0:
+                pts1 = self._shift_path(pts1, shift_pct)
+                pts2 = self._shift_path(pts2, shift_pct)
         else:
             max_pts = len(pts1)
 
@@ -459,20 +659,28 @@ class FoamCutterEngine:
 
         return xy_traj, az_traj, foam_xy, foam_az
 
-    def generate_gcode_string(self, traj_xy, traj_az, foam_xy, foam_az, ex, ey, axes, target_f, spindle_mode, s_value, two_axis=False):
+    def generate_gcode_string(self, traj_xy, traj_az, foam_xy, foam_az, ex, ey, axes, target_f, spindle_mode, s_value, two_axis=False, custom_plank=False, start_move_cmd="G0", start_feed=None):
         ax_lh, ax_lv, ax_rh, ax_rv = axes
         cmd_m = "M4" if "M4" in spindle_mode else "M3"
+        start_cmd = "G1" if str(start_move_cmd).upper().strip().startswith("G1") else "G0"
+        if start_cmd == "G1":
+            f_start = float(start_feed) if (start_feed is not None and float(start_feed) > 0) else target_f
 
         if two_axis:
             # 2-DOF Hot Wire Foam Cutter (Horizontal & Vertical, typically X & Y)
             ax_h = ax_lh if ax_lh else "X"
             ax_v = ax_lv if ax_lv else "Y"
 
+            if start_cmd == "G1":
+                move_start_line = f"G1 {ax_h}{ex:.3f} {ax_v}{ey:.3f} F{f_start:.1f} ; Move to Entry Point"
+            else:
+                move_start_line = f"G0 {ax_h}{ex:.3f} {ax_v}{ey:.3f} ; Move to Entry Point"
+
             gcode = [
                 "; 2-Axis (2-DOF) Hot Wire Foam Cutter G-Code",
                 "G21 ; Set units to millimeters",
                 "G90 ; Absolute positioning",
-                f"G0 {ax_h}{ex:.3f} {ax_v}{ey:.3f} ; Move to Entry Point",
+                move_start_line,
                 f"{cmd_m} S{s_value} ; Wire heat ON ({spindle_mode})"
             ]
 
@@ -485,23 +693,38 @@ class FoamCutterEngine:
 
             for i in range(1, len(traj_xy)):
                 val_h, val_v = traj_xy[i]
-                gcode.append(f"G1 {ax_h}{val_h:.3f} {ax_v}{val_v:.3f} F{target_f:.1f}")
+                comment = ""
+                if custom_plank:
+                    d_step = np.hypot(traj_xy[i][0] - traj_xy[i-1][0], traj_xy[i][1] - traj_xy[i-1][1])
+                    if d_step > 25.0:
+                        comment = " ; Return to Upper Inner Start (G1)"
+                    elif i == len(traj_xy) - 2:
+                        comment = " ; Close lower edge (G1)"
+                    elif i == len(traj_xy) - 1:
+                        comment = " ; 5mm overshoot (G1, prevent melting)"
+                gcode.append(f"G1 {ax_h}{val_h:.3f} {ax_v}{val_v:.3f} F{target_f:.1f}{comment}")
 
-            dlh_out, dlv_out = ex - traj_xy[-1][0], ey - traj_xy[-1][1]
-            d_ctrl_out = np.sqrt(dlh_out**2 + dlv_out**2)
-            d_foam_out = np.sqrt((ex - foam_xy[-1][0])**2 + (ey - foam_xy[-1][1])**2)
-            f_cmd_out = target_f if d_foam_out <= 1e-5 else min(target_f * (d_ctrl_out / d_foam_out), target_f * 5.0)
+            if not custom_plank:
+                dlh_out, dlv_out = ex - traj_xy[-1][0], ey - traj_xy[-1][1]
+                d_ctrl_out = np.sqrt(dlh_out**2 + dlv_out**2)
+                d_foam_out = np.sqrt((ex - foam_xy[-1][0])**2 + (ey - foam_xy[-1][1])**2)
+                f_cmd_out = target_f if d_foam_out <= 1e-5 else min(target_f * (d_ctrl_out / d_foam_out), target_f * 5.0)
+                gcode.append(f"G1 {ax_h}{ex:.3f} {ax_v}{ey:.3f} F{f_cmd_out:.1f} ; Lead-out")
 
-            gcode.append(f"G1 {ax_h}{ex:.3f} {ax_v}{ey:.3f} F{f_cmd_out:.1f} ; Lead-out")
             gcode.append("M5 ; Wire heat OFF")
             gcode.append("M30 ; End of program")
 
             return "\n".join(gcode)
 
+        if start_cmd == "G1":
+            move_start_line = f"G1 {ax_lh}{ex:.3f} {ax_lv}{ey:.3f} {ax_rh}{ex:.3f} {ax_rv}{ey:.3f} F{f_start:.1f} ; Move to Entry Point"
+        else:
+            move_start_line = f"G0 {ax_lh}{ex:.3f} {ax_lv}{ey:.3f} {ax_rh}{ex:.3f} {ax_rv}{ey:.3f} ; Move to Entry Point"
+
         gcode = [
             "G21 ; Set units to millimeters", 
             "G90 ; Absolute positioning", 
-            f"G0 {ax_lh}{ex:.3f} {ax_lv}{ey:.3f} {ax_rh}{ex:.3f} {ax_rv}{ey:.3f} ; Move to Entry Point",
+            move_start_line,
             f"{cmd_m} S{s_value} ; Wire heat ON ({spindle_mode})"
         ]
         
@@ -535,19 +758,29 @@ class FoamCutterEngine:
             
             val_lh, val_lv = traj_xy[i]
             val_rh, val_rv = traj_az[i]
-            gcode.append(f"G1 {ax_lh}{val_lh:.3f} {ax_lv}{val_lv:.3f} {ax_rh}{val_rh:.3f} {ax_rv}{val_rv:.3f} F{f_cmd:.1f}")
+            comment = ""
+            if custom_plank:
+                if d_foam_max > 25.0:
+                    comment = " ; Return to Upper Inner Start (G1)"
+                elif i == len(traj_xy) - 2:
+                    comment = " ; Close lower edge (G1)"
+                elif i == len(traj_xy) - 1:
+                    comment = " ; 5mm overshoot (G1, prevent melting)"
+            gcode.append(f"G1 {ax_lh}{val_lh:.3f} {ax_lv}{val_lv:.3f} {ax_rh}{val_rh:.3f} {ax_rv}{val_rv:.3f} F{f_cmd:.1f}{comment}")
             
-        dlh, dlv = ex - traj_xy[-1][0], ey - traj_xy[-1][1]
-        drh, drv = ex - traj_az[-1][0], ey - traj_az[-1][1]
-        d_ctrl = np.sqrt(dlh**2 + dlv**2 + drh**2 + drv**2)
-        d_foam = np.sqrt((ex - foam_xy[-1][0])**2 + (ey - foam_xy[-1][1])**2)
-        
-        if d_foam > 1e-5:
-            f_cmd = min(target_f * (d_ctrl / d_foam), target_f * 5.0)
-        else:
-            f_cmd = target_f
-        
-        gcode.append(f"G1 {ax_lh}{ex:.3f} {ax_lv}{ey:.3f} {ax_rh}{ex:.3f} {ax_rv}{ey:.3f} F{f_cmd:.1f} ; Lead-out")
+        if not custom_plank:
+            dlh, dlv = ex - traj_xy[-1][0], ey - traj_xy[-1][1]
+            drh, drv = ex - traj_az[-1][0], ey - traj_az[-1][1]
+            d_ctrl = np.sqrt(dlh**2 + dlv**2 + drh**2 + drv**2)
+            d_foam = np.sqrt((ex - foam_xy[-1][0])**2 + (ey - foam_xy[-1][1])**2)
+            
+            if d_foam > 1e-5:
+                f_cmd = min(target_f * (d_ctrl / d_foam), target_f * 5.0)
+            else:
+                f_cmd = target_f
+            
+            gcode.append(f"G1 {ax_lh}{ex:.3f} {ax_lv}{ey:.3f} {ax_rh}{ex:.3f} {ax_rv}{ey:.3f} F{f_cmd:.1f} ; Lead-out")
+
         gcode.append("M5 ; Wire heat OFF")
         gcode.append("M30 ; End of program")
         

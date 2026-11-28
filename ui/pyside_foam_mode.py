@@ -40,8 +40,8 @@ from ui.theme import (
 )
 
 
-def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False, jump_threshold: float = 25.0) -> QPainterPath:
-    """NumPy (N, 2) 座標配列を QPainterPath に変換 (大きな不連続ジャンプの斜め線描画を自動防止)"""
+def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False, jump_threshold: float = None) -> QPainterPath:
+    """NumPy (N, 2) 座標配列を QPainterPath に変換"""
     path = QPainterPath()
     if pts is None or len(pts) == 0:
         return path
@@ -49,7 +49,7 @@ def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False, jump_thresh
     for i in range(1, len(pts)):
         x, y = float(pts[i, 0]), float(pts[i, 1])
         px, py = float(pts[i - 1, 0]), float(pts[i - 1, 1])
-        if np.hypot(x - px, y - py) > jump_threshold:
+        if jump_threshold is not None and np.hypot(x - px, y - py) > jump_threshold:
             path.moveTo(x, y)
         else:
             path.lineTo(x, y)
@@ -58,11 +58,44 @@ def _numpy_to_painter_path(pts: np.ndarray, is_closed: bool = False, jump_thresh
     return path
 
 
+def get_trajectory_segments(pts: np.ndarray, jump_thresh: float = 25.0):
+    """
+    軌道座標配列を (切削セグメント範囲リスト, 移動セグメント範囲リスト) に分割。
+    大ジャンプ (> jump_thresh) がある場合、切削パスと移動パスを明確に分離する。
+    戻り値:
+        cuts: [(start_idx, end_idx), ...] 切削セグメントのスライス範囲
+        travels: [(start_idx, end_idx), ...] 移動/平行移動セグメントのスライス範囲
+    """
+    if pts is None or len(pts) == 0:
+        return [], []
+    diffs = np.hypot(pts[1:, 0] - pts[:-1, 0], pts[1:, 1] - pts[:-1, 1])
+    jumps = np.where(diffs > jump_thresh)[0]
+    if len(jumps) == 0:
+        return [(0, len(pts))], []
+
+    cuts = []
+    travels = []
+    curr_start = 0
+    for j in jumps:
+        cuts.append((curr_start, j + 1))
+        # j+1 が開始点付近への戻り移動の場合、その次の点 (外側開始点への平行移動) までを移動パスとする
+        if j + 2 < len(pts) and np.hypot(pts[j + 1, 0] - pts[0, 0], pts[j + 1, 1] - pts[0, 1]) < 1.0:
+            travels.append((j, j + 3))
+            curr_start = j + 2
+        else:
+            travels.append((j, j + 2))
+            curr_start = j + 1
+    if curr_start < len(pts):
+        cuts.append((curr_start, len(pts)))
+    return cuts, travels
+
+
 class DirectionArrowItem(QGraphicsItem):
     """進行方向を示すコスメティック矢印 (ズーム倍率に依存せず一定ピクセルサイズを維持)"""
-    def __init__(self, x: float = 0.0, y: float = 0.0, angle_deg: float = 0.0):
+    def __init__(self, x: float = 0.0, y: float = 0.0, angle_deg: float = 0.0, color: QColor = None):
         super().__init__()
         self.setPos(x, y)
+        self.color = color if color is not None else QColor(239, 68, 68)
         # ItemIgnoresTransformations ではビューの Y 反転 (scale(s, -s)) が適用されず、
         # Qt 画面座標系 (下向き +Y, 時計回りが正) となるため、
         # デカルト座標系 (上向き +Y, 反時計回りが正) の角度を反転して設定する
@@ -76,7 +109,7 @@ class DirectionArrowItem(QGraphicsItem):
     def paint(self, painter: QPainter, option, widget=None):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setPen(QPen(QColor(255, 255, 255, 220), 1.2))
-        painter.setBrush(QBrush(QColor(239, 68, 68)))
+        painter.setBrush(QBrush(self.color))
         poly = QPolygonF([
             QPointF(9.0, 0.0),
             QPointF(-6.0, -5.5),
@@ -106,6 +139,28 @@ class StartPointMarkerItem(QGraphicsItem):
         painter.setBrush(QBrush(QColor(255, 255, 255)))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(-1.5, -1.5, 3.0, 3.0)
+
+
+class EndPointMarkerItem(QGraphicsItem):
+    """切削終了点 (赤四角バッジ)"""
+    def __init__(self, x: float = 0.0, y: float = 0.0):
+        super().__init__()
+        self.setPos(x, y)
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setZValue(90)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-10, -10, 20, 20)
+
+    def paint(self, painter: QPainter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(QBrush(QColor(239, 68, 68)))
+        painter.setPen(QPen(QColor(255, 255, 255), 2.0))
+        painter.drawRect(-4.5, -4.5, 9.0, 9.0)
+        # 中心白四角
+        painter.setBrush(QBrush(QColor(255, 255, 255)))
+        painter.setPen(Qt.NoPen)
+        painter.drawRect(-1.5, -1.5, 3.0, 3.0)
 
 
 class EntryHandleItem(QGraphicsItem):
@@ -252,7 +307,7 @@ class FoamCADGraphicsView(QGraphicsView):
         self.lbl_legend_foam.setStyleSheet("color: #38bdf8;")
         fl_leg.addWidget(self.lbl_legend_foam)
 
-        self.lbl_legend_lead = QLabel("┄ アプローチパス (Lead In)", self.legend_frame)
+        self.lbl_legend_lead = QLabel("┄ アプローチ / 移動 (Lead / Travel)", self.legend_frame)
         self.lbl_legend_lead.setStyleSheet("color: #f97316;")
         fl_leg.addWidget(self.lbl_legend_lead)
 
@@ -260,16 +315,24 @@ class FoamCADGraphicsView(QGraphicsView):
         self.lbl_legend_start.setStyleSheet("color: #ef4444;")
         fl_leg.addWidget(self.lbl_legend_start)
 
+        self.lbl_legend_end = QLabel("■ 切削終了点 (Cut End / Heat OFF)", self.legend_frame)
+        self.lbl_legend_end.setStyleSheet("color: #ef4444;")
+        fl_leg.addWidget(self.lbl_legend_end)
+
         self.lbl_legend_entry = QLabel("✕ エントリー点 (ドラッグ移動可)", self.legend_frame)
         self.lbl_legend_entry.setStyleSheet("color: #4ade80;")
         fl_leg.addWidget(self.lbl_legend_entry)
 
+        self.lbl_legend_entry_move = QLabel("┄ 開始移動 (G0/G1 Move)", self.legend_frame)
+        self.lbl_legend_entry_move.setStyleSheet("color: #38bdf8;")
+        fl_leg.addWidget(self.lbl_legend_entry_move)
+
         self.legend_frame.show()
 
     def set_legend_info(self, tower_name: str, ax_h: str, ax_v: str, is_simplified: bool = False,
-                        traj_color: str = "#22c55e", foam_color: str = "#38bdf8"):
+                        is_custom_plank: bool = False, traj_color: str = "#22c55e", foam_color: str = "#38bdf8"):
         """凡例のタイトルと色を動的に更新"""
-        suffix = " [2-DOF]" if is_simplified else ""
+        suffix = " [Custom Plank]" if is_custom_plank else (" [2-DOF]" if is_simplified else "")
         self.lbl_legend_title.setText(f"<b>{tower_name} ({ax_h}{ax_v}){suffix}</b>")
         self.lbl_legend_title.setStyleSheet(f"color: {foam_color}; font-weight: bold; font-size: 12px;")
         self.lbl_legend_traj.setStyleSheet(f"color: {traj_color};")
@@ -722,18 +785,24 @@ class FoamCAD3DWidget(QWidget):
         s_fl, _ = self._project(self.foam_l, w, h)
         s_fr, _ = self._project(self.foam_r, w, h)
 
+        f_cuts, f_travels = get_trajectory_segments(self.foam_l[:, 1:3], jump_thresh=25.0)
+
         # 線織面 (Ruled Surface 熱線補間ライン)
         if self.show_ruled_lines and len(s_fl) > 0 and len(s_fr) > 0:
             step = max(1, len(s_fl) // 90)
             pen_rule = QPen(QColor(56, 189, 248, 80), 1.0)
             painter.setPen(pen_rule)
             for i in range(0, min(len(s_fl), len(s_fr)), step):
+                # 移動/戻りパス区間内のステップは線織面の描画をスキップ
+                if any(s <= i < e for s, e in f_travels):
+                    continue
                 painter.drawLine(QPointF(s_fl[i, 0], s_fl[i, 1]), QPointF(s_fr[i, 0], s_fr[i, 1]))
 
         # マシン軌道 (左右タワー & 熱線延長ライン)
         if self.show_machine_path and self.mach_l is not None and self.mach_r is not None:
             s_ml, _ = self._project(self.mach_l, w, h)
             s_mr, _ = self._project(self.mach_r, w, h)
+            m_cuts, m_travels = get_trajectory_segments(self.mach_l[:, 1:3], jump_thresh=25.0)
 
             # タワー間を結ぶ熱線補間ライン
             if self.show_ruled_lines and len(s_ml) > 0 and len(s_mr) > 0:
@@ -741,21 +810,34 @@ class FoamCAD3DWidget(QWidget):
                 pen_m_wire = QPen(QColor(148, 163, 184, 30), 0.8)
                 painter.setPen(pen_m_wire)
                 for i in range(0, min(len(s_ml), len(s_mr)), step_m):
+                    if any(s <= i < e for s, e in m_travels):
+                        continue
                     painter.drawLine(QPointF(s_ml[i, 0], s_ml[i, 1]), QPointF(s_mr[i, 0], s_mr[i, 1]))
 
             # タワー軌道描画関数
-            def draw_poly_lines(screen_pts, pen):
+            def draw_poly_lines(screen_pts, cuts, travels, pen_cut):
                 if len(screen_pts) == 0:
                     return
-                painter.setPen(pen)
-                path = QPainterPath()
-                path.moveTo(float(screen_pts[0, 0]), float(screen_pts[0, 1]))
-                for pt in screen_pts[1:]:
-                    path.lineTo(float(pt[0]), float(pt[1]))
-                painter.drawPath(path)
+                # 切削セグメント
+                painter.setPen(pen_cut)
+                for s, e in cuts:
+                    path = QPainterPath()
+                    path.moveTo(float(screen_pts[s, 0]), float(screen_pts[s, 1]))
+                    for pt in screen_pts[s+1:e]:
+                        path.lineTo(float(pt[0]), float(pt[1]))
+                    painter.drawPath(path)
+                # 移動セグメント (オレンジ破線)
+                pen_tr = QPen(QColor(249, 115, 22, 200), 1.5, Qt.DashLine)
+                painter.setPen(pen_tr)
+                for s, e in travels:
+                    path = QPainterPath()
+                    path.moveTo(float(screen_pts[s, 0]), float(screen_pts[s, 1]))
+                    for pt in screen_pts[s+1:e]:
+                        path.lineTo(float(pt[0]), float(pt[1]))
+                    painter.drawPath(path)
 
-            draw_poly_lines(s_ml, QPen(QColor(56, 189, 248, 170), 1.5, Qt.DashLine))
-            draw_poly_lines(s_mr, QPen(QColor(245, 158, 11, 170), 1.5, Qt.DashLine))
+            draw_poly_lines(s_ml, m_cuts, m_travels, QPen(QColor(56, 189, 248, 170), 1.5, Qt.DashLine))
+            draw_poly_lines(s_mr, m_cuts, m_travels, QPen(QColor(245, 158, 11, 170), 1.5, Qt.DashLine))
 
             # マシン開始点
             if len(s_ml) > 0 and len(s_mr) > 0:
@@ -764,28 +846,40 @@ class FoamCAD3DWidget(QWidget):
                 painter.drawEllipse(QPointF(s_ml[0, 0], s_ml[0, 1]), 3.5, 3.5)
                 painter.drawEllipse(QPointF(s_mr[0, 0], s_mr[0, 1]), 3.5, 3.5)
 
-        # 4. フォーム切削輪郭 (実線ハイライト)
-        def draw_solid_profile(screen_pts, color):
+        # 4. フォーム切削輪郭 (実線ハイライト & 移動部オレンジ破線)
+        def draw_solid_profile(screen_pts, cuts, travels, color):
             if len(screen_pts) == 0:
                 return
-            pen = QPen(color, 2.2, Qt.SolidLine)
-            pen.setJoinStyle(Qt.RoundJoin)
-            painter.setPen(pen)
-            path = QPainterPath()
-            path.moveTo(float(screen_pts[0, 0]), float(screen_pts[0, 1]))
-            for pt in screen_pts[1:]:
-                path.lineTo(float(pt[0]), float(pt[1]))
-            painter.drawPath(path)
+            pen_cut = QPen(color, 2.2, Qt.SolidLine)
+            pen_cut.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen_cut)
+            for s, e in cuts:
+                path = QPainterPath()
+                path.moveTo(float(screen_pts[s, 0]), float(screen_pts[s, 1]))
+                for pt in screen_pts[s+1:e]:
+                    path.lineTo(float(pt[0]), float(pt[1]))
+                painter.drawPath(path)
 
-        draw_solid_profile(s_fl, QColor(56, 189, 248))  # 左フォーム: エレクトリックシアン
-        draw_solid_profile(s_fr, QColor(34, 197, 94))   # 右フォーム: ネオングリーン
+            pen_tr = QPen(QColor(249, 115, 22, 220), 1.8, Qt.DashLine)
+            painter.setPen(pen_tr)
+            for s, e in travels:
+                path = QPainterPath()
+                path.moveTo(float(screen_pts[s, 0]), float(screen_pts[s, 1]))
+                for pt in screen_pts[s+1:e]:
+                    path.lineTo(float(pt[0]), float(pt[1]))
+                painter.drawPath(path)
 
-        # 5. 切削開始点 (赤丸バッジ)
+        draw_solid_profile(s_fl, f_cuts, f_travels, QColor(56, 189, 248))  # 左フォーム: エレクトリックシアン
+        draw_solid_profile(s_fr, f_cuts, f_travels, QColor(34, 197, 94))   # 右フォーム: ネオングリーン
+
+        # 5. 切削開始点 (赤丸バッジ) & 終了点 (赤四角バッジ)
         if len(s_fl) > 0 and len(s_fr) > 0:
             painter.setBrush(QBrush(QColor(239, 68, 68)))
             painter.setPen(QPen(QColor(255, 255, 255), 1.8))
             painter.drawEllipse(QPointF(s_fl[0, 0], s_fl[0, 1]), 5.0, 5.0)
             painter.drawEllipse(QPointF(s_fr[0, 0], s_fr[0, 1]), 5.0, 5.0)
+            painter.drawRect(QRectF(s_fl[-1, 0] - 4.0, s_fl[-1, 1] - 4.0, 8.0, 8.0))
+            painter.drawRect(QRectF(s_fr[-1, 0] - 4.0, s_fr[-1, 1] - 4.0, 8.0, 8.0))
 
         # 6. 左下 3D 座標軸インジケーター (XYZ Triad)
         triad_cx, triad_cy = 65.0, h - 65.0
@@ -866,7 +960,8 @@ class PySideFoamCutterWindow(QMainWindow):
                  offset_x=0.0, offset_y=0.0, entry_x=0.0, entry_y=0.0, feedrate=100.0,
                  custom_plank_path=None, simplify_te=None, center_file=None,
                  orig_root_file=None, orig_tip_file=None,
-                 cleanup_dir=None, cleanup_files=None, parent=None):
+                 cleanup_dir=None, cleanup_files=None, parent=None,
+                 start_move_cmd="G0", start_feedrate=None, s_value=1000.0, **kwargs):
         super().__init__(parent)
         self.setWindowTitle("WingGenerator - 4-Axis Foam Cutter CAM (PySide6 CAD)")
         self.resize(1360, 890)
@@ -895,7 +990,9 @@ class PySideFoamCutterWindow(QMainWindow):
 
         # QGraphicsItem 参照
         self.lead_in_line = None
+        self.lead_out_line = None
         self.entry_handle = None
+        self.entry_move_line = None
 
         # 初期値
         self.init_root_file = root_file if root_file else ""
@@ -911,6 +1008,10 @@ class PySideFoamCutterWindow(QMainWindow):
         self.init_feedrate = feedrate
         self.init_custom_plank = custom_plank_path
         self.init_simplify_te = simplify_te
+        self.init_start_move_cmd = "G1" if str(start_move_cmd).upper().strip().startswith("G1") else "G0"
+        self.init_start_feedrate = float(start_feedrate) if start_feedrate is not None else float(feedrate)
+        raw_s = kwargs.get('s_value', kwargs.get('s_val', s_value))
+        self.init_s_val = float(raw_s) if raw_s is not None else 1000.0
 
         self._setup_ui()
 
@@ -1148,12 +1249,41 @@ class PySideFoamCutterWindow(QMainWindow):
         self.cb_spindle = QComboBox()
         self.cb_spindle.addItems(["M3", "M4 (Dynamic/Laser)"])
         self.sb_s_val = QDoubleSpinBox()
-        self.sb_s_val.setRange(0.0, 1000.0)
-        self.sb_s_val.setValue(83.0)
+        self.sb_s_val.setRange(0.0, 100000.0)
+        self.sb_s_val.setDecimals(1)
+        self.sb_s_val.setSingleStep(50.0)
+        self.sb_s_val.setValue(self.init_s_val)
         h_spindle.addWidget(self.cb_spindle)
         h_spindle.addWidget(QLabel("S:"))
         h_spindle.addWidget(self.sb_s_val)
         fl_gc.addRow("熱線出力 (Spindle):", h_spindle)
+
+        # 開始位置移動 (G0 / G1)
+        h_start_move = QHBoxLayout()
+        self.rb_start_g0 = QRadioButton("G0 (早送り)")
+        self.rb_start_g1 = QRadioButton("G1 (直線補間)")
+        self.bg_start_move = QButtonGroup(self)
+        self.bg_start_move.addButton(self.rb_start_g0)
+        self.bg_start_move.addButton(self.rb_start_g1)
+
+        if self.init_start_move_cmd == "G1":
+            self.rb_start_g1.setChecked(True)
+        else:
+            self.rb_start_g0.setChecked(True)
+
+        self.sb_start_feed = QDoubleSpinBox()
+        self.sb_start_feed.setRange(1.0, 5000.0)
+        self.sb_start_feed.setDecimals(0)
+        self.sb_start_feed.setSingleStep(10.0)
+        self.sb_start_feed.setValue(self.init_start_feedrate)
+        self.sb_start_feed.setEnabled(self.rb_start_g1.isChecked())
+        self.rb_start_g1.toggled.connect(self._on_start_move_cmd_toggled)
+
+        h_start_move.addWidget(self.rb_start_g0)
+        h_start_move.addWidget(self.rb_start_g1)
+        h_start_move.addWidget(QLabel("F:"))
+        h_start_move.addWidget(self.sb_start_feed)
+        fl_gc.addRow("開始位置移動:", h_start_move)
 
         # 翼種別 (Right / Left)
         h_wing = QHBoxLayout()
@@ -1350,11 +1480,16 @@ class PySideFoamCutterWindow(QMainWindow):
         self.sb_ex.blockSignals(False)
         self.sb_ey.blockSignals(False)
 
-        # アプローチ線の端点のみを更新
-        if self.lead_in_line is not None:
-            traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
-            if traj is not None and len(traj) > 0:
+        # アプローチ線および退出線の端点を更新
+        traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
+        if traj is not None and len(traj) > 0:
+            if self.lead_in_line is not None:
                 self.lead_in_line.setLine(x, y, float(traj[0, 0]), float(traj[0, 1]))
+            if self.lead_out_line is not None:
+                self.lead_out_line.setLine(float(traj[-1, 0]), float(traj[-1, 1]), x, y)
+        if getattr(self, 'entry_move_line', None) is not None:
+            self.entry_move_line.setLine(0.0, 0.0, x, y)
+            self.entry_move_line.setVisible(abs(x) > 1e-3 or abs(y) > 1e-3)
         self.cad_view.viewport().update()
 
     def _on_entry_spinbox_changed(self):
@@ -1363,10 +1498,34 @@ class PySideFoamCutterWindow(QMainWindow):
         ey = self.sb_ey.value()
         if self.entry_handle is not None:
             self.entry_handle.setPos(ex, ey)
-        if self.lead_in_line is not None:
-            traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
-            if traj is not None and len(traj) > 0:
+        traj = self.trajectory_xy if self.view_axis == "LEFT" else self.trajectory_az
+        if traj is not None and len(traj) > 0:
+            if self.lead_in_line is not None:
                 self.lead_in_line.setLine(ex, ey, float(traj[0, 0]), float(traj[0, 1]))
+            if self.lead_out_line is not None:
+                self.lead_out_line.setLine(float(traj[-1, 0]), float(traj[-1, 1]), ex, ey)
+        if getattr(self, 'entry_move_line', None) is not None:
+            self.entry_move_line.setLine(0.0, 0.0, ex, ey)
+            self.entry_move_line.setVisible(abs(ex) > 1e-3 or abs(ey) > 1e-3)
+        self.cad_view.viewport().update()
+
+    def _on_start_move_cmd_toggled(self, checked: bool):
+        """開始位置移動 (G0/G1) 切り替え時の更新"""
+        self.sb_start_feed.setEnabled(checked)
+        if getattr(self, 'entry_move_line', None) is not None:
+            if checked:
+                pen_move = QPen(QColor(52, 211, 153), 1.4, Qt.DashLine)  # Emerald green (G1 feed)
+            else:
+                pen_move = QPen(QColor(56, 189, 248), 1.3, Qt.DotLine)   # Sky blue (G0 rapid)
+            pen_move.setCosmetic(True)
+            self.entry_move_line.setPen(pen_move)
+        if hasattr(self, 'cad_view') and hasattr(self.cad_view, 'lbl_legend_entry_move'):
+            if checked:
+                self.cad_view.lbl_legend_entry_move.setText("┄ 開始移動 (G1 送り)")
+                self.cad_view.lbl_legend_entry_move.setStyleSheet("color: #34d399;")
+            else:
+                self.cad_view.lbl_legend_entry_move.setText("┄ 開始移動 (G0 早送り)")
+                self.cad_view.lbl_legend_entry_move.setStyleSheet("color: #38bdf8;")
         self.cad_view.viewport().update()
 
     def optimize_rotation(self):
@@ -1435,68 +1594,109 @@ class PySideFoamCutterWindow(QMainWindow):
         ax_rv = self.txt_ax_rv.text().upper().strip()
 
         is_simplified = self.chk_simplify_te.isChecked()
+        is_custom_plank = self.chk_custom_plank.isChecked()
 
         if self.view_axis == "LEFT":
             machine_traj, foam_traj = self.trajectory_xy, self.foam_xy
             traj_color = QColor(34, 197, 94)    # ネオングリーン
             foam_color = QColor(56, 189, 248)   # エレクトリックシアン
-            self.cad_view.set_legend_info("Left Tower", ax_lh, ax_lv, is_simplified, "#22c55e", "#38bdf8")
+            self.cad_view.set_legend_info("Left Tower", ax_lh, ax_lv, is_simplified, is_custom_plank, "#22c55e", "#38bdf8")
         else:
             machine_traj, foam_traj = self.trajectory_az, self.foam_az
             traj_color = QColor(245, 158, 11)   # アンバーゴールド
             foam_color = QColor(236, 72, 153)   # ネオンマゼンタ
-            self.cad_view.set_legend_info("Right Tower", ax_rh, ax_rv, is_simplified, "#f59e0b", "#ec4899")
+            self.cad_view.set_legend_info("Right Tower", ax_rh, ax_rv, is_simplified, is_custom_plank, "#f59e0b", "#ec4899")
 
         # シーンアイテムを再構築
         scene = self.cad_view.cad_scene
         scene.clear()
         self.lead_in_line = None
+        self.lead_out_line = None
         self.entry_handle = None
 
-        # 1. フォーム切削形状 (破線)
-        path_foam = _numpy_to_painter_path(foam_traj)
-        foam_item = QGraphicsPathItem(path_foam)
+        m_cuts, m_travels = get_trajectory_segments(machine_traj, jump_thresh=25.0)
+        f_cuts, f_travels = get_trajectory_segments(foam_traj, jump_thresh=25.0)
+
+        # 1. フォーム切削形状 (切削部: 破線, 移動部: オレンジ破線)
         pen_foam = QPen(foam_color, 1.5, Qt.DashLine)
         pen_foam.setCosmetic(True)
-        foam_item.setPen(pen_foam)
-        foam_item.setZValue(10)
-        scene.addItem(foam_item)
+        for s, e in f_cuts:
+            path_f = _numpy_to_painter_path(foam_traj[s:e])
+            f_item = QGraphicsPathItem(path_f)
+            f_item.setPen(pen_foam)
+            f_item.setZValue(10)
+            scene.addItem(f_item)
 
-        # 2. マシン軌道 (実線)
-        path_traj = _numpy_to_painter_path(machine_traj)
-        traj_item = QGraphicsPathItem(path_traj)
+        pen_foam_tr = QPen(QColor(249, 115, 22, 180), 1.2, Qt.DashLine)
+        pen_foam_tr.setCosmetic(True)
+        for s, e in f_travels:
+            path_ft = _numpy_to_painter_path(foam_traj[s:e])
+            ft_item = QGraphicsPathItem(path_ft)
+            ft_item.setPen(pen_foam_tr)
+            ft_item.setZValue(10)
+            scene.addItem(ft_item)
+
+        # 2. マシン軌道 (切削部: 実線, 移動部: オレンジ破線)
         pen_traj = QPen(traj_color, 2.0, Qt.SolidLine)
         pen_traj.setCosmetic(True)
-        traj_item.setPen(pen_traj)
-        traj_item.setZValue(20)
-        scene.addItem(traj_item)
+        for s, e in m_cuts:
+            path_traj = _numpy_to_painter_path(machine_traj[s:e])
+            traj_item = QGraphicsPathItem(path_traj)
+            traj_item.setPen(pen_traj)
+            traj_item.setZValue(20)
+            scene.addItem(traj_item)
 
-        # 3. 進行方向を示す矢印 (開始点から約25mm進んだ位置に配置し、接線方向に向ける)
-        if len(machine_traj) > 3:
-            diffs = np.diff(machine_traj, axis=0)
-            seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
-            cum_lens = np.insert(np.cumsum(seg_lens), 0, 0.0)
-            total_len = cum_lens[-1]
-            if total_len > 1.0:
-                target_dist = min(25.0, total_len * 0.20)
-                idx = int(np.searchsorted(cum_lens, target_dist))
-                idx = max(1, min(len(machine_traj) - 2, idx))
-                pos = machine_traj[idx]
+        pen_travel = QPen(QColor(249, 115, 22), 1.5, Qt.DashLine)
+        pen_travel.setCosmetic(True)
+        for s, e in m_travels:
+            path_t = _numpy_to_painter_path(machine_traj[s:e])
+            t_item = QGraphicsPathItem(path_t)
+            t_item.setPen(pen_travel)
+            t_item.setZValue(25)
+            scene.addItem(t_item)
 
-                t_vec = machine_traj[idx + 1] - machine_traj[idx - 1]
-                if np.hypot(t_vec[0], t_vec[1]) < 1e-6:
-                    t_vec = machine_traj[idx + 1] - machine_traj[idx]
-                if np.hypot(t_vec[0], t_vec[1]) > 1e-6:
-                    angle_deg = float(np.degrees(np.arctan2(t_vec[1], t_vec[0])))
-                    arrow_item = DirectionArrowItem(float(pos[0]), float(pos[1]), angle_deg)
-                    scene.addItem(arrow_item)
+            # 移動方向を示すオレンジ矢印 (戻りラインの中央に配置)
+            if e - s >= 2:
+                p0 = machine_traj[s]
+                p1 = machine_traj[s + 1]
+                d_vec = p1 - p0
+                if np.hypot(d_vec[0], d_vec[1]) > 5.0:
+                    mid = (p0 + p1) * 0.5
+                    angle_deg = float(np.degrees(np.arctan2(d_vec[1], d_vec[0])))
+                    scene.addItem(DirectionArrowItem(float(mid[0]), float(mid[1]), angle_deg, color=QColor(249, 115, 22)))
 
-        # 4. 切削開始点 (赤丸バッジ)
+        # 3. 進行方向を示す矢印 (各切削セグメントの開始から約25mm進んだ位置に赤色矢印を配置)
+        for s, e in m_cuts:
+            seg = machine_traj[s:e]
+            if len(seg) > 3:
+                diffs = np.diff(seg, axis=0)
+                seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+                cum_lens = np.insert(np.cumsum(seg_lens), 0, 0.0)
+                total_len = cum_lens[-1]
+                if total_len > 1.0:
+                    target_dist = min(25.0, total_len * 0.20)
+                    idx = int(np.searchsorted(cum_lens, target_dist))
+                    idx = max(1, min(len(seg) - 2, idx))
+                    pos = seg[idx]
+
+                    t_vec = seg[idx + 1] - seg[idx - 1]
+                    if np.hypot(t_vec[0], t_vec[1]) < 1e-6:
+                        t_vec = seg[idx + 1] - seg[idx]
+                    if np.hypot(t_vec[0], t_vec[1]) > 1e-6:
+                        angle_deg = float(np.degrees(np.arctan2(t_vec[1], t_vec[0])))
+                        arrow_item = DirectionArrowItem(float(pos[0]), float(pos[1]), angle_deg, color=QColor(239, 68, 68))
+                        scene.addItem(arrow_item)
+
+        # 4. 切削開始点 & 終了点
         start_x, start_y = float(machine_traj[0, 0]), float(machine_traj[0, 1])
         start_marker = StartPointMarkerItem(start_x, start_y)
         scene.addItem(start_marker)
 
-        # 5. アプローチパス (オレンジ破線)
+        end_x, end_y = float(machine_traj[-1, 0]), float(machine_traj[-1, 1])
+        end_marker = EndPointMarkerItem(end_x, end_y)
+        scene.addItem(end_marker)
+
+        # 5. アプローチパス (リードイン: オレンジ破線)
         self.lead_in_line = QGraphicsLineItem(ex, ey, start_x, start_y)
         pen_lead = QPen(QColor(249, 115, 22), 1.5, Qt.DashLine)
         pen_lead.setCosmetic(True)
@@ -1504,13 +1704,47 @@ class PySideFoamCutterWindow(QMainWindow):
         self.lead_in_line.setZValue(30)
         scene.addItem(self.lead_in_line)
 
-        # 6. エントリー点ハンドル (緑Xドラッグ可能)
+        # 6. 退出パス (リードアウト: オレンジ破線) - カスタムプランクパス時は終了点から5mm進んでその場で停止(M5)するため非描画
+        if not is_custom_plank:
+            self.lead_out_line = QGraphicsLineItem(end_x, end_y, ex, ey)
+            pen_lead_out = QPen(QColor(249, 115, 22), 1.5, Qt.DashLine)
+            pen_lead_out.setCosmetic(True)
+            self.lead_out_line.setPen(pen_lead_out)
+            self.lead_out_line.setZValue(30)
+            scene.addItem(self.lead_out_line)
+        else:
+            self.lead_out_line = None
+
+        # 7. 開始位置までの移動パス (0,0 -> ex,ey)
+        is_g1 = hasattr(self, 'rb_start_g1') and self.rb_start_g1.isChecked()
+        self.entry_move_line = QGraphicsLineItem(0.0, 0.0, ex, ey)
+        if is_g1:
+            pen_move = QPen(QColor(52, 211, 153), 1.4, Qt.DashLine)  # Emerald green (G1 feed)
+        else:
+            pen_move = QPen(QColor(56, 189, 248), 1.3, Qt.DotLine)   # Sky blue (G0 rapid)
+        pen_move.setCosmetic(True)
+        self.entry_move_line.setPen(pen_move)
+        self.entry_move_line.setZValue(28)
+        self.entry_move_line.setVisible(abs(ex) > 1e-3 or abs(ey) > 1e-3)
+        scene.addItem(self.entry_move_line)
+
+        # 凡例の開始移動表示を更新
+        if hasattr(self.cad_view, 'lbl_legend_entry_move'):
+            if is_g1:
+                self.cad_view.lbl_legend_entry_move.setText("┄ 開始移動 (G1 送り)")
+                self.cad_view.lbl_legend_entry_move.setStyleSheet("color: #34d399;")
+            else:
+                self.cad_view.lbl_legend_entry_move.setText("┄ 開始移動 (G0 早送り)")
+                self.cad_view.lbl_legend_entry_move.setStyleSheet("color: #38bdf8;")
+
+        # 8. エントリー点ハンドル (緑Xドラッグ可能)
         self.entry_handle = EntryHandleItem(ex, ey, on_moved=self._on_entry_handle_moved)
         scene.addItem(self.entry_handle)
 
         # 初回または未ズーム時は全体が収まるよう自動調整
         if not getattr(self.cad_view, 'has_user_transformed', False):
-            self.cad_view.fit_to_content(path_traj.boundingRect())
+            all_path = _numpy_to_painter_path(machine_traj)
+            self.cad_view.fit_to_content(all_path.boundingRect())
 
     def _create_3d_toolbar(self, view_3d, is_popup=False):
         """3Dビュー操作ツールバーを生成"""
@@ -1662,6 +1896,9 @@ class PySideFoamCutterWindow(QMainWindow):
             self.txt_ax_rv.text().upper().strip()
         ]
 
+        start_cmd = "G1" if hasattr(self, 'rb_start_g1') and self.rb_start_g1.isChecked() else "G0"
+        start_feed = self.sb_start_feed.value() if (start_cmd == "G1" and hasattr(self, 'sb_start_feed')) else None
+
         gcode_str = self.engine.generate_gcode_string(
             self.trajectory_xy, self.trajectory_az,
             self.foam_xy, self.foam_az,
@@ -1669,7 +1906,10 @@ class PySideFoamCutterWindow(QMainWindow):
             target_f=self.sb_feed.value(),
             spindle_mode=self.cb_spindle.currentText(),
             s_value=self.sb_s_val.value(),
-            two_axis=self.chk_simplify_te.isChecked()
+            two_axis=self.chk_simplify_te.isChecked(),
+            custom_plank=self.chk_custom_plank.isChecked(),
+            start_move_cmd=start_cmd,
+            start_feed=start_feed
         )
 
         target_slug = str(getattr(self, 'target_type', 'Plank')).replace(' ', '')
