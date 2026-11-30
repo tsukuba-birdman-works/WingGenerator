@@ -1,8 +1,8 @@
 {
     "Project Settings": {
         "Paths": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/00_t1.dat",
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/01_Pre.dat",
+            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/00_v1.dat",
+            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/01_v1.dat",
             "export_dir": ""
         }
     },
@@ -17,13 +17,13 @@
             "airspeed": "8.0"
         },
         "翼根": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/00_t1.dat",
+            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/00_v1.dat",
             "chord_root": "1080",
             "spar_pos_root": "40.2384",
             "washout_root": "0.0"
         },
         "翼端": {
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/01_Pre.dat",
+            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/01_v1.dat",
             "chord_tip": "1070",
             "spar_pos_tip": "40.3038",
             "washout_tip": "0.0"
@@ -78,14 +78,14 @@
             "bolt_spacer_length": "10.0"
         }
     },
-    "プランク・後縁": {
-        "プランク": {
-            "plank_end": "65",
-            "plank_part_end": "65",
-            "plank_part_start": "-10",
+    "Unknown": {
+        "Unknown": {
             "plank_start": "-10",
+            "plank_end": "65",
             "plank_thick": "3.0"
-        },
+        }
+    },
+    "プランク・後縁": {
         "後縁": {
             "te_cap_thick": "0.2",
             "te_cut": "40",
@@ -142,6 +142,7 @@
         },
         "リブキャップ1": {
             "rc1_act": true,
+            "rc1_recess": true,
             "rc1_end": "-100",
             "rc1_start": "-10",
             "rc1_thick": "0.2",
@@ -149,6 +150,7 @@
         },
         "リブキャップ2": {
             "rc2_act": true,
+            "rc2_recess": true,
             "rc2_end": "100",
             "rc2_start": "65",
             "rc2_thick": "0.2",
@@ -200,13 +202,13 @@
             "diag2_y_rear": "-60.5"
         },
         "コネクタ": {
-            "conn1_type": "Y-Shape",
+            "conn1_type": "Y",
             "conn1_y": "-1570.5",
-            "conn2_type": "V-Shape",
+            "conn2_type": "V(root-up)",
             "conn2_y": "-524",
-            "conn3_type": "V-Shape",
+            "conn3_type": "V(root-up)",
             "conn3_y": "524",
-            "conn4_type": "Y-Shape",
+            "conn4_type": "Y",
             "conn4_y": "1570.5"
         }
     },
@@ -221,8 +223,11 @@
             "foam_feedrate": "100.0",
             "foam_start_move_cmd": "G0",
             "foam_start_feedrate": "100.0",
+            "foam_s_val": "1000.0",
             "foam_target": "Plank",
             "foam_custom_plank_path": true,
+            "plank_part_end": "65",
+            "plank_part_start": "-10",
             "foam_simplify_te": true
         }
     },
@@ -271,10 +276,11 @@
             "jig_y_positions": "50, 200, 400",
             "jig_thickness": "9",
             "jig_extrude_align": "中心に合わせる",
-            "jig_base_height": "100.0",
-            "jig_base_thickness": "25.0",
+            "jig_base_height": "160",
+            "jig_base_thickness": "100",
+            "jig_base_chord_offset": "10",
             "jig_wall_thickness": "10.0",
-            "jig_pillar_angle": "90.0",
+            "jig_pillar_angle": "70",
             "jig_te_stopper_height": "10.0",
             "jig_slot_interval": "100.0",
             "jig_slot_width": "3.0",
@@ -333,6 +339,37 @@
             "str_E_d": "4.0",
             "str_E_use_dxf": false,
             "str_E_dxf": "",
+            "plank_stepped_act": true,
+            "plank_zone_A_act": true,
+            "plank_zone_A_type": "立体切り出し",
+            "plank_zone_A_start": "-10",
+            "plank_zone_A_end": "10",
+            "plank_zone_A_thick": "3.0",
+            "plank_zone_A_linear": false,
+            "plank_zone_B_act": true,
+            "plank_zone_B_type": "立体切り出し",
+            "plank_zone_B_start": "10",
+            "plank_zone_B_end": "11",
+            "plank_zone_B_thick": "3",
+            "plank_zone_B_linear": true,
+            "plank_zone_C_act": true,
+            "plank_zone_C_type": "立体切り出し",
+            "plank_zone_C_start": "11",
+            "plank_zone_C_end": "65.0",
+            "plank_zone_C_thick": "1",
+            "plank_zone_C_linear": false,
+            "plank_zone_D_act": false,
+            "plank_zone_D_type": "立体切り出し",
+            "plank_zone_D_start": "0.0",
+            "plank_zone_D_end": "0.0",
+            "plank_zone_D_thick": "1.0",
+            "plank_zone_D_linear": false,
+            "plank_zone_E_act": false,
+            "plank_zone_E_type": "立体切り出し",
+            "plank_zone_E_start": "0.0",
+            "plank_zone_E_end": "0.0",
+            "plank_zone_E_thick": "1.0",
+            "plank_zone_E_linear": false,
             "tabs_active": true,
             "truss_tab_width": "4.0",
             "outer_tab_width": "6.0",

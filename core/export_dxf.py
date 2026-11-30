@@ -9,7 +9,7 @@ class WingDXFExporter:
         self.engine = engine
         self.p = params
 
-    def export_all_ribs(self, dir_path):
+    def export_all_ribs(self, dir_path, progress_callback=None):
         """すべての通常リブ、カーボンリブ、ジグ、後縁バルサのDXFファイルを指定されたディレクトリに保存する。"""
         import ezdxf
         exported_count = 0
@@ -35,6 +35,20 @@ class WingDXFExporter:
         export_jigs = output_target in ('すべて', 'All', 'ジグ', 'ジグのみ', 'Jigs', 'Jigs only')
         export_te_balsa = output_target in ('すべて', 'All', 'バルサ', 'バルサのみ', '後縁バルサ', 'TE Balsa')
         
+        # 見積もり総数
+        total_items = 0
+        if export_ribs:
+            total_items += len(self.p.get('y_positions', []))
+        if export_carbon:
+            total_items += len([c for c in self.p.get('carbon_rib_configs', []) if c.get('act')])
+        if export_jigs:
+            jig_str = self.p.get('jig_y_positions', '')
+            if jig_str:
+                total_items += len([v for v in str(jig_str).split(',') if v.strip()])
+        if export_te_balsa and self.p.get('te_balsa_act', False):
+            total_items += len(self.p.get('y_positions', []))
+        total_items = max(1, total_items)
+
         doc = None
         msp = None
         current_y = 0.0
@@ -59,6 +73,8 @@ class WingDXFExporter:
                 key = f"rib___{i}"
                 if has_selections and not selections.get(key, False):
                     continue
+                if progress_callback:
+                    progress_callback(exported_count + 1, total_items, f"DXF リブ {i+1} 出力中...")
                     
                 res = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
                 y_global = y_local
@@ -94,6 +110,8 @@ class WingDXFExporter:
                 key = f"carbon_{cconf['loc']}_{cconf['pos']}_{idx}"
                 if has_selections and not selections.get(key, False):
                     continue
+                if progress_callback:
+                    progress_callback(exported_count + 1, total_items, f"DXF カーボンリブ 出力中...")
                     
                 te_cut_override = self.p['te_cut'] if cconf.get('te', False) else 0.0
                 res = self._generate_rib_at_y(y_local, idx, self.p['cr_thick'], is_carbon=True, te_cut_override=te_cut_override)
@@ -133,33 +151,99 @@ class WingDXFExporter:
                         key = f"jig_{j_idx}"
                         if has_selections and not selections.get(key, False):
                             continue
+                        if progress_callback:
+                            progress_callback(exported_count + 1, total_items, f"DXF ジグ {j_idx+1} 出力中...")
                             
                         y_local = jy
                         y_global = y_local
-                        jig_pts = self.engine.generate_jig_at_y(self.p, y_local)
-                        if jig_pts:
-                            filename = f"{prefix}Jig_No.{j_idx}_Y{y_global:.1f}mm.dxf"
-                            filepath = os.path.join(dir_path, filename)
-                            
-                            if all_in_one:
-                                if jig_pts and len(jig_pts) > 0:
-                                    local_min_y = min(p[1] for p in jig_pts)
-                                    local_max_y = max(p[1] for p in jig_pts)
-                                    origin_y = 0.0
+                        res_jig = self.engine.generate_jig_at_y(
+                            self.p, y_local, return_full=True, j_idx=j_idx, wing_name=self.p.get('wing_name', '')
+                        )
+                        if res_jig:
+                            split_layout = res_jig.get('split_layout')
+                            if split_layout and split_layout.get('polys'):
+                                cut_polys = split_layout.get('polys', [])
+                                cut_holes = split_layout.get('holes', [])
+                                cut_texts = split_layout.get('texts', [])
+
+                                all_xs = [pt[0] for poly in cut_polys for pt in poly['pts']]
+                                all_ys = [pt[1] for poly in cut_polys for pt in poly['pts']]
+                                if not all_xs:
+                                    continue
+                                min_x, max_x = min(all_xs), max(all_xs)
+                                min_y, max_y = min(all_ys), max(all_ys)
+
+                                filename = f"{prefix}Jig_No.{j_idx}_Y{y_global:.1f}mm.dxf"
+                                filepath = os.path.join(dir_path, filename)
+
+                                cur_doc = doc if all_in_one else ezdxf.new('R2010')
+                                cur_msp = msp if all_in_one else cur_doc.modelspace()
+
+                                for lname, lcolor in [('OUTLINE', 7), ('HOLES', 1), ('TEXT', 2)]:
+                                    if lname not in cur_doc.layers:
+                                        try:
+                                            cur_doc.layers.new(name=lname, dxfattribs={'color': lcolor})
+                                        except Exception:
+                                            pass
+
+                                if all_in_one:
                                     if is_first:
                                         offset_y = 0.0
                                         is_first = False
                                     else:
-                                        offset_y = current_y - gap_y - local_max_y + origin_y
-                                    offset = (0, offset_y)
-                                    current_y = local_min_y - origin_y + offset_y
+                                        offset_y = current_y - gap_y - max_y
+                                    offset = (-min_x, offset_y)
+                                    current_y = min_y + offset_y
                                 else:
-                                    offset = (0, 0)
-                            else:
-                                offset = (0, 0)
+                                    offset = (-min_x, -min_y)
 
-                            self.engine.export_single_poly_dxf(filepath, jig_pts, (0, 0), doc=doc, msp=msp, offset=offset, layer='JIG_OUTLINE', color=5)
-                            exported_count += 1
+                                for poly in cut_polys:
+                                    pts_off = [(p[0] + offset[0], p[1] + offset[1]) for p in poly['pts']]
+                                    cur_msp.add_lwpolyline(pts_off, close=True, dxfattribs={'layer': 'OUTLINE'})
+
+                                for h in cut_holes:
+                                    cur_msp.add_circle((h[0] + offset[0], h[1] + offset[1]), h[2], dxfattribs={'layer': 'HOLES'})
+
+                                for t in cut_texts:
+                                    strokes = t.get('strokes')
+                                    if strokes:
+                                        for s_pts in strokes:
+                                            s_off = [(p[0] + offset[0], p[1] + offset[1]) for p in s_pts]
+                                            cur_msp.add_lwpolyline(s_off, dxfattribs={'layer': 'TEXT'})
+                                    else:
+                                        txt = cur_msp.add_mtext(t['text'], dxfattribs={
+                                            'layer': 'TEXT',
+                                            'char_height': t.get('height', 8.0),
+                                            'attachment_point': 5
+                                        })
+                                        txt.set_location((t['pos'][0] + offset[0], t['pos'][1] + offset[1]))
+
+                                if not all_in_one:
+                                    cur_doc.saveas(filepath)
+                                exported_count += 1
+                            else:
+                                jig_pts = res_jig.get('jig_pts', [])
+                                if jig_pts:
+                                    filename = f"{prefix}Jig_No.{j_idx}_Y{y_global:.1f}mm.dxf"
+                                    filepath = os.path.join(dir_path, filename)
+                                    if all_in_one:
+                                        if len(jig_pts) > 0:
+                                            local_min_y = min(p[1] for p in jig_pts)
+                                            local_max_y = max(p[1] for p in jig_pts)
+                                            origin_y = 0.0
+                                            if is_first:
+                                                offset_y = 0.0
+                                                is_first = False
+                                            else:
+                                                offset_y = current_y - gap_y - local_max_y + origin_y
+                                            offset = (0, offset_y)
+                                            current_y = local_min_y - origin_y + offset_y
+                                        else:
+                                            offset = (0, 0)
+                                    else:
+                                        offset = (0, 0)
+                                    self.engine.export_single_poly_dxf(filepath, jig_pts, (0, 0), doc=doc, msp=msp, offset=offset, layer='JIG_OUTLINE', color=5)
+                                    exported_count += 1
                 except Exception as e:
                     print(f"Error exporting jigs: {e}")
 
@@ -177,6 +261,8 @@ class WingDXFExporter:
                 is_tip = (i == 0 or i == len(self.p['y_positions']) - 1) if is_center else (i == len(self.p['y_positions']) - 1)
                 if (is_root and root_cr) or (is_tip and tip_cr):
                     continue
+                if progress_callback:
+                    progress_callback(exported_count + 1, total_items, f"DXF 後縁バルサ {i+1} 出力中...")
 
                 res = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
                 te_balsa_pts = getattr(res, 'te_balsa_pts', None)
@@ -231,7 +317,8 @@ class WingDXFExporter:
                                res[15], d_b1, res[16], 
                                res[17], d_b2, res[18], res[19], res[22], res[23], 
                                jig_pts=jig_pts, doc=doc, msp=msp, offset=offset, layer_flags=layer_flags,
-                               te_balsa_pts=te_balsa_pts, te_balsa_holes=te_balsa_holes)
+                               te_balsa_pts=te_balsa_pts, te_balsa_holes=te_balsa_holes,
+                               hole_m=res[2])
 
     def _export_te_balsa_dxf(self, filepath, te_balsa_pts, te_balsa_holes, origin=(0,0), doc=None, msp=None, offset=(0,0)):
         import ezdxf

@@ -8,6 +8,7 @@ PySide6 (Qt6) によるフォームカッターCAM (Foam Cutter CAM)
 
 import sys
 import os
+import math
 import json
 import atexit
 import shutil
@@ -35,6 +36,7 @@ from core.foam_engine import FoamCutterEngine
 from ui.theme import (
     apply_app_theme,
     create_theme_toggle_button,
+    get_app_icon,
     set_button_cta,
     set_widget_role,
 )
@@ -257,6 +259,7 @@ class FoamCADGraphicsView(QGraphicsView):
         # マウストラッキングを有効にして座標をリアルタイム表示
         self.setMouseTracking(True)
         self._last_cursor_scene = QPointF(0.0, 0.0)
+        self.current_grid_step = 100.0
 
         # --- HUD オーバーレイ (左下) ---
         self.hud_label = QLabel(self)
@@ -271,7 +274,7 @@ class FoamCADGraphicsView(QGraphicsView):
             "  font-size: 11px;"
             "}"
         )
-        self.hud_label.setText("X: +0.0 mm | Y: +0.0 mm | Zoom: 100%")
+        self.hud_label.setText("X: +0.0 mm | Y: +0.0 mm | Grid: 100 mm | Zoom: 100%")
         self.hud_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.hud_label.show()
 
@@ -359,64 +362,124 @@ class FoamCADGraphicsView(QGraphicsView):
         y_start = min(rect.top(), rect.bottom())
         y_end = max(rect.top(), rect.bottom())
 
-        w = x_end - x_start
-        h = y_end - y_start
-        span = max(w, h, 1.0)
+        # 画面ピクセル長が 50px〜150px になるキリの良いグリッド幅を決定 (1, 5, 10 体系: 1, 5, 10, 50, 100, 500...)
+        view_scale = max(abs(self.transform().m11()), 1e-4)
+        target_step_px = 80.0
+        target_step_mm = target_step_px / view_scale
 
-        # 動的グリッド間隔 (1, 2, 5, 10, 20, 50, 100...)
-        raw_step = span / 15.0
-        order = 10 ** np.floor(np.log10(max(raw_step, 1e-4)))
-        fraction = raw_step / order
-        if fraction < 1.5:
-            major_step = order
-        elif fraction < 3.5:
-            major_step = order * 2.0
-        elif fraction < 7.5:
-            major_step = order * 5.0
+        exp = math.floor(math.log10(max(target_step_mm, 1e-3)))
+        base = target_step_mm / (10 ** exp)
+        if base < 2.2:
+            step = 1.0 * (10 ** exp)
+        elif base < 7.0:
+            step = 5.0 * (10 ** exp)
         else:
-            major_step = order * 10.0
-        minor_step = major_step / 5.0
+            step = 10.0 * (10 ** exp)
 
-        # マイナーグリッド (破線)
-        pen_minor = QPen(QColor(36, 42, 50), 1.0, Qt.DotLine)
-        pen_minor.setCosmetic(True)
-        painter.setPen(pen_minor)
+        if getattr(self, 'current_grid_step', None) != step:
+            self.current_grid_step = step
+            self._update_hud()
 
-        x = np.floor(x_start / minor_step) * minor_step
-        while x <= x_end:
-            painter.drawLine(QPointF(x, y_start), QPointF(x, y_end))
-            x += minor_step
+        # グリッド線描画
+        pen_grid = QPen(QColor(255, 255, 255, 18), 1.0, Qt.SolidLine)
+        pen_grid.setCosmetic(True)
+        painter.setPen(pen_grid)
 
-        y = np.floor(y_start / minor_step) * minor_step
-        while y <= y_end:
-            painter.drawLine(QPointF(x_start, y), QPointF(x_end, y))
-            y += minor_step
+        start_x = math.floor(x_start / step) * step
+        curr_x = start_x
+        while curr_x <= x_end + step * 0.1:
+            painter.drawLine(QPointF(curr_x, y_start), QPointF(curr_x, y_end))
+            curr_x += step
 
-        # メジャーグリッド (実線)
-        pen_major = QPen(QColor(48, 56, 68), 1.0, Qt.SolidLine)
-        pen_major.setCosmetic(True)
-        painter.setPen(pen_major)
+        start_y = math.floor(y_start / step) * step
+        curr_y = start_y
+        while curr_y <= y_end + step * 0.1:
+            painter.drawLine(QPointF(x_start, curr_y), QPointF(x_end, curr_y))
+            curr_y += step
 
-        x = np.floor(x_start / major_step) * major_step
-        while x <= x_end:
-            painter.drawLine(QPointF(x, y_start), QPointF(x, y_end))
-            x += major_step
-
-        y = np.floor(y_start / major_step) * major_step
-        while y <= y_end:
-            painter.drawLine(QPointF(x_start, y), QPointF(x_end, y))
-            y += major_step
-
-        # 原点軸 (X=0: 赤, Y=0: 緑)
-        pen_origin_x = QPen(QColor(239, 68, 68, 190), 1.5)
+        # 原点軸 (Y=0 水平軸: 赤破線, X=0 垂直軸: 緑破線)
+        pen_origin_x = QPen(QColor(239, 68, 68, 180), 1.2, Qt.DashLine)
         pen_origin_x.setCosmetic(True)
         painter.setPen(pen_origin_x)
         painter.drawLine(QPointF(x_start, 0.0), QPointF(x_end, 0.0))
 
-        pen_origin_y = QPen(QColor(34, 197, 94, 190), 1.5)
+        pen_origin_y = QPen(QColor(34, 197, 94, 180), 1.2, Qt.DashLine)
         pen_origin_y.setCosmetic(True)
         painter.setPen(pen_origin_y)
         painter.drawLine(QPointF(0.0, y_start), QPointF(0.0, y_end))
+
+        # 目盛り数値ラベル (X軸・Y軸)
+        painter.save()
+        painter.resetTransform()  # ビューポートスクリーン座標系へリセット
+
+        vw = self.viewport().width()
+        vh = self.viewport().height()
+
+        painter.setFont(QFont("Arial", 8))
+        label_color = QColor("#94a3b8")
+        label_color.setAlpha(150)
+        painter.setPen(label_color)
+        fm = painter.fontMetrics()
+
+        p_origin = self.mapFromScene(QPointF(0.0, 0.0))
+        sx_origin = p_origin.x()
+        sy_origin = p_origin.y()
+
+        hud_w = self.hud_label.width() if hasattr(self, 'hud_label') and self.hud_label.isVisible() else 280
+        hud_h = self.hud_label.height() if hasattr(self, 'hud_label') and self.hud_label.isVisible() else 35
+        leg_w = self.legend_frame.width() if hasattr(self, 'legend_frame') and self.legend_frame.isVisible() else 240
+        leg_h = self.legend_frame.height() if hasattr(self, 'legend_frame') and self.legend_frame.isVisible() else 200
+
+        # X目盛りラベル: Y=0が画面内なら軸直下、画面外なら画面下端に配置
+        if 20 <= sy_origin <= vh - 45:
+            lbl_y = int(sy_origin + 14)
+        else:
+            lbl_y = int(vh - 22)
+
+        curr_x = start_x
+        while curr_x <= x_end + step * 0.1:
+            pt = self.mapFromScene(QPointF(curr_x, 0.0))
+            sx = pt.x()
+            in_hud_x = (sx < hud_w + 24 and lbl_y > vh - hud_h - 24)
+            in_legend_x = (sx > vw - leg_w - 24 and lbl_y < leg_h + 24)
+            if 30 <= sx <= vw - 30 and not in_hud_x and not in_legend_x:
+                val_str = f"{int(round(curr_x))}" if step >= 1.0 else f"{curr_x:.1f}"
+                tw = fm.horizontalAdvance(val_str)
+                painter.drawText(int(sx - tw / 2.0), lbl_y, val_str)
+            curr_x += step
+
+        # Y目盛りラベル: X=0が画面内なら軸左側、画面外なら画面左端に配置
+        if 45 <= sx_origin <= vw - 25:
+            lbl_x = int(sx_origin - 6)
+        else:
+            lbl_x = 42
+
+        curr_y = start_y
+        while curr_y <= y_end + step * 0.1:
+            pt = self.mapFromScene(QPointF(0.0, curr_y))
+            sy = pt.y()
+            in_hud_y = (lbl_x < hud_w + 24 and sy > vh - hud_h - 24)
+            in_legend_y = (lbl_x > vw - leg_w - 24 and sy < leg_h + 24)
+            is_origin = (abs(curr_y) < step * 0.1) and (0 <= sx_origin <= vw and 0 <= sy_origin <= vh)
+            if 20 <= sy <= vh - 20 and not in_hud_y and not in_legend_y and not is_origin:
+                val_str = f"{int(round(curr_y))}" if step >= 1.0 else f"{curr_y:.1f}"
+                tw = fm.horizontalAdvance(val_str)
+                painter.drawText(int(lbl_x - tw), int(sy + fm.ascent() / 2.0 - 1), val_str)
+            curr_y += step
+
+        # スケールバー (HUDの直上に配置)
+        ruler_mm = step
+        ruler_px = ruler_mm * view_scale
+        bx = 14
+        by = vh - hud_h - 22
+        painter.setPen(QPen(label_color, 1.8))
+        painter.drawLine(bx, by, int(bx + ruler_px), by)
+        painter.drawLine(bx, by - 3, bx, by + 3)
+        painter.drawLine(int(bx + ruler_px), by - 3, int(bx + ruler_px), by + 3)
+        step_str = f"{ruler_mm:.0f} mm" if ruler_mm >= 1.0 else f"{ruler_mm:.1f} mm"
+        painter.drawText(int(bx + ruler_px + 8), by + 3, step_str)
+
+        painter.restore()
 
     def wheelEvent(self, event):
         zoom_in_factor = 1.18
@@ -500,7 +563,9 @@ class FoamCADGraphicsView(QGraphicsView):
         zoom_pct = int(abs(self.transform().m11()) * 100)
         x_mm = self._last_cursor_scene.x()
         y_mm = self._last_cursor_scene.y()
-        self.hud_label.setText(f"X: {x_mm:+7.1f} mm | Y: {y_mm:+7.1f} mm | Zoom: {zoom_pct}%")
+        step = getattr(self, 'current_grid_step', 100.0)
+        step_str = f"{step:.0f} mm" if step >= 1.0 else f"{step:.1f} mm"
+        self.hud_label.setText(f"X: {x_mm:+7.1f} mm | Y: {y_mm:+7.1f} mm | Grid: {step_str} | Zoom: {zoom_pct}%")
         self._position_overlays()
 
 
@@ -964,6 +1029,7 @@ class PySideFoamCutterWindow(QMainWindow):
                  start_move_cmd="G0", start_feedrate=None, s_value=1000.0, **kwargs):
         super().__init__(parent)
         self.setWindowTitle("WingGenerator - 4-Axis Foam Cutter CAM (PySide6 CAD)")
+        self.setWindowIcon(get_app_icon())
         self.resize(1360, 890)
         self.setMinimumSize(1100, 750)
 

@@ -79,6 +79,8 @@ class RibParameters:
     rc2_start: float
     rc2_end: float
     rc2_thick: float
+    rc1_recess: bool = True
+    rc2_recess: bool = True
     te_balsa_act: bool = False
     te_balsa_start: float = -90.0
     te_balsa_end: float = 90.0
@@ -99,6 +101,8 @@ class RibParameters:
     tabs_active: bool = True
     truss_tab_width: float = 4.0
     te_overlap: float = 10.0
+    plank_zones: Optional[List[Dict[str, Any]]] = None
+    plank_stepped_act: bool = False
 
 class RibGenerationResult(NamedTuple):
     final_rib_mod: Any
@@ -130,6 +134,8 @@ class RibGenerationResult(NamedTuple):
     te_balsa_holes: Any = None
     spar_hole_dia: float = 0.0
     spar_hole_dv: float = 0.0
+    plank_thick: float = 0.0
+    sheet_poly_rot: Any = None
 
 
 # ==========================================
@@ -339,28 +345,244 @@ class RibGeneratorEngine:
         
         return x_slice, y_slice, nx_slice, ny_slice
 
-    def get_smoothed_guideline(self, x_orig, y_orig, chord, plank_start, plank_end, plank_thick, is_upper):
+    @staticmethod
+    def diff_intervals(intervals: List[Any], cut_intervals: List[Any]) -> List[Any]:
+        """
+        intervals: list of [s, e, data]
+        cut_intervals: list of (cs, ce)
+        Returns list of [s, e, data] where cut_intervals have been removed (1D Boolean difference).
+        """
+        res = list(intervals)
+        for cs, ce in cut_intervals:
+            next_res = []
+            for s, e, data in res:
+                ov_s = max(s, cs)
+                ov_e = min(e, ce)
+                if ov_s < ov_e - 1e-5:
+                    if s < ov_s - 1e-5:
+                        next_res.append([s, ov_s, data])
+                    if ov_e < e - 1e-5:
+                        next_res.append([ov_e, e, data])
+                else:
+                    next_res.append([s, e, data])
+            res = next_res
+        return res
+
+    @staticmethod
+    def check_plank_zone_warnings(zones: Optional[List[Dict[str, Any]]]) -> List[str]:
+        """
+        シート区間同士が重複している場合に警告メッセージリストを生成して返す。
+        """
+        if not zones:
+            return []
+        active_sheets = []
+        for idx, z in enumerate(zones):
+            act = z.get('act', True)
+            if isinstance(act, str):
+                act = act.strip().lower() in ('true', '1', 'yes')
+            s_val = float(z.get('start', 0.0) or 0.0)
+            e_val = float(z.get('end', 0.0) or 0.0)
+            z_type = z.get('type', 'solid')
+            if z_type in ('シート', 'sheet'):
+                z_type = 'sheet'
+            else:
+                z_type = 'solid'
+            if act and e_val > s_val and z_type == 'sheet':
+                active_sheets.append({
+                    'name': z.get('name', chr(ord('A') + idx)),
+                    'start': min(s_val, e_val),
+                    'end': max(s_val, e_val),
+                })
+
+        warnings = []
+        for i in range(len(active_sheets)):
+            for j in range(i + 1, len(active_sheets)):
+                s1, s2 = active_sheets[i], active_sheets[j]
+                ov_st = max(s1['start'], s2['start'])
+                ov_en = min(s1['end'], s2['end'])
+                if ov_st < ov_en - 1e-4:
+                    warnings.append(
+                        f"プランク警告: シート区間同士が重複しています (区間 {s1['name']} と 区間 {s2['name']}: {ov_st:.1f}%〜{ov_en:.1f}%)"
+                    )
+        return warnings
+
+    @staticmethod
+    def resolve_plank_zones(zones: Optional[List[Dict[str, Any]]], default_thick: float = 3.0) -> List[Dict[str, Any]]:
+        """
+        アクティブなプランク区間（コード方向）を抽出し、属性（立体切り出し / シート）ごとに
+        同属性同士の優先度（下の区間 A<B が優先）および線形遷移を解決した区間リストを返す。
+        立体切り出しとシートは同一 chord 区間に共存可能（2Dブーリアン差分により、
+        立体切り出し側がシート厚分だけ削られて接着しろが形成される）。
+        """
+        if not zones:
+            return []
+
+        def resolve_subset(active_subset):
+            if not active_subset:
+                return []
+            resolved = []
+            for z in active_subset:
+                cuts = []
+                for other in active_subset:
+                    if other is not z and other['row_idx'] > z['row_idx']:
+                        cuts.append((other['start'], other['end']))
+                initial = [[z['start'], z['end'], z]]
+                pieces = RibGeneratorEngine.diff_intervals(initial, cuts)
+                for s_sub, e_sub, orig_z in pieces:
+                    zc = dict(orig_z)
+                    zc['orig_start'] = orig_z['start']
+                    zc['orig_end'] = orig_z['end']
+                    zc['start'] = s_sub
+                    zc['end'] = e_sub
+                    resolved.append(zc)
+            resolved.sort(key=lambda p: p['start'])
+
+            # 線形遷移区間の境界厚さを解決
+            for i, z in enumerate(resolved):
+                if z.get('linear', False):
+                    ts = None
+                    for j in range(i - 1, -1, -1):
+                        if not resolved[j].get('linear', False):
+                            ts = float(resolved[j].get('thick', default_thick))
+                            break
+                    if ts is None:
+                        for j in range(i + 1, len(resolved)):
+                            if not resolved[j].get('linear', False):
+                                ts = float(resolved[j].get('thick', default_thick))
+                                break
+                    if ts is None: ts = float(z.get('thick', default_thick))
+
+                    te = None
+                    for j in range(i + 1, len(resolved)):
+                        if not resolved[j].get('linear', False):
+                            te = float(resolved[j].get('thick', default_thick))
+                            break
+                    if te is None:
+                        for j in range(i - 1, -1, -1):
+                            if not resolved[j].get('linear', False):
+                                te = float(resolved[j].get('thick', default_thick))
+                                break
+                    if te is None: te = float(z.get('thick', default_thick))
+
+                    orig_s = z.get('orig_start', z['start'])
+                    orig_e = z.get('orig_end', z['end'])
+                    orig_span = orig_e - orig_s
+                    if orig_span > 1e-6:
+                        u_s = (z['start'] - orig_s) / orig_span
+                        u_e = (z['end'] - orig_s) / orig_span
+                        z['t_start'] = ts * (1.0 - u_s) + te * u_s
+                        z['t_end'] = ts * (1.0 - u_e) + te * u_e
+                    else:
+                        z['t_start'] = ts
+                        z['t_end'] = te
+                else:
+                    th = float(z.get('thick', default_thick))
+                    z['t_start'] = th
+                    z['t_end'] = th
+            return resolved
+
+        active_solids = []
+        active_sheets = []
+        for idx, z in enumerate(zones):
+            act = z.get('act', True)
+            if isinstance(act, str):
+                act = act.strip().lower() in ('true', '1', 'yes')
+            s_val = float(z.get('start', 0.0) or 0.0)
+            e_val = float(z.get('end', 0.0) or 0.0)
+            if act and e_val > s_val:
+                z_type = z.get('type', 'solid')
+                if z_type in ('シート', 'sheet'):
+                    z_type = 'sheet'
+                else:
+                    z_type = 'solid'
+                item = {
+                    'name': z.get('name', chr(ord('A') + idx)),
+                    'row_idx': idx,
+                    'type': z_type,
+                    'start': min(s_val, e_val),
+                    'end': max(s_val, e_val),
+                    'thick': float(z.get('thick', default_thick) or 0.0),
+                    'linear': bool(z.get('linear', False))
+                }
+                if z_type == 'sheet':
+                    active_sheets.append(item)
+                else:
+                    active_solids.append(item)
+
+        resolved_solids = resolve_subset(active_solids)
+        resolved_sheets = resolve_subset(active_sheets)
+
+        return resolved_solids + resolved_sheets
+
+    @staticmethod
+    def get_plank_thickness_at_s(zones: Optional[List[Dict[str, Any]]], s: float, default_thick: float = 0.0) -> float:
+        """
+        コード方向輪郭位置 s (% chord, [-100, 100]) におけるプランク局所厚さを返す。
+        立体切り出しとシートが重複する場合は外形からの最大深さ max(solid, sheet) を返す。
+        """
+        if not zones:
+            return default_thick
+        if len(zones) > 0 and 't_start' in zones[0]:
+            resolved = zones
+        else:
+            resolved = RibGeneratorEngine.resolve_plank_zones(zones, default_thick)
+        solids = [z for z in resolved if z.get('type', 'solid') == 'solid']
+        sheets = [z for z in resolved if z.get('type', 'solid') == 'sheet']
+        t_sol = RibGeneratorEngine.eval_plank_thickness_limit(solids, s, side='right')
+        t_sht = RibGeneratorEngine.eval_plank_thickness_limit(sheets, s, side='right')
+        return max(t_sol, t_sht)
+
+    @staticmethod
+    def eval_plank_thickness_limit(resolved: List[Dict[str, Any]], s: float, side: str = 'right') -> float:
+        """
+        輪郭位置 s (% chord) における左右極限の厚さを評価する。
+        side='left' (s - eps) または side='right' (s + eps)。
+        線形遷移区間内や連続区間では左右極限が一致するため段差が発生せず、
+        非線形区間の境界のみで段差（垂直な崖）を形成できる。
+        """
+        eps = 1e-7
+        s_eval = (s - eps) if side == 'left' else (s + eps)
+        for z in resolved:
+            if z['start'] <= s_eval <= z['end']:
+                if z.get('linear', False):
+                    span = z['end'] - z['start']
+                    u = (s_eval - z['start']) / span if span > 1e-6 else 0.0
+                    return z['t_start'] * (1.0 - u) + z['t_end'] * u
+                else:
+                    return z['thick']
+        return 0.0
+
+    def get_smoothed_guideline(self, x_orig, y_orig, chord, plank_start, plank_end, plank_thick, is_upper, plank_zones=None, plank_stepped_act=False):
         s_orig = (x_orig / chord) * 100.0
         if not is_upper:
             s_orig = -s_orig
-            
-        min_p = min(plank_start, plank_end)
-        max_p = max(plank_start, plank_end)
-        
+
+        resolved = self.resolve_plank_zones(plank_zones, plank_thick) if (plank_stepped_act and plank_zones) else []
+        if resolved:
+            min_p = min(z['start'] for z in resolved)
+            max_p = max(z['end'] for z in resolved)
+        else:
+            min_p = min(plank_start, plank_end)
+            max_p = max(plank_start, plank_end)
+
         ramp_pct = 5.0 
         t_smooth = np.zeros_like(x_orig)
-        
-        if plank_thick != 0:
-            for i, s in enumerate(s_orig):
-                if min_p <= s <= max_p:
-                    t_smooth[i] = plank_thick
-                elif s < min_p and s >= min_p - ramp_pct:
-                    t_smooth[i] = plank_thick * (s - (min_p - ramp_pct)) / ramp_pct
-                elif s > max_p and s <= max_p + ramp_pct:
-                    t_smooth[i] = plank_thick * ((max_p + ramp_pct) - s) / ramp_pct
+
+        for i, s in enumerate(s_orig):
+            if min_p <= s <= max_p:
+                if resolved:
+                    t_smooth[i] = self.get_plank_thickness_at_s(resolved, s, plank_thick)
                 else:
-                    t_smooth[i] = 0.0
-                
+                    t_smooth[i] = plank_thick
+            elif s < min_p and s >= min_p - ramp_pct:
+                t_base = self.get_plank_thickness_at_s(resolved, min_p, plank_thick) if resolved else plank_thick
+                t_smooth[i] = t_base * (s - (min_p - ramp_pct)) / ramp_pct
+            elif s > max_p and s <= max_p + ramp_pct:
+                t_base = self.get_plank_thickness_at_s(resolved, max_p, plank_thick) if resolved else plank_thick
+                t_smooth[i] = t_base * ((max_p + ramp_pct) - s) / ramp_pct
+            else:
+                t_smooth[i] = 0.0
+
         dx = np.gradient(x_orig)
         dy = np.gradient(y_orig)
         norm = np.sqrt(dx**2 + dy**2)
@@ -368,79 +590,228 @@ class RibGeneratorEngine:
         tx = dx / norm
         ty = dy / norm
         nx, ny = (ty, -tx) if is_upper else (-ty, tx)
-        
+
         x_guide = x_orig + nx * t_smooth
         y_guide = y_orig + ny * t_smooth
-        
+
         for i in range(1, len(x_guide)):
             if x_guide[i] <= x_guide[i-1]: 
                 x_guide[i] = x_guide[i-1] + 1e-5
-                    
+
         return x_guide, y_guide
 
-    def apply_plank_offset(self, u_x, u_y, l_x, l_y, start_pct, end_pct, part_start_pct, part_end_pct, thickness, chord):
-        if thickness == 0 or start_pct == end_pct:
-            return u_x, u_y, l_x, l_y, []
+    def apply_plank_offset(self, u_x, u_y, l_x, l_y, start_pct, end_pct, part_start_pct, part_end_pct, thickness, chord, plank_zones=None, plank_stepped_act=False):
+        resolved = self.resolve_plank_zones(plank_zones, thickness) if (plank_stepped_act and plank_zones) else []
+        if not resolved:
+            if thickness == 0 or start_pct == end_pct:
+                return u_x, u_y, l_x, l_y, [], []
+            resolved = [{
+                'name': 'A',
+                'start': min(start_pct, end_pct),
+                'end': max(start_pct, end_pct),
+                'thick': thickness,
+                'linear': False,
+                't_start': thickness,
+                't_end': thickness,
+                'type': 'solid'
+            }]
 
         x_all, y_all, s_all, nx, ny, _ = self.get_loop_curve(u_x, u_y, l_x, l_y, chord)
-        
-        min_p = min(start_pct, end_pct)
-        max_p = max(start_pct, end_pct)
-        
+
+        part_min_p = min(part_start_pct, part_end_pct)
+        part_max_p = max(part_start_pct, part_end_pct)
+
+        solid_resolved = [z for z in resolved if z.get('type', 'solid') == 'solid']
+        sheet_resolved = [z for z in resolved if z.get('type', 'solid') == 'sheet']
+
+        boundary_pts = set()
+        for z in resolved:
+            boundary_pts.add(z['start'])
+            boundary_pts.add(z['end'])
+            if z.get('linear', False):
+                # 線形遷移区間を細かく分割サンプリングしてポリゴン角ばりや解像度不足を防止
+                span = z['end'] - z['start']
+                n_sub = max(10, int(span / 0.1))
+                for sub_s in np.linspace(z['start'], z['end'], n_sub):
+                    boundary_pts.add(float(sub_s))
+
+        boundary_pts.add(part_min_p)
+        boundary_pts.add(part_max_p)
+
         s_new = []
+        sorted_extras = sorted(list(boundary_pts))
         for i in range(len(s_all) - 1):
             s1, s2 = s_all[i], s_all[i+1]
             s_new.append(s1)
-            if s1 < min_p < s2: s_new.append(min_p)
-            if s1 < max_p < s2: s_new.append(max_p)
+            for b in sorted_extras:
+                if s1 < b < s2:
+                    s_new.append(b)
         s_new.append(s_all[-1])
-        s_new = np.array(s_new)
-        
+        s_new = np.array(sorted(list(set(s_new))))
+
         x_new = np.interp(s_new, s_all, x_all)
         y_new = np.interp(s_new, s_all, y_all)
         nx_new = np.interp(s_new, s_all, nx)
         ny_new = np.interp(s_new, s_all, ny)
-        
+
         norm = np.sqrt(nx_new**2 + ny_new**2)
         norm[norm == 0] = 1.0
         nx_new /= norm
         ny_new /= norm
-        
-        mask = (s_new >= min_p) & (s_new <= max_p)
-        
+
+        # リブ外形のオフセット（立体切り出し・シートの最大侵入深さ）
         res_x, res_y = [], []
-        for i in range(len(s_new)):
-            if mask[i] and i > 0 and not mask[i-1]:
-                res_x.append(x_new[i]); res_y.append(y_new[i])
-            if mask[i]:
-                res_x.append(x_new[i] + nx_new[i] * thickness)
-                res_y.append(y_new[i] + ny_new[i] * thickness)
+        n_pts = len(s_new)
+        for i in range(n_pts):
+            s_val = s_new[i]
+            t_sol_l = self.eval_plank_thickness_limit(solid_resolved, s_val, side='left')
+            t_sol_r = self.eval_plank_thickness_limit(solid_resolved, s_val, side='right')
+            t_sht_l = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='left')
+            t_sht_r = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='right')
+
+            t_l = max(t_sol_l, t_sht_l)
+            t_r = max(t_sol_r, t_sht_r)
+
+            if i == 0:
+                res_x.append(x_new[0] + nx_new[0] * t_r)
+                res_y.append(y_new[0] + ny_new[0] * t_r)
+            elif i == n_pts - 1:
+                res_x.append(x_new[-1] + nx_new[-1] * t_l)
+                res_y.append(y_new[-1] + ny_new[-1] * t_l)
             else:
-                res_x.append(x_new[i])
-                res_y.append(y_new[i])
-            if mask[i] and i < len(s_new)-1 and not mask[i+1]:
-                res_x.append(x_new[i]); res_y.append(y_new[i])
-                
+                if abs(t_l - t_r) > 1e-4:
+                    res_x.append(x_new[i] + nx_new[i] * t_l)
+                    res_y.append(y_new[i] + ny_new[i] * t_l)
+                    res_x.append(x_new[i] + nx_new[i] * t_r)
+                    res_y.append(y_new[i] + ny_new[i] * t_r)
+                else:
+                    res_x.append(x_new[i] + nx_new[i] * t_r)
+                    res_y.append(y_new[i] + ny_new[i] * t_r)
+
         res_x, res_y = np.array(res_x), np.array(res_y)
         le_idx = np.argmin(res_x)
         l_x_mod, l_y_mod = res_x[:le_idx+1][::-1], res_y[:le_idx+1][::-1]
         u_x_mod, u_y_mod = res_x[le_idx:], res_y[le_idx:]
-        
-        plank_poly_pts = []
-        part_min_p = min(part_start_pct, part_end_pct)
-        part_max_p = max(part_start_pct, part_end_pct)
-        
-        p_x_out, p_y_out, p_nx, p_ny = self.get_slice_curve(x_all, y_all, s_all, nx, ny, part_min_p, part_max_p)
-        if len(p_x_out) > 0:
-            p_x_in = p_x_out + p_nx * thickness
-            p_y_in = p_y_out + p_ny * thickness
-            p_x = np.concatenate([p_x_out, p_x_in[::-1], [p_x_out[0]]])
-            p_y = np.concatenate([p_y_out, p_y_in[::-1], [p_y_out[0]]])
-            plank_poly_pts = np.column_stack((p_x, p_y))
-        
-        return u_x_mod, u_y_mod, l_x_mod, l_y_mod, plank_poly_pts
 
-    def apply_stringer_grooves(self, rib_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord, spar_x, spar_y, R_mat, stringers_data, plank_start, plank_end, plank_thick):
+        # フォームカッター用プランクポリゴン（立体切り出し - シートの2Dブーリアン差分）
+        # シートと重なる領域はシート厚分だけ削り込んで接着しろ（段差）を形成
+        plank_poly_pts = []
+        if solid_resolved:
+            foam_mask = []
+            for s_val in s_new:
+                tl_sol = self.eval_plank_thickness_limit(solid_resolved, s_val, side='left')
+                tr_sol = self.eval_plank_thickness_limit(solid_resolved, s_val, side='right')
+                tl_sht = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='left')
+                tr_sht = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='right')
+                th_l = max(0.0, tl_sol - tl_sht)
+                th_r = max(0.0, tr_sol - tr_sht)
+                in_part = (part_min_p - 1e-6 <= s_val <= part_max_p + 1e-6)
+                foam_mask.append(in_part and max(th_l, th_r) > 1e-4)
+
+            part_indices = np.where(foam_mask)[0]
+            if len(part_indices) >= 2:
+                p_x_out, p_y_out = [], []
+                p_x_in, p_y_in = [], []
+                n_pi = len(part_indices)
+                for idx in range(n_pi):
+                    orig_i = part_indices[idx]
+                    s_val = s_new[orig_i]
+                    out_l = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='left')
+                    out_r = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='right')
+                    in_l = max(self.eval_plank_thickness_limit(solid_resolved, s_val, side='left'), out_l)
+                    in_r = max(self.eval_plank_thickness_limit(solid_resolved, s_val, side='right'), out_r)
+
+                    if idx == 0:
+                        p_x_out.append(x_new[orig_i] + nx_new[orig_i] * out_r)
+                        p_y_out.append(y_new[orig_i] + ny_new[orig_i] * out_r)
+                        p_x_in.append(x_new[orig_i] + nx_new[orig_i] * in_r)
+                        p_y_in.append(y_new[orig_i] + ny_new[orig_i] * in_r)
+                    elif idx == n_pi - 1:
+                        p_x_out.append(x_new[orig_i] + nx_new[orig_i] * out_l)
+                        p_y_out.append(y_new[orig_i] + ny_new[orig_i] * out_l)
+                        p_x_in.append(x_new[orig_i] + nx_new[orig_i] * in_l)
+                        p_y_in.append(y_new[orig_i] + ny_new[orig_i] * in_l)
+                    else:
+                        if abs(out_l - out_r) > 1e-4:
+                            p_x_out.append(x_new[orig_i] + nx_new[orig_i] * out_l)
+                            p_y_out.append(y_new[orig_i] + ny_new[orig_i] * out_l)
+                            p_x_out.append(x_new[orig_i] + nx_new[orig_i] * out_r)
+                            p_y_out.append(y_new[orig_i] + ny_new[orig_i] * out_r)
+                        else:
+                            p_x_out.append(x_new[orig_i] + nx_new[orig_i] * out_r)
+                            p_y_out.append(y_new[orig_i] + ny_new[orig_i] * out_r)
+
+                        if abs(in_l - in_r) > 1e-4:
+                            p_x_in.append(x_new[orig_i] + nx_new[orig_i] * in_l)
+                            p_y_in.append(y_new[orig_i] + ny_new[orig_i] * in_l)
+                            p_x_in.append(x_new[orig_i] + nx_new[orig_i] * in_r)
+                            p_y_in.append(y_new[orig_i] + ny_new[orig_i] * in_r)
+                        else:
+                            p_x_in.append(x_new[orig_i] + nx_new[orig_i] * in_r)
+                            p_y_in.append(y_new[orig_i] + ny_new[orig_i] * in_r)
+
+                p_x = np.concatenate([p_x_out, np.array(p_x_in)[::-1], [p_x_out[0]]])
+                p_y = np.concatenate([p_y_out, np.array(p_y_in)[::-1], [p_y_out[0]]])
+                plank_poly_pts = np.column_stack((p_x, p_y))
+
+        # シートポリゴン（翼表面外形からシート厚までの領域）
+        sheet_poly_pts = []
+        if sheet_resolved:
+            sheet_mask = []
+            for s_val in s_new:
+                tl_sht = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='left')
+                tr_sht = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='right')
+                sheet_mask.append(max(tl_sht, tr_sht) > 1e-4)
+
+            s_indices = np.where(sheet_mask)[0]
+            if len(s_indices) >= 2:
+                # 連続区間ごとにポリゴン化
+                breaks = np.where(np.diff(s_indices) > 1)[0]
+                starts = np.insert(s_indices[breaks + 1], 0, s_indices[0])
+                ends = np.append(s_indices[breaks], s_indices[-1])
+
+                sheet_polys = []
+                for st_idx, en_idx in zip(starts, ends):
+                    seg_indices = [idx for idx in s_indices if st_idx <= idx <= en_idx]
+                    if len(seg_indices) < 2:
+                        continue
+                    s_x_out = x_new[seg_indices]
+                    s_y_out = y_new[seg_indices]
+                    s_x_in, s_y_in = [], []
+                    n_seg = len(seg_indices)
+                    for k in range(n_seg):
+                        orig_i = seg_indices[k]
+                        s_val = s_new[orig_i]
+                        t_l = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='left')
+                        t_r = self.eval_plank_thickness_limit(sheet_resolved, s_val, side='right')
+                        if k == 0:
+                            s_x_in.append(x_new[orig_i] + nx_new[orig_i] * t_r)
+                            s_y_in.append(y_new[orig_i] + ny_new[orig_i] * t_r)
+                        elif k == n_seg - 1:
+                            s_x_in.append(x_new[orig_i] + nx_new[orig_i] * t_l)
+                            s_y_in.append(y_new[orig_i] + ny_new[orig_i] * t_l)
+                        else:
+                            if abs(t_l - t_r) > 1e-4:
+                                s_x_in.append(x_new[orig_i] + nx_new[orig_i] * t_l)
+                                s_y_in.append(y_new[orig_i] + ny_new[orig_i] * t_l)
+                                s_x_in.append(x_new[orig_i] + nx_new[orig_i] * t_r)
+                                s_y_in.append(y_new[orig_i] + ny_new[orig_i] * t_r)
+                            else:
+                                s_x_in.append(x_new[orig_i] + nx_new[orig_i] * t_r)
+                                s_y_in.append(y_new[orig_i] + ny_new[orig_i] * t_r)
+
+                    sp_x = np.concatenate([s_x_out, np.array(s_x_in)[::-1], [s_x_out[0]]])
+                    sp_y = np.concatenate([s_y_out, np.array(s_y_in)[::-1], [s_y_out[0]]])
+                    sheet_polys.append(np.column_stack((sp_x, sp_y)))
+
+                if len(sheet_polys) == 1:
+                    sheet_poly_pts = sheet_polys[0]
+                elif len(sheet_polys) > 1:
+                    sheet_poly_pts = sheet_polys
+
+        return u_x_mod, u_y_mod, l_x_mod, l_y_mod, plank_poly_pts, sheet_poly_pts
+
+    def apply_stringer_grooves(self, rib_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord, spar_x, spar_y, R_mat, stringers_data, plank_start, plank_end, plank_thick, plank_zones=None, plank_stepped_act=False):
         if not stringers_data or not SHAPELY_AVAILABLE:
             return rib_poly, []
             
@@ -474,8 +845,11 @@ class RibGeneratorEngine:
             vec_t_LE = vec_t_loop if p < 0 else -vec_t_loop
             s_eval = p - 0.1 if p > 0 else p + 0.1
             if p == 0: s_eval = 0
-            is_offset = (min_p <= s_eval <= max_p)
-            local_t = plank_thick if is_offset else 0.0
+            if plank_stepped_act and plank_zones:
+                local_t = self.get_plank_thickness_at_s(plank_zones, s_eval, plank_thick)
+            else:
+                is_offset = (min_p <= s_eval <= max_p)
+                local_t = plank_thick if is_offset else 0.0
             
             eps_out = 5.0
             eps_TE = 1e-3
@@ -541,15 +915,22 @@ class RibGeneratorEngine:
 
     def apply_rib_caps(self, rib_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord, spar_x, spar_y, R_mat,
                        rc1_act, rc1_start, rc1_end, rc1_thick,
-                       rc2_act, rc2_start, rc2_end, rc2_thick):
+                       rc2_act, rc2_start, rc2_end, rc2_thick,
+                       rc1_recess=True, rc2_recess=True):
         if not SHAPELY_AVAILABLE:
-            return rib_poly, ([], [])
+            return rib_poly, ([], []), []
             
         x_all, y_all, s_all, nx, ny, n_lower = self.get_loop_curve(u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord)
         
         cap_pts1, cap_pts2 = [], []
+        cutters = []
         
-        for idx, (act, start_pct, end_pct, cap_thick) in enumerate([(rc1_act, rc1_start, rc1_end, rc1_thick), (rc2_act, rc2_start, rc2_end, rc2_thick)]):
+        caps_info = [
+            (rc1_act, rc1_start, rc1_end, rc1_thick, rc1_recess),
+            (rc2_act, rc2_start, rc2_end, rc2_thick, rc2_recess)
+        ]
+
+        for idx, (act, start_pct, end_pct, cap_thick, recess) in enumerate(caps_info):
             if not act or start_pct == end_pct: continue
             
             min_p = min(start_pct, end_pct)
@@ -558,19 +939,71 @@ class RibGeneratorEngine:
             x_surf, y_surf, nx_surf, ny_surf = self.get_slice_curve(x_all, y_all, s_all, nx, ny, min_p, max_p)
             if len(x_surf) == 0: continue
             
-            in_bound, cap_surf = [], []
-            
-            t = max(cap_thick, 0.1) if cap_thick > 0 else 0.1
-            for i in range(len(x_surf)):
-                p = np.array([x_surf[i], y_surf[i]])
-                n = np.array([nx_surf[i], ny_surf[i]])
+            t = max(cap_thick, 0.05) if cap_thick > 0 else 0.05
+
+            if recess:
+                cap_outer = []
+                cap_inner = []
+                cutter_outer = []
+                cutter_inner = []
+                for i in range(len(x_surf)):
+                    p = np.array([x_surf[i], y_surf[i]])
+                    n = np.array([nx_surf[i], ny_surf[i]])
+                    p_in = p + n * t
+
+                    xi = p[0]
+                    yu = float(np.interp(xi, u_x_orig, u_y_orig))
+                    yl = float(np.interp(xi, l_x_orig, l_y_orig))
+                    is_upper = abs(p[1] - yu) < abs(p[1] - yl)
+
+                    # Determine active recessed cap thicknesses on upper and lower surfaces at station xi
+                    s_u = +(xi / chord) * 100.0
+                    s_l = -(xi / chord) * 100.0
+                    t_u = 0.0
+                    for (ak, sk, ek, tk, rk) in caps_info:
+                        if ak and rk and min(sk, ek) <= s_u <= max(sk, ek):
+                            t_u = max(t_u, max(float(tk), 0.05))
+                    t_l = 0.0
+                    for (ak, sk, ek, tk, rk) in caps_info:
+                        if ak and rk and min(sk, ek) <= s_l <= max(sk, ek):
+                            t_l = max(t_l, max(float(tk), 0.05))
+
+                    # クランピング: 後縁端等で上下キャップ同士や反対側の翼型輪郭と交差しないよう内側の線に収める
+                    if t_u > 0 and t_l > 0:
+                        y_lim = (yu * t_l + yl * t_u) / (t_u + t_l)
+                        if is_upper:
+                            if p_in[1] < y_lim: p_in[1] = y_lim
+                        else:
+                            if p_in[1] > y_lim: p_in[1] = y_lim
+                    elif is_upper:
+                        if p_in[1] < yl: p_in[1] = yl
+                    else:
+                        if p_in[1] > yu: p_in[1] = yu
+
+                    cap_outer.append(p)
+                    cap_inner.append(p_in)
+                    cutter_outer.append(p - n * 2.0)
+                    cutter_inner.append(p_in)
+                cap_geom = cap_outer + cap_inner[::-1]
+                cutter_geom = cutter_outer + cutter_inner[::-1]
                 
-                # nx, ny は内向き法線なので、外側に浮かせるにはマイナスをかける
-                in_bound.append(p - n * 0.1)
-                cap_surf.append(p - n * (0.1 + t))
-                
-            cap_geom = cap_surf + in_bound[::-1]
-            rot_cap = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_geom]
+                rot_cap = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_geom]
+                rot_cutter = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cutter_geom]
+                try:
+                    c_poly = Polygon(rot_cutter).buffer(0)
+                    if c_poly.is_valid and not c_poly.is_empty:
+                        cutters.append(c_poly)
+                except Exception:
+                    pass
+            else:
+                in_bound, cap_surf = [], []
+                for i in range(len(x_surf)):
+                    p = np.array([x_surf[i], y_surf[i]])
+                    n = np.array([nx_surf[i], ny_surf[i]])
+                    in_bound.append(p - n * 0.1)
+                    cap_surf.append(p - n * (0.1 + t))
+                cap_geom = cap_surf + in_bound[::-1]
+                rot_cap = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_geom]
             
             try:
                 cap_poly = Polygon(rot_cap).buffer(0)
@@ -584,7 +1017,15 @@ class RibGeneratorEngine:
                         else: cap_pts2.append(np.array(cap_poly.exterior.coords))
             except Exception: pass
             
-        return rib_poly, (cap_pts1, cap_pts2)
+        if cutters and rib_poly is not None:
+            try:
+                safe_cutters = unary_union(cutters).buffer(0)
+                rib_poly = rib_poly.buffer(0).difference(safe_cutters).buffer(0)
+                if getattr(rib_poly, 'geom_type', '') == 'MultiPolygon':
+                    rib_poly = max(rib_poly.geoms, key=lambda a: a.area)
+            except Exception: pass
+
+        return rib_poly, (cap_pts1, cap_pts2), cutters
 
     def apply_te_balsa(self, rib_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord, spar_x, spar_y, R_mat,
                        te_balsa_act, te_balsa_start, te_balsa_end, te_cut):
@@ -660,9 +1101,12 @@ class RibGeneratorEngine:
         return rib_poly, rot_balsa
 
     def apply_te_caps(self, rib_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, te_cut, cap_thick, spar_x, spar_y, R_mat,
-                      uf_act, uf_w, ur_act, ur_w, lf_act, lf_w, lr_act, lr_w):
+                      uf_act, uf_w, ur_act, ur_w, lf_act, lf_w, lr_act, lr_w,
+                      te_overlap=10.0, chord=1000.0,
+                      rc1_act=False, rc1_start=0.0, rc1_end=0.0, rc1_thick=0.0, rc1_recess=False,
+                      rc2_act=False, rc2_start=0.0, rc2_end=0.0, rc2_thick=0.0, rc2_recess=False):
         if not SHAPELY_AVAILABLE or te_cut <= 0:
-            return rib_poly, []
+            return rib_poly, [], []
             
         u_pts_rev = np.column_stack((u_x_orig[::-1], u_y_orig[::-1]))
         dist_u = np.zeros(len(u_pts_rev))
@@ -675,7 +1119,8 @@ class RibGeneratorEngine:
         groove_polys = []
         cap_pts_list = []
         
-        te_start = te_cut + 10.0 # 後縁材の前縁側位置（+10mmオーバーラップ）
+        # 後縁材の前縁側位置（te_cut + te_overlap）
+        te_front_edge = te_cut + float(te_overlap)
         t = max(cap_thick, 0.1) if cap_thick > 0 else 0.1
         
         def build_cap(pts_rev, dist_arr, is_upper):
@@ -685,8 +1130,10 @@ class RibGeneratorEngine:
             r_w = ur_w if is_upper else lr_w
             
             zones = []
-            if f_act and f_w > 0: zones.append((te_cut + f_w, te_cut, True))
-            if r_act and r_w > 0: zones.append((r_w, 0.0, False))
+            if f_act and f_w > 0:
+                zones.append((te_front_edge, max(0.0, te_front_edge - f_w), True))
+            if r_act and r_w > 0:
+                zones.append((r_w, 0.0, False))
             
             for start_d, end_d, is_front in zones:
                 if start_d <= 0 or start_d <= end_d: continue
@@ -695,7 +1142,7 @@ class RibGeneratorEngine:
                 p_end = np.array([np.interp(end_d, dist_arr, pts_rev[:, 0]), np.interp(end_d, dist_arr, pts_rev[:, 1])])
                 
                 mask = (dist_arr < start_d) & (dist_arr > end_d)
-                inner_pts = pts_rev[mask]
+                inner_pts = pts_rev[mask][::-1]
                 
                 surf_pts = [p_start]
                 if len(inner_pts) > 0: surf_pts.extend(inner_pts)
@@ -706,6 +1153,12 @@ class RibGeneratorEngine:
                 in_bound, out_bound, cap_surf = [], [], []
                 eps_out = 5.0
                 
+                # 弧長に沿った比率（前縁側: 1.0, 後縁先端: 0.0）
+                cum_d = np.zeros(n_pts)
+                cum_d[1:] = np.cumsum(np.linalg.norm(np.diff(surf_pts, axis=0), axis=1))
+                tot_d = cum_d[-1]
+                t_ratio = 1.0 - (cum_d / tot_d) if tot_d > 1e-6 else np.linspace(1.0, 0.0, n_pts)
+
                 for i in range(n_pts):
                     p = surf_pts[i]
                     if i < n_pts - 1: v = surf_pts[i+1] - p
@@ -717,15 +1170,52 @@ class RibGeneratorEngine:
                     if is_upper: n = -n if n[1] < 0 else n
                     else: n = -n if n[1] > 0 else n
                         
+                    s_pct = (p[0] / chord) * 100.0 if is_upper else -(p[0] / chord) * 100.0
+                    rc_offset = 0.0
+                    for (rc_act_i, rc_s, rc_e, rc_th, rc_rec) in [
+                        (rc1_act, rc1_start, rc1_end, rc1_thick, rc1_recess),
+                        (rc2_act, rc2_start, rc2_end, rc2_thick, rc2_recess)
+                    ]:
+                        if rc_act_i and rc_rec:
+                            if min(rc_s, rc_e) <= s_pct <= max(rc_s, rc_e):
+                                rc_offset = max(rc_offset, max(float(rc_th), 0.05))
+
                     if is_front and cap_thick > 0:
-                        in_bound.append(p - n * cap_thick)
-                        cap_surf.append(p)
+                        p_in = p - n * (rc_offset + cap_thick)
+                        xi = p[0]
+                        yu = float(np.interp(xi, u_x_orig, u_y_orig))
+                        yl = float(np.interp(xi, l_x_orig, l_y_orig))
+                        if is_upper and p_in[1] < yl:
+                            p_in[1] = yl
+                        elif not is_upper and p_in[1] > yu:
+                            p_in[1] = yu
+
+                        in_bound.append(p_in)
+                        cap_surf.append(p - n * rc_offset)
+                        out_bound.append(p + n * eps_out)
+                    elif not is_front and cap_thick > 0:
+                        # 後縁後ろキャップ: 前縁側は cap_thick 彫り込み、後縁端では 0 となるテーパー彫り込み
+                        local_cut = cap_thick * float(t_ratio[i])
+                        p_in = p - n * (rc_offset + local_cut)
+                        xi = p[0]
+                        yu = float(np.interp(xi, u_x_orig, u_y_orig))
+                        yl = float(np.interp(xi, l_x_orig, l_y_orig))
+                        ymid = 0.5 * (yu + yl)
+                        if is_upper:
+                            if p_in[1] < yl: p_in[1] = yl
+                            if ur_act and lr_act and p_in[1] < ymid: p_in[1] = ymid
+                        else:
+                            if p_in[1] > yu: p_in[1] = yu
+                            if ur_act and lr_act and p_in[1] > ymid: p_in[1] = ymid
+
+                        in_bound.append(p_in)
+                        cap_surf.append(p - n * rc_offset)
+                        out_bound.append(p + n * eps_out)
                     else:
                         # 後縁側または厚さ0の場合は表面から0.1mm外側に厚みを持たせて浮かせる
                         in_bound.append(p + n * 0.1)
                         cap_surf.append(p + n * (0.1 + t))
-                        
-                    out_bound.append(p + n * eps_out)
+                        out_bound.append(p + n * eps_out)
                 
                 rot_pts = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in in_bound + out_bound[::-1]]
                 cap_geom = cap_surf + in_bound[::-1]
@@ -734,16 +1224,19 @@ class RibGeneratorEngine:
                 try:
                     gp = Polygon(rot_pts).buffer(0)
                     if gp.is_valid and not gp.is_empty:
-                        if is_front and cap_thick > 0: groove_polys.append(gp)
+                        if cap_thick > 0: groove_polys.append(gp)
                         cap_pts_list.append(np.array(rot_cap))
                 except Exception: pass
                 
         build_cap(u_pts_rev, dist_u, True); build_cap(l_pts_rev, dist_l, False)
         if groove_polys:
-            try: rib_poly = rib_poly.buffer(0).difference(unary_union(groove_polys).buffer(0)).buffer(0)
+            try:
+                rib_poly = rib_poly.buffer(0).difference(unary_union(groove_polys).buffer(0)).buffer(0)
+                if getattr(rib_poly, 'geom_type', '') == 'MultiPolygon':
+                    rib_poly = max(rib_poly.geoms, key=lambda a: a.area)
             except Exception: pass
             if getattr(rib_poly, 'geom_type', '') == 'MultiPolygon': rib_poly = max(rib_poly.geoms, key=lambda a: a.area)
-        return rib_poly, cap_pts_list
+        return rib_poly, cap_pts_list, groove_polys
 
     def find_intersection(self, x_start, y_start, slope, curve_x, curve_y, x_dir):
         x_end = np.min(curve_x) if x_dir == -1 else np.max(curve_x)
@@ -1003,6 +1496,9 @@ class RibGeneratorEngine:
         
         tab_centers = []
         warnings_list = []
+        plank_zones_raw = getattr(p, 'plank_zones', None)
+        if plank_zones_raw:
+            warnings_list.extend(self.check_plank_zone_warnings(plank_zones_raw))
         pts1 = self.load_dat(file1)
         pts2 = self.load_dat(file2)
 
@@ -1032,7 +1528,12 @@ class RibGeneratorEngine:
         ))
         final_rib_orig = (scaled_orig - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
 
-        u_x_mod, u_y_mod, l_x_mod, l_y_mod, plank_poly_unrot = self.apply_plank_offset(u_x_orig, u_y_orig, l_x_orig, l_y_orig, plank_start, plank_end, plank_part_start, plank_part_end, plank_thick, chord)
+        u_x_mod, u_y_mod, l_x_mod, l_y_mod, plank_poly_unrot, sheet_poly_unrot = self.apply_plank_offset(
+            u_x_orig, u_y_orig, l_x_orig, l_y_orig,
+            plank_start, plank_end, plank_part_start, plank_part_end, plank_thick, chord,
+            plank_zones=getattr(p, 'plank_zones', None),
+            plank_stepped_act=getattr(p, 'plank_stepped_act', False)
+        )
         
         scaled_mod = np.vstack((
             np.column_stack((u_x_mod[::-1], u_y_mod[::-1])),
@@ -1043,6 +1544,13 @@ class RibGeneratorEngine:
         plank_poly_rot = []
         if len(plank_poly_unrot) > 0:
             plank_poly_rot = (plank_poly_unrot - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
+
+        sheet_poly_rot = []
+        if len(sheet_poly_unrot) > 0:
+            if isinstance(sheet_poly_unrot, list) and len(sheet_poly_unrot) > 0 and isinstance(sheet_poly_unrot[0], (list, np.ndarray)) and len(np.shape(sheet_poly_unrot[0])) == 2:
+                sheet_poly_rot = [(np.array(sp) - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for sp in sheet_poly_unrot]
+            else:
+                sheet_poly_rot = (np.array(sheet_poly_unrot) - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
 
         P_u_rot, P_l_rot = None, None
         P_u_rot_te, P_l_rot_te = None, None
@@ -1096,7 +1604,9 @@ class RibGeneratorEngine:
                 final_rib_mod_poly, stringer_pts_list = self.apply_stringer_grooves(
                     final_rib_mod_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, 
                     chord, spar_x, spar_y, R_mat, stringers_data,
-                    plank_start, plank_end, plank_thick
+                    plank_start, plank_end, plank_thick,
+                    plank_zones=getattr(p, 'plank_zones', None),
+                    plank_stepped_act=getattr(p, 'plank_stepped_act', False)
                 )
 
             # Integrate stringers into plank polygon if requested
@@ -1137,24 +1647,34 @@ class RibGeneratorEngine:
                 except Exception:
                     pass
             
-            if final_rib_mod_poly and (te_cap_uf_act or te_cap_ur_act or te_cap_lf_act or te_cap_lr_act):
-                final_rib_mod_poly, te_cap_pts_list = self.apply_te_caps(
-                    final_rib_mod_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig,
-                    te_cut, te_cap_thick, spar_x, spar_y, R_mat,
-                    te_cap_uf_act, te_cap_uf_w, te_cap_ur_act, te_cap_ur_w,
-                    te_cap_lf_act, te_cap_lf_w, te_cap_lr_act, te_cap_lr_w
-                )
-            
+            rc_cutters = []
             if final_rib_mod_poly and (rc1_act or rc2_act):
-                final_rib_mod_poly, rc_cap_pts_tuple = self.apply_rib_caps(
+                rc1_recess = getattr(p, 'rc1_recess', True)
+                rc2_recess = getattr(p, 'rc2_recess', True)
+                final_rib_mod_poly, rc_cap_pts_tuple, rc_cutters = self.apply_rib_caps(
                     final_rib_mod_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig,
                     chord, spar_x, spar_y, R_mat,
                     rc1_act, rc1_start, rc1_end, rc1_thick,
-                    rc2_act, rc2_start, rc2_end, rc2_thick
+                    rc2_act, rc2_start, rc2_end, rc2_thick,
+                    rc1_recess=rc1_recess, rc2_recess=rc2_recess
                 )
                 rc_cap_pts_list = rc_cap_pts_tuple
             else:
                 rc_cap_pts_list = ([], [])
+
+            te_groove_polys = []
+            if final_rib_mod_poly and (te_cap_uf_act or te_cap_ur_act or te_cap_lf_act or te_cap_lr_act):
+                final_rib_mod_poly, te_cap_pts_list, te_groove_polys = self.apply_te_caps(
+                    final_rib_mod_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig,
+                    te_cut, te_cap_thick, spar_x, spar_y, R_mat,
+                    te_cap_uf_act, te_cap_uf_w, te_cap_ur_act, te_cap_ur_w,
+                    te_cap_lf_act, te_cap_lf_w, te_cap_lr_act, te_cap_lr_w,
+                    te_overlap=te_overlap, chord=chord,
+                    rc1_act=rc1_act, rc1_start=rc1_start, rc1_end=rc1_end, rc1_thick=rc1_thick,
+                    rc1_recess=getattr(p, 'rc1_recess', True),
+                    rc2_act=rc2_act, rc2_start=rc2_start, rc2_end=rc2_end, rc2_thick=rc2_thick,
+                    rc2_recess=getattr(p, 'rc2_recess', True)
+                )
 
             if final_rib_mod_poly and te_balsa_act and not is_carbon:
                 _, te_balsa_pts = self.apply_te_balsa(
@@ -1169,12 +1689,25 @@ class RibGeneratorEngine:
                 orig_airfoil_poly = Polygon(final_rib_orig).buffer(0)
                 te_poly = self.cut_polygon_by_line(orig_airfoil_poly, P_u_rot_te, P_l_rot_te, 'right')
                 final_rib_mod_poly = main_poly
+
+                # 後縁材にリブキャップ削りおよび後縁キャップ削りを適用
+                all_te_cutters = []
+                if rc_cutters:
+                    all_te_cutters.extend(rc_cutters)
+                if te_groove_polys:
+                    all_te_cutters.extend(te_groove_polys)
+
+                if all_te_cutters and getattr(te_poly, 'is_empty', True) == False:
+                    try:
+                        te_poly = te_poly.buffer(0).difference(unary_union(all_te_cutters).buffer(0)).buffer(0)
+                        if getattr(te_poly, 'geom_type', '') == 'MultiPolygon':
+                            te_poly = max(te_poly.geoms, key=lambda a: a.area)
+                    except Exception:
+                        pass
                 if getattr(te_poly, 'is_empty', True) == False:
-                    te_resampled = self.resample_te_polygon(te_poly, P_u_rot_te, P_l_rot_te)
-                    if len(te_resampled) > 0:
-                        te_part_coords = te_resampled
-                    else:
-                        te_part_coords = np.array(te_poly.exterior.coords)
+                    # キャップ彫り込み等がある場合、等間隔リサンプリングで段差が斜めに寝るのを防ぐため、
+                    # te_poly の正確な外周座標をそのまま使用する
+                    te_part_coords = np.array(te_poly.exterior.coords)
                     
             # Removed vertical spar tab logic as it is replaced by E-shape supports in cam_engine.py
 
@@ -1185,8 +1718,16 @@ class RibGeneratorEngine:
             te_part_coords = []
             final_rib_mod_poly = None
 
-        u_x_guide, u_y_guide = self.get_smoothed_guideline(u_x_orig, u_y_orig, chord, plank_start, plank_end, plank_thick, True)
-        l_x_guide, l_y_guide = self.get_smoothed_guideline(l_x_orig, l_y_orig, chord, plank_start, plank_end, plank_thick, False)
+        u_x_guide, u_y_guide = self.get_smoothed_guideline(
+            u_x_orig, u_y_orig, chord, plank_start, plank_end, plank_thick, True,
+            plank_zones=getattr(p, 'plank_zones', None),
+            plank_stepped_act=getattr(p, 'plank_stepped_act', False)
+        )
+        l_x_guide, l_y_guide = self.get_smoothed_guideline(
+            l_x_orig, l_y_orig, chord, plank_start, plank_end, plank_thick, False,
+            plank_zones=getattr(p, 'plank_zones', None),
+            plank_stepped_act=getattr(p, 'plank_stepped_act', False)
+        )
         
         scaled_guide = np.vstack((
             np.column_stack((u_x_guide[::-1], u_y_guide[::-1])),
@@ -1761,7 +2302,8 @@ class RibGeneratorEngine:
             xb_r_active, [xb['abs_ct'] for xb in active_xbs], xb_r_skipped, [xb['abs_ct'] for xb in skipped_xbs], 
             warnings_list, plank_poly_rot, te_part_coords, c_b1, hole_b1, c_b2, hole_b2, 
             diag_poly_pts_list, final_rib_orig, stringer_pts_list, te_cap_pts_list, rc_cap_pts_list,
-            tab_centers, te_balsa_pts, te_balsa_holes, spar_hole_dia, spar_hole_dv
+            tab_centers, te_balsa_pts, te_balsa_holes, spar_hole_dia, spar_hole_dv, plank_thick,
+            sheet_poly_rot
         )
 
     @staticmethod
@@ -1906,22 +2448,39 @@ class RibGeneratorEngine:
         dv = dv_root + (dv_tip - dv_root) * t
         return dh, dv
 
+    @staticmethod
+    def get_plank_thickness_at_y(p: Dict[str, Any], y: float, default_thick: float = 3.0) -> float:
+        """
+        後方互換用：プランクの代表厚さ (mm) を返す。
+        """
+        plank_zones = p.get('plank_zones')
+        if plank_zones:
+            active = [z for z in plank_zones if z.get('act', True)]
+            if active:
+                return max(float(z.get('thick', default_thick) or 0.0) for z in active)
+        return float(p.get('plank_thick', default_thick) or default_thick)
+
     def get_local_params(self, p: Dict[str, Any], y_local: float, y_mid_global: Optional[float] = None) -> Tuple[float, float, float, float, float, float]:
         is_center = p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
         # 根リブ基準: y_local がそのまま根リブからの距離 (Center翼の場合は中心からの距離)
         y_global = y_local
         y_check = y_mid_global if y_mid_global is not None else y_global
+        wing_span = float(p.get('wing_span', 0.0) or 0.0)
+        chord_root = float(p.get('chord_root', 1000.0) or 1000.0)
+        chord_tip = float(p.get('chord_tip', 1000.0) or 1000.0)
+        spar_pos_root = float(p.get('spar_pos_root', 30.0) or 30.0)
+        spar_pos_tip = float(p.get('spar_pos_tip', 30.0) or 30.0)
         if is_center:
-            half_span = p.get('wing_span', 0.0) / 2.0 if p.get('wing_span', 0.0) > 0 else 1.0
+            half_span = wing_span / 2.0 if wing_span > 0 else 1.0
             t = min(max(abs(y_local) / half_span, 0.0), 1.0)
         else:
-            t = y_local / p['wing_span'] if p.get('wing_span', 0.0) > 0 else 0
-        chord = max(p['chord_root'] * (1 - t) + p['chord_tip'] * t, 1.0)  # Prevent extremely small/zero chords
-        spar_pct = p['spar_pos_root'] * (1 - t) + p['spar_pos_tip'] * t
-        base_aoa = p.get('base_aoa', 0.0)
-        washout_root = p.get('washout_root', 0.0)
-        washout_tip = p.get('washout_tip', 0.0)
-        washout_exp = p.get('washout_exp', 1.0)
+            t = y_local / wing_span if wing_span > 0 else 0
+        chord = max(chord_root * (1 - t) + chord_tip * t, 1.0)  # Prevent extremely small/zero chords
+        spar_pct = spar_pos_root * (1 - t) + spar_pos_tip * t
+        base_aoa = float(p.get('base_aoa', 0.0) or 0.0)
+        washout_root = float(p.get('washout_root', 0.0) or 0.0)
+        washout_tip = float(p.get('washout_tip', 0.0) or 0.0)
+        washout_exp = float(p.get('washout_exp', 1.0) or 1.0)
         local_washout = washout_root + (washout_tip - washout_root) * (t ** washout_exp)
         # 正の迎角 (base_aoa) からねじり下げ (local_washout) を差し引いた局所幾何迎角
         local_aoa = base_aoa - local_washout
@@ -1982,7 +2541,7 @@ class RibGeneratorEngine:
         if None in b1: b1 = (0.0, 0.0, -1.0)
         if None in b2: b2 = (0.0, 0.0, -1.0)
 
-        te_cut_val = te_cut_override if te_cut_override is not None else p['te_cut']
+        te_cut_val = float(te_cut_override if te_cut_override is not None else p.get('te_cut', 0.0))
 
         diag_params = []
         if p.get('diag1_active') and p.get('diag1_range') and p['diag1_range'][0] <= y_global_e and y_global_s <= p['diag1_range'][1]:
@@ -2007,6 +2566,15 @@ class RibGeneratorEngine:
         if None in (front_dx_root, front_dx_tip, front_dy_root, front_dy_tip):
             p['front_spar_dia'] = -1.0
             front_dx_root = front_dx_tip = front_dy_root = front_dy_tip = 0.0
+        else:
+            try:
+                front_dx_root = float(front_dx_root)
+                front_dx_tip = float(front_dx_tip)
+                front_dy_root = float(front_dy_root)
+                front_dy_tip = float(front_dy_tip)
+            except (ValueError, TypeError):
+                p['front_spar_dia'] = -1.0
+                front_dx_root = front_dx_tip = front_dy_root = front_dy_tip = 0.0
 
         front_dx = front_dx_root * (1 - blend) + front_dx_tip * blend
         front_dy = front_dy_root * (1 - blend) + front_dy_tip * blend
@@ -2023,6 +2591,15 @@ class RibGeneratorEngine:
         if None in (rear_dx_root, rear_dx_tip, rear_dy_root, rear_dy_tip):
             p['rear_spar_dia'] = -1.0
             rear_dx_root = rear_dx_tip = rear_dy_root = rear_dy_tip = 0.0
+        else:
+            try:
+                rear_dx_root = float(rear_dx_root)
+                rear_dx_tip = float(rear_dx_tip)
+                rear_dy_root = float(rear_dy_root)
+                rear_dy_tip = float(rear_dy_tip)
+            except (ValueError, TypeError):
+                p['rear_spar_dia'] = -1.0
+                rear_dx_root = rear_dx_tip = rear_dy_root = rear_dy_tip = 0.0
 
         rear_dx = rear_dx_root * (1 - blend) + rear_dx_tip * blend
         rear_dy = rear_dy_root * (1 - blend) + rear_dy_tip * blend
@@ -2110,6 +2687,20 @@ class RibGeneratorEngine:
                 te_balsa_act = False
 
         dh_local, dv_local = self.get_main_spar_dia_at_y(p, y_global_mid)
+        stepped_act = p.get('plank_stepped_act', False)
+        if isinstance(stepped_act, str):
+            stepped_act = stepped_act.strip().lower() in ('true', '1', 'yes')
+        plank_zones = p.get('plank_zones')
+        active_zones = self.resolve_plank_zones(plank_zones, float(p.get('plank_thick', 3.0) or 3.0)) if (stepped_act and plank_zones) else []
+        if active_zones:
+            p_start = min(z['start'] for z in active_zones)
+            p_end = max(z['end'] for z in active_zones)
+            p_thick = max(z['thick'] for z in active_zones)
+        else:
+            p_start = float(p.get('plank_start', -10.0))
+            p_end = float(p.get('plank_end', 65.0))
+            p_thick = float(p.get('plank_thick', 3.0))
+
         params_obj = RibParameters(
             file1=p['file1'], file2=p['file2'], blend_ratio=blend, chord=chord, spar_pct=spar_pct, washout_deg=washout,
             spar_hole_dia=dh_local, spar_hole_dv=dv_local, rear_dx=rear_dx, rear_dy=rear_dy, rear_dia=rear_dia,
@@ -2119,19 +2710,21 @@ class RibGeneratorEngine:
             truss_scale_rear_list=[float(x) for x in str(p.get('truss_scale_rear', '')).split(',') if x.strip()],
             beam_width=active_beam, margin_spar=p['margin_spar'], margin_bolt=p['margin_bolt'], margin_outer=active_margin,
             truss_fillet=p['truss_fillet'], min_hole_dia=p['min_hole_dia'], xb_t_list=xb_t_list, x_dia=x_dia,
-            plank_start=p['plank_start'], plank_end=p['plank_end'],
-            plank_part_start=p.get('plank_part_start', p['plank_start']),
-            plank_part_end=p.get('plank_part_end', p['plank_end']),
-            plank_thick=p['plank_thick'], stringers_data=p['stringers_data'], te_cut=te_cut_val,
+            plank_start=p_start, plank_end=p_end,
+            plank_part_start=float(p.get('plank_part_start', p_start) if p.get('plank_part_start') not in (None, '') else p_start),
+            plank_part_end=float(p.get('plank_part_end', p_end) if p.get('plank_part_end') not in (None, '') else p_end),
+            plank_thick=p_thick, stringers_data=p['stringers_data'], te_cut=te_cut_val,
             te_overlap=float(p.get('te_overlap', 10.0)),
             apply_safe_margin=p['safe_margin_var'],
-            te_cap_uf_act=p['te_cap_uf_act'], te_cap_uf_w=p['te_cap_uf_w'],
-            te_cap_ur_act=p['te_cap_ur_act'], te_cap_ur_w=p['te_cap_ur_w'],
-            te_cap_lf_act=p['te_cap_lf_act'], te_cap_lf_w=p['te_cap_lf_w'],
-            te_cap_lr_act=p['te_cap_lr_act'], te_cap_lr_w=p['te_cap_lr_w'],
-            te_cap_thick=p['te_cap_thick'],
-            rc1_act=p['rc1_act'], rc1_start=p['rc1_start'], rc1_end=p['rc1_end'], rc1_thick=p['rc1_thick'],
-            rc2_act=p['rc2_act'], rc2_start=p['rc2_start'], rc2_end=p['rc2_end'], rc2_thick=p['rc2_thick'],
+            te_cap_uf_act=bool(p.get('te_cap_uf_act', False)), te_cap_uf_w=float(p.get('te_cap_uf_w', 10.0)),
+            te_cap_ur_act=bool(p.get('te_cap_ur_act', False)), te_cap_ur_w=float(p.get('te_cap_ur_w', 15.0)),
+            te_cap_lf_act=bool(p.get('te_cap_lf_act', False)), te_cap_lf_w=float(p.get('te_cap_lf_w', 10.0)),
+            te_cap_lr_act=bool(p.get('te_cap_lr_act', False)), te_cap_lr_w=float(p.get('te_cap_lr_w', 15.0)),
+            te_cap_thick=float(p.get('te_cap_thick', 0.25)),
+            rc1_act=bool(p.get('rc1_act', False)), rc1_start=float(p.get('rc1_start', 0.0)), rc1_end=float(p.get('rc1_end', 0.0)), rc1_thick=float(p.get('rc1_thick', 1.0)),
+            rc1_recess=bool(p.get('rc1_recess', True)),
+            rc2_act=bool(p.get('rc2_act', False)), rc2_start=float(p.get('rc2_start', 0.0)), rc2_end=float(p.get('rc2_end', 0.0)), rc2_thick=float(p.get('rc2_thick', 1.0)),
+            rc2_recess=bool(p.get('rc2_recess', True)),
             te_balsa_act=te_balsa_act,
             te_balsa_start=float(p.get('te_balsa_start', -90.0)),
             te_balsa_end=float(p.get('te_balsa_end', 90.0)),
@@ -2145,13 +2738,20 @@ class RibGeneratorEngine:
             tabs_active=p.get('tabs_active', True),
             truss_tab_width=float(p.get('truss_tab_width', '4.0')),
             le_interp_active=p.get('le_interp_active', False),
-            le_interp_range=p.get('le_interp_range', 10.0),
-            le_interp_divisions=int(p.get('le_interp_divisions', 50))
+            le_interp_range=float(p.get('le_interp_range', 10.0)),
+            le_interp_divisions=int(p.get('le_interp_divisions', 50)),
+            plank_zones=active_zones if stepped_act else None,
+            plank_stepped_act=bool(stepped_act)
         )
         
-        return self.generate_single_rib(params_obj)
+        res = self.generate_single_rib(params_obj)
+        if stepped_act and plank_zones:
+            sheet_warns = self.check_plank_zone_warnings(plank_zones)
+            if sheet_warns:
+                res = res._replace(warnings_list=list(res.warnings_list) + sheet_warns)
+        return res
 
-    def export_dxf(self, filepath, origin, rib_pts, c_m, d_m, c_f, d_f, c_r, d_r, truss_holes, xb_centers, d_xb, plank_poly, te_part, c_b1, d_b1, hole_b1, c_b2, d_b2, hole_b2, diag_poly_pts_list, te_cap_pts_list=None, rc_cap_pts_list=None, jig_pts=None, doc=None, msp=None, offset=(0,0), layer_flags=None, te_balsa_pts=None, te_balsa_holes=None):
+    def export_dxf(self, filepath, origin, rib_pts, c_m, d_m, c_f, d_f, c_r, d_r, truss_holes, xb_centers, d_xb, plank_poly, te_part, c_b1, d_b1, hole_b1, c_b2, d_b2, hole_b2, diag_poly_pts_list, te_cap_pts_list=None, rc_cap_pts_list=None, jig_pts=None, doc=None, msp=None, offset=(0,0), layer_flags=None, te_balsa_pts=None, te_balsa_holes=None, hole_m=None):
         if ezdxf is None: raise ImportError("ezdxf is required.")
         if layer_flags is None:
             layer_flags = {}
@@ -2194,7 +2794,10 @@ class RibGeneratorEngine:
             if len(rib_pts) > 0: msp.add_lwpolyline(shift_poly(rib_pts), close=True, dxfattribs={'layer': 'RIB_OUTLINE'})
         
         if layer_flags.get('dxf_layer_holes', True):
-            if d_m >= 0: msp.add_circle(center=shift(c_m), radius=d_m/2.0, dxfattribs={'layer': 'HOLES'})
+            if hole_m is not None and len(hole_m) >= 3:
+                msp.add_lwpolyline(shift_poly(hole_m), close=True, dxfattribs={'layer': 'HOLES'})
+            elif d_m >= 0:
+                msp.add_circle(center=shift(c_m), radius=d_m/2.0, dxfattribs={'layer': 'HOLES'})
             if d_f >= 0: msp.add_circle(center=shift(c_f), radius=d_f/2.0, dxfattribs={'layer': 'HOLES'})
             if d_r >= 0: msp.add_circle(center=shift(c_r), radius=d_r/2.0, dxfattribs={'layer': 'HOLES'})
             if d_b1 >= 0: msp.add_circle(center=shift(c_b1), radius=d_b1/2.0, dxfattribs={'layer': 'HOLES'})
@@ -2260,12 +2863,648 @@ class RibGeneratorEngine:
         if save_required:
             doc.saveas(filepath)
         
-    def generate_jig_at_y(self, p, y_local: float, return_full=False):
+    def generate_split_jig_at_y(self, p, y_local: float, c_m, d_m, dv_m, c_f, d_f, c_r, d_r, te_x_arr, te_y_arr, j_idx=0, wing_name=""):
+        """
+        分割ジグ（ベースプレート＋各支持部F/M/R/TE＋ジグ足2個）を生成。
+        各支持部を分割し、ベースプレートの標準グリッド穴（φ4.2）にネジ止め固定。
+        ジグ足（169x75, スロット9x30）をベースプレート下面のスロット（145.5mm, 835.5mm）に嵌合。
+        """
+        import numpy as np
+
+        def _safe_f(val, def_v=0.0):
+            try:
+                if val is None or val == "":
+                    return float(def_v)
+                return float(val)
+            except Exception:
+                return float(def_v)
+
+        t_jig = _safe_f(p.get('jig_thickness'), 9.0)
+        base_height = _safe_f(p.get('jig_base_height'), 100.0)
+
+        # ベースプレート諸元 (default_params.jsonから取得可能、初期値は画像に完全準拠)
+        L_bp = _safe_f(p.get('jig_base_plate_length'), 900.0)
+        H_bp = _safe_f(p.get('jig_base_plate_height'), 60.0)
+        hole_dia = _safe_f(p.get('jig_base_hole_dia'), 4.2)
+        hole_r = hole_dia / 2.0
+        hole_start_x = _safe_f(p.get('jig_base_hole_start_x'), 20.0)
+        hole_pitch_x = _safe_f(p.get('jig_base_hole_pitch_x'), 40.0)
+        hole_y1_rel = _safe_f(p.get('jig_base_hole_y1'), 20.0)
+        hole_y2_rel = _safe_f(p.get('jig_base_hole_y2'), 40.0)
+        s1_center_rel = _safe_f(p.get('jig_base_slot1_x'), 145.5)
+        s2_center_rel = _safe_f(p.get('jig_base_slot2_x'), 835.5)
+        slot_w = _safe_f(p.get('jig_base_slot_width'), t_jig)
+        slot_d = _safe_f(p.get('jig_base_slot_depth'), 30.0)
+
+        # ジグ足諸元
+        foot_w = _safe_f(p.get('jig_foot_width'), 169.0)
+        foot_h = _safe_f(p.get('jig_foot_height'), 75.0)
+        foot_slot_w = _safe_f(p.get('jig_foot_slot_width'), t_jig)
+        foot_slot_d = _safe_f(p.get('jig_foot_slot_depth'), 30.0)
+
+        # ピラー形状
+        angle_deg = _safe_f(p.get('jig_pillar_angle'), 75.0)
+        wall_thick = _safe_f(p.get('jig_wall_thickness'), 15.0)
+        stopper_h = _safe_f(p.get('jig_te_stopper_height'), 10.0)
+        text_h = _safe_f(p.get('jig_text_height'), 10.0)
+
+        # 最低点（翼型・スパー・後縁）の評価
+        all_ys = [c_m[1] - dv_m / 2.0]
+        if d_f >= 0:
+            all_ys.append(c_f[1] - d_f / 2.0)
+        if d_r >= 0:
+            all_ys.append(c_r[1] - d_r / 2.0)
+        if len(te_y_arr) > 0:
+            all_ys.extend([float(y) for y in te_y_arr])
+        min_feature_y = min(all_ys) if all_ys else (c_m[1] - 50.0)
+
+        # ベースプレート下面が翼型最下点より十分下（+20mmマージン）に来るよう安全クランプ
+        min_req_drop = (c_m[1] - min_feature_y) + 20.0
+        eff_base_height = max(base_height, min_req_drop)
+
+        # 座標系の基準位置
+        bp_y0 = c_m[1] - eff_base_height
+        bp_y1 = bp_y0 + H_bp
+        y_h1 = bp_y0 + hole_y1_rel
+        y_h2 = bp_y0 + hole_y2_rel
+
+        # ベースプレート開始X (前桁基準 or 主桁基準 + コード方向オフセット)
+        chord_offset = _safe_f(p.get('jig_base_chord_offset'), 0.0)
+        if d_f >= 0:
+            cf_offset = _safe_f(p.get('jig_base_cf_offset'), 108.10)
+            bp_x0 = c_f[0] - cf_offset + chord_offset
+        else:
+            cm_offset = _safe_f(p.get('jig_base_cm_offset'), 408.10)
+            bp_x0 = c_m[0] - cm_offset + chord_offset
+        bp_x1 = bp_x0 + L_bp
+
+        # スロット中心 (ワールド座標)
+        s1_cx = bp_x0 + s1_center_rel
+        s2_cx = bp_x0 + s2_center_rel
+
+        # ベースプレート標準穴グリッド (21組 = 42穴)
+        if abs(L_bp - 900.0) < 1.0 and abs(hole_pitch_x - 40.0) < 0.1:
+            grid_rel = [20.0, 60.0, 100.0, 200.0, 240.0, 280.0, 320.0, 360.0, 400.0, 440.0, 480.0, 520.0, 560.0, 600.0, 640.0, 680.0, 720.0, 760.0, 800.0, 860.0, 880.0]
+        else:
+            grid_rel = []
+            cur_x = hole_start_x
+            while cur_x <= L_bp - hole_start_x:
+                if not (abs(cur_x - s1_center_rel) < slot_w / 2.0 + 15.0 or abs(cur_x - s2_center_rel) < slot_w / 2.0 + 15.0):
+                    grid_rel.append(cur_x)
+                cur_x += hole_pitch_x
+
+        bp_holes = []
+        for xr in grid_rel:
+            bp_holes.append((bp_x0 + xr, y_h1, hole_r))
+            bp_holes.append((bp_x0 + xr, y_h2, hole_r))
+
+        # ベースプレートポリゴン (組立位置)
+        s1_l, s1_r = s1_cx - slot_w / 2.0, s1_cx + slot_w / 2.0
+        s2_l, s2_r = s2_cx - slot_w / 2.0, s2_cx + slot_w / 2.0
+        bp_poly_assembled = [
+            (bp_x0, bp_y1),
+            (bp_x1, bp_y1),
+            (bp_x1, bp_y0),
+            (s2_r, bp_y0),
+            (s2_r, bp_y0 + slot_d),
+            (s2_l, bp_y0 + slot_d),
+            (s2_l, bp_y0),
+            (s1_r, bp_y0),
+            (s1_r, bp_y0 + slot_d),
+            (s1_l, bp_y0 + slot_d),
+            (s1_l, bp_y0),
+            (bp_x0, bp_y0),
+            (bp_x0, bp_y1)
+        ]
+
+        # ジグ足 (単体ポリゴン: (0, 0)基準)
+        foot_poly_unit = [
+            (0.0, foot_h),
+            (foot_w/2.0 - foot_slot_w/2.0, foot_h),
+            (foot_w/2.0 - foot_slot_w/2.0, foot_h - foot_slot_d),
+            (foot_w/2.0 + foot_slot_w/2.0, foot_h - foot_slot_d),
+            (foot_w/2.0 + foot_slot_w/2.0, foot_h),
+            (foot_w, foot_h),
+            (foot_w, 0.0),
+            (0.0, 0.0),
+            (0.0, foot_h)
+        ]
+
+        # 組立時のジグ足位置 (ベースプレート下面スロットに90度直交で嵌合)
+        # 側面図（XY平面）では板厚(slot_w)分の矩形断面として現れる
+        # スロット同士（深さ各30mm）が嵌合するため、ベースプレート上端とジグ足上端が揃う (flush)
+        foot_top_y = bp_y1
+        foot_bot_y = bp_y1 - foot_h
+        foot1_poly_assembled = [
+            (s1_l, foot_top_y),
+            (s1_r, foot_top_y),
+            (s1_r, foot_bot_y),
+            (s1_l, foot_bot_y),
+            (s1_l, foot_top_y)
+        ]
+        foot2_poly_assembled = [
+            (s2_l, foot_top_y),
+            (s2_r, foot_top_y),
+            (s2_r, foot_bot_y),
+            (s2_l, foot_bot_y),
+            (s2_l, foot_top_y)
+        ]
+
+        # --- 各支持部の生成 ---
+        wname = str(wing_name or p.get('wing_name', '')).strip()
+        j_label = f"No.{j_idx+1}"
+        coord_label = f"{y_local:.0f}mm"
+
+        # スロット溝 (ワールド座標)
+        s1_l, s1_r = s1_cx - slot_w / 2.0, s1_cx + slot_w / 2.0
+        s2_l, s2_r = s2_cx - slot_w / 2.0, s2_cx + slot_w / 2.0
+        slot_intervals = [(s1_l, s1_r), (s2_l, s2_r)]
+
+        # スロット溝回避のための局所ピラー角度調整ヘルパー (90度超えのオーバーハングも許容)
+        def _adjust_pillar_for_slots(top_l, top_r, base_l, base_r, cx):
+            limit_l = None
+            limit_r = None
+            for sl, sr in slot_intervals:
+                if cx <= sl:
+                    if limit_r is None or sl < limit_r:
+                        limit_r = sl
+                    if base_r > sl:
+                        base_r = sl
+                elif cx >= sr:
+                    if limit_l is None or sr > limit_l:
+                        limit_l = sr
+                    if base_l < sr:
+                        base_l = sr
+            return base_l, base_r, limit_l, limit_r
+
+        # 支持部の4つのボルト穴選択ヘルパー (一番遠い2列×上下2穴 = 計4穴、スロット境界を厳守)
+        def _select_4_farthest_holes(base_l, base_r, center_hint=None, limit_l=None, limit_r=None):
+            all_cols = [bp_x0 + xr for xr in grid_rel]
+            cand_cols = [c for c in all_cols if base_l + 8.0 <= c <= base_r - 8.0]
+            if limit_l is not None:
+                cand_cols = [c for c in cand_cols if c >= limit_l + 8.0]
+            if limit_r is not None:
+                cand_cols = [c for c in cand_cols if c <= limit_r - 8.0]
+
+            if len(cand_cols) >= 2:
+                col_left = min(cand_cols)
+                col_right = max(cand_cols)
+            elif len(cand_cols) == 1:
+                c0 = cand_cols[0]
+                allowed = [c for c in all_cols if (limit_l is None or c >= limit_l + 8.0) and (limit_r is None or c <= limit_r - 8.0) and c != c0]
+                sorted_cols = sorted(allowed, key=lambda c: abs(c - c0))
+                c1 = sorted_cols[0] if sorted_cols else c0
+                col_left = min(c0, c1)
+                col_right = max(c0, c1)
+            else:
+                cx = center_hint if center_hint is not None else (base_l + base_r) / 2.0
+                allowed = [c for c in all_cols if (limit_l is None or c >= limit_l + 8.0) and (limit_r is None or c <= limit_r - 8.0)]
+                sorted_cols = sorted(allowed, key=lambda c: abs(c - cx))
+                c0 = sorted_cols[0] if sorted_cols else all_cols[0]
+                c1 = sorted_cols[1] if len(sorted_cols) > 1 else c0
+                col_left = min(c0, c1)
+                col_right = max(c0, c1)
+
+            holes = [
+                (col_left, y_h1, hole_r),
+                (col_left, y_h2, hole_r),
+                (col_right, y_h1, hole_r),
+                (col_right, y_h2, hole_r)
+            ]
+            return holes, col_left, col_right
+
+        # CNC彫り込み文字のボルト穴・境界回避ヘルパー (文字高固定・穴完全回避・部品ポリゴン内完全収容)
+        def _safe_text_pos(holes, pref_x, pref_y, text, th, poly_pts):
+            from shapely.geometry import Polygon, box, LineString
+            from core.stroke_font import get_text_bounds
+
+            poly_obj = Polygon(poly_pts)
+            safe_area = poly_obj.buffer(-1.5)
+
+            def is_valid(cx, cy, t_str, h_val):
+                bx0, bx1, by0, by1 = get_text_bounds(t_str, cx, cy, char_height=h_val, align="center")
+                t_box = box(bx0, by0, bx1, by1)
+                if not safe_area.contains(t_box):
+                    return False
+                for hx, hy, hr in holes:
+                    if (bx0 - hr - 2.0 <= hx <= bx1 + hr + 2.0) and (by0 - hr - 2.0 <= hy <= by1 + hr + 2.0):
+                        return False
+                return True
+
+            if is_valid(pref_x, pref_y, text, th):
+                return pref_x, pref_y, text, th
+
+            text_candidates = [
+                text,
+                text.replace('\n', ' ')
+            ]
+            words = text.replace('\n', ' ').split()
+            if len(words) >= 4:
+                text_candidates.append(words[0] + '\n' + ' '.join(words[1:-1]) + '\n' + words[-1])
+
+            part_min_x = min(p[0] for p in poly_pts)
+            part_max_x = max(p[0] for p in poly_pts)
+            part_min_y = min(p[1] for p in poly_pts)
+            part_max_y = max(p[1] for p in poly_pts)
+
+            y_steps = [
+                pref_y,
+                (part_min_y + part_max_y) / 2.0,
+                pref_y - 10.0,
+                pref_y + 10.0,
+                0.0, 5.0, 10.0, 15.0, 20.0, 25.0, -10.0, -20.0
+            ]
+
+            for test_h in [th, max(6.0, th * 0.85), max(6.0, th * 0.70)]:
+                for t_cand in text_candidates:
+                    for y_test in y_steps:
+                        if part_min_y + test_h < y_test < part_max_y - test_h:
+                            h_line = LineString([(part_min_x - 10, y_test), (part_max_x + 10, y_test)])
+                            inter = h_line.intersection(safe_area)
+                            if not inter.is_empty:
+                                if inter.geom_type == 'LineString':
+                                    cx_slice = (inter.bounds[0] + inter.bounds[2]) / 2.0
+                                    if is_valid(cx_slice, y_test, t_cand, test_h):
+                                        return cx_slice, y_test, t_cand, test_h
+                                    if is_valid((cx_slice + inter.bounds[2]) / 2.0, y_test, t_cand, test_h):
+                                        return (cx_slice + inter.bounds[2]) / 2.0, y_test, t_cand, test_h
+                                    if is_valid((cx_slice + inter.bounds[0]) / 2.0, y_test, t_cand, test_h):
+                                        return (cx_slice + inter.bounds[0]) / 2.0, y_test, t_cand, test_h
+                                elif inter.geom_type == 'MultiLineString':
+                                    for line_seg in inter.geoms:
+                                        cx_seg = (line_seg.bounds[0] + line_seg.bounds[2]) / 2.0
+                                        if is_valid(cx_seg, y_test, t_cand, test_h):
+                                            return cx_seg, y_test, t_cand, test_h
+
+            return pref_x, pref_y, text, th
+
+        raw_supports = []
+
+        # 1. 前桁支持部 (F)
+        if d_f >= 0:
+            f_top_y = c_f[1] + d_f / 2.0 + 3.0
+            f_top_l = c_f[0] - d_f / 2.0 - wall_thick
+            f_top_r = c_f[0] + d_f / 2.0 + wall_thick
+            f_notch_bot = c_f[1] - d_f / 2.0
+            dy_f = f_top_y - bp_y1
+            dx_f = dy_f / np.tan(np.radians(angle_deg)) if dy_f > 0 else 0.0
+
+            f_base_l = f_top_l - dx_f
+            f_base_r = f_top_r + dx_f
+            f_base_l, f_base_r, f_lim_l, f_lim_r = _adjust_pillar_for_slots(f_top_l, f_top_r, f_base_l, f_base_r, c_f[0])
+
+            f_holes, col_l, col_r = _select_4_farthest_holes(f_base_l, f_base_r, center_hint=c_f[0], limit_l=f_lim_l, limit_r=f_lim_r)
+            f_base_l = min(f_base_l, col_l - 15.0)
+            f_base_r = max(f_base_r, col_r + 15.0)
+            if f_lim_l is not None:
+                f_base_l = max(f_base_l, f_lim_l)
+            if f_lim_r is not None:
+                f_base_r = min(f_base_r, f_lim_r)
+
+            f_pts = [
+                (f_base_l, bp_y0),
+                (f_base_l, bp_y1),
+                (f_top_l, f_top_y),
+                (c_f[0] - d_f/2.0, f_top_y),
+                (c_f[0] - d_f/2.0, f_notch_bot),
+                (c_f[0] + d_f/2.0, f_notch_bot),
+                (c_f[0] + d_f/2.0, f_top_y),
+                (f_top_r, f_top_y),
+                (f_base_r, bp_y1),
+                (f_base_r, bp_y0),
+                (f_base_l, bp_y0)
+            ]
+            f_text = f"{wname}\n{j_label} F\n{coord_label}"
+            f_text_y = (max(bp_y1, y_h2 + 15.0) + f_notch_bot) / 2.0 if f_notch_bot > y_h2 + 25.0 else (max(bp_y1, y_h2 + 15.0) + f_top_y) / 2.0
+            tx_f, ty_f, f_text, f_th = _safe_text_pos(f_holes, (col_l + col_r) / 2.0, f_text_y, f_text, text_h, f_pts)
+            from core.stroke_font import text_to_strokes
+            f_strokes = text_to_strokes(f_text, tx_f, ty_f, char_height=f_th, align='center')
+            f_text_pos = (tx_f, ty_f)
+            raw_supports.append({
+                'name': 'F',
+                'poly': f_pts,
+                'holes': f_holes,
+                'text': f_text,
+                'text_pos': f_text_pos,
+                'text_height': f_th,
+                'strokes': f_strokes,
+                'base_x_range': (f_base_l, f_base_r),
+                'spar_c': c_f,
+                'spar_d': d_f
+            })
+
+        # 2. 主桁支持部 (M)
+        if d_m >= 0:
+            m_top_y = c_m[1] + dv_m * 0.1
+            m_top_l = c_m[0] - d_m / 2.0 - wall_thick
+            m_top_r = c_m[0] + d_m / 2.0 + wall_thick
+            dy_m = m_top_y - bp_y1
+            dx_m = dy_m / np.tan(np.radians(angle_deg)) if dy_m > 0 else 0.0
+
+            m_base_l = m_top_l - dx_m
+            m_base_r = m_top_r + dx_m
+            m_base_l, m_base_r, m_lim_l, m_lim_r = _adjust_pillar_for_slots(m_top_l, m_top_r, m_base_l, m_base_r, c_m[0])
+
+            m_holes, col_l, col_r = _select_4_farthest_holes(m_base_l, m_base_r, center_hint=c_m[0], limit_l=m_lim_l, limit_r=m_lim_r)
+            m_base_l = min(m_base_l, col_l - 15.0)
+            m_base_r = max(m_base_r, col_r + 15.0)
+            if m_lim_l is not None:
+                m_base_l = max(m_base_l, m_lim_l)
+            if m_lim_r is not None:
+                m_base_r = min(m_base_r, m_lim_r)
+
+            m_notch_bot = c_m[1] - dv_m / 2.0
+            m_pts = [
+                (m_base_l, bp_y0),
+                (m_base_l, bp_y1),
+                (m_top_l, m_top_y),
+                (c_m[0] - d_m/2.0, m_top_y),
+                (c_m[0] - d_m/2.0, m_notch_bot),
+                (c_m[0] + d_m/2.0, m_notch_bot),
+                (c_m[0] + d_m/2.0, m_top_y),
+                (m_top_r, m_top_y),
+                (m_base_r, bp_y1),
+                (m_base_r, bp_y0),
+                (m_base_l, bp_y0)
+            ]
+            m_text = f"{wname} {j_label} M {coord_label}"
+            m_text_y = (y_h2 + 8.0 + m_notch_bot) / 2.0
+            tx_m, ty_m, m_text, m_th = _safe_text_pos(m_holes, c_m[0], m_text_y, m_text, text_h, m_pts)
+            m_strokes = text_to_strokes(m_text, tx_m, ty_m, char_height=m_th, align='center')
+            m_text_pos = (tx_m, ty_m)
+            raw_supports.append({
+                'name': 'M',
+                'poly': m_pts,
+                'holes': m_holes,
+                'text': m_text,
+                'text_pos': m_text_pos,
+                'text_height': m_th,
+                'strokes': m_strokes,
+                'base_x_range': (m_base_l, m_base_r),
+                'spar_c': c_m,
+                'spar_d': d_m,
+                'spar_dv': dv_m
+            })
+
+        # 3. 後桁支持部 (R)
+        if d_r >= 0:
+            r_top_y = c_r[1] + d_r / 2.0 + 3.0
+            r_top_l = c_r[0] - d_r / 2.0 - wall_thick
+            r_top_r = c_r[0] + d_r / 2.0 + wall_thick
+            dy_r = r_top_y - bp_y1
+            dx_r = dy_r / np.tan(np.radians(angle_deg)) if dy_r > 0 else 0.0
+
+            r_base_l = r_top_l - dx_r
+            r_base_r = r_top_r + dx_r
+            r_base_l, r_base_r, r_lim_l, r_lim_r = _adjust_pillar_for_slots(r_top_l, r_top_r, r_base_l, r_base_r, c_r[0])
+
+            r_holes, col_l, col_r = _select_4_farthest_holes(r_base_l, r_base_r, center_hint=c_r[0], limit_l=r_lim_l, limit_r=r_lim_r)
+            r_base_l = min(r_base_l, col_l - 15.0)
+            r_base_r = max(r_base_r, col_r + 15.0)
+            if r_lim_l is not None:
+                r_base_l = max(r_base_l, r_lim_l)
+            if r_lim_r is not None:
+                r_base_r = min(r_base_r, r_lim_r)
+
+            r_notch_bot = c_r[1] - d_r / 2.0
+            r_pts = [
+                (r_base_l, bp_y0),
+                (r_base_l, bp_y1),
+                (r_top_l, r_top_y),
+                (c_r[0] - d_r/2.0, r_top_y),
+                (c_r[0] - d_r/2.0, r_notch_bot),
+                (c_r[0] + d_r/2.0, r_notch_bot),
+                (c_r[0] + d_r/2.0, r_top_y),
+                (r_top_r, r_top_y),
+                (r_base_r, bp_y1),
+                (r_base_r, bp_y0),
+                (r_base_l, bp_y0)
+            ]
+            r_text = f"{wname} {j_label}\nR {coord_label}"
+            if r_notch_bot > y_h2 + 25.0:
+                r_text_y = (y_h2 + 10.0 + r_notch_bot) / 2.0
+            else:
+                r_text_y = (max(bp_y1, y_h2 + 15.0) + r_top_y) / 2.0
+            tx_r, ty_r, r_text, r_th = _safe_text_pos(r_holes, (col_l + col_r) / 2.0, r_text_y, r_text, text_h, r_pts)
+            r_strokes = text_to_strokes(r_text, tx_r, ty_r, char_height=r_th, align='center')
+            r_text_pos = (tx_r, ty_r)
+            raw_supports.append({
+                'name': 'R',
+                'poly': r_pts,
+                'holes': r_holes,
+                'text': r_text,
+                'text_pos': r_text_pos,
+                'text_height': r_th,
+                'strokes': r_strokes,
+                'base_x_range': (r_base_l, r_base_r),
+                'spar_c': c_r,
+                'spar_d': d_r
+            })
+
+        # 4. 後縁支持部 (TE)
+        if len(te_x_arr) >= 2:
+            te_base_l = max(bp_x0 + 840.0, s2_r)
+            stopper_top = te_y_arr[-1] + stopper_h
+            stopper_end_x = te_x_arr[-1] + wall_thick
+            te_base_r = stopper_end_x
+            te_holes, col_l, col_r = _select_4_farthest_holes(te_base_l, te_base_r, center_hint=bp_x0 + 870.0, limit_l=s2_r)
+            te_base_l = max(min(te_base_l, col_l - 15.0), s2_r)
+
+            te_pts = [
+                (te_base_l, bp_y0),
+                (te_base_l, bp_y1),
+            ]
+            for tx, ty in zip(te_x_arr, te_y_arr):
+                if tx > te_base_l:
+                    te_pts.append((float(tx), float(ty)))
+
+            te_pts.extend([
+                (float(te_x_arr[-1]), float(stopper_top)),
+                (float(stopper_end_x), float(stopper_top)),
+                (float(stopper_end_x), bp_y0),
+                (te_base_l, bp_y0)
+            ])
+            te_text = f"{wname} {j_label}\nTE {coord_label}"
+            if stopper_end_x - col_r >= 45.0:
+                te_text_x = min(col_r + 40.0, (col_r + 15.0 + stopper_end_x) / 2.0)
+                te_text_y = (y_h1 + y_h2) / 2.0
+            else:
+                te_text_x = (col_l + col_r) / 2.0
+                te_text_y = (y_h2 + 15.0 + stopper_top) / 2.0
+            tx_te, ty_te, te_text, te_th = _safe_text_pos(te_holes, te_text_x, te_text_y, te_text, text_h, te_pts)
+            te_strokes = text_to_strokes(te_text, tx_te, ty_te, char_height=te_th, align='center')
+            te_text_pos = (tx_te, ty_te)
+            raw_supports.append({
+                'name': 'TE',
+                'poly': te_pts,
+                'holes': te_holes,
+                'text': te_text,
+                'text_pos': te_text_pos,
+                'text_height': te_th,
+                'strokes': te_strokes,
+                'base_x_range': (te_base_l, stopper_end_x)
+            })
+
+        # --- 支持部重複判定と統合 (Merging Pass) ---
+        raw_supports.sort(key=lambda s: s['base_x_range'][0])
+        merged_list = []
+        for s in raw_supports:
+            if not merged_list:
+                merged_list.append(s)
+                continue
+            prev = merged_list[-1]
+
+            # スロット溝を跨ぐ部材同士は絶対に統合しない（スロット溝を開放維持するため）
+            has_slot_between = False
+            for sl, sr in slot_intervals:
+                if prev['base_x_range'][1] <= sl + 0.5 and s['base_x_range'][0] >= sr - 0.5:
+                    has_slot_between = True
+                    break
+
+            poly_prev = Polygon(prev['poly'])
+            poly_curr = Polygon(s['poly'])
+
+            overlap = False
+            if not has_slot_between:
+                if poly_prev.intersects(poly_curr):
+                    try:
+                        if poly_prev.intersection(poly_curr).area > 1e-2:
+                            overlap = True
+                    except Exception:
+                        overlap = True
+                if not overlap:
+                    # ベースフットプリントの重複または近接 (<= 5mm)
+                    if prev['base_x_range'][1] >= s['base_x_range'][0] - 5.0:
+                        overlap = True
+
+            if overlap:
+                try:
+                    u_geom = unary_union([poly_prev, poly_curr]).simplify(0.01)
+                    if u_geom.geom_type == 'MultiPolygon':
+                        u_geom = unary_union([poly_prev.buffer(0.5), poly_curr.buffer(0.5)]).buffer(-0.5).simplify(0.01)
+                    merged_poly = list(u_geom.exterior.coords)
+                except Exception:
+                    merged_poly = list(unary_union([poly_prev.convex_hull, poly_curr.convex_hull]).exterior.coords)
+
+                merged_base_l = min(prev['base_x_range'][0], s['base_x_range'][0])
+                merged_base_r = max(prev['base_x_range'][1], s['base_x_range'][1])
+                order = ['F', 'M', 'R', 'TE']
+                names = list(set(prev['name'].split('+') + s['name'].split('+')))
+                names.sort(key=lambda x: order.index(x) if x in order else 99)
+                merged_name = "+".join(names)
+
+                # 統合後の部材内で一番遠い4つのボルト穴を選択
+                merged_holes, col_l, col_r = _select_4_farthest_holes(merged_base_l, merged_base_r)
+                merged_base_l = min(merged_base_l, col_l - 15.0)
+                merged_base_r = max(merged_base_r, col_r + 15.0)
+
+                merged_text = f"{wname} {j_label}\n{merged_name} {coord_label}"
+                if 'TE' in merged_name and merged_base_r - col_r >= 45.0:
+                    tx = min(col_r + 40.0, (col_r + 15.0 + merged_base_r) / 2.0)
+                    ty = (y_h1 + y_h2) / 2.0
+                else:
+                    tx = (col_l + col_r) / 2.0
+                    m_top_y = max(pt[1] for pt in merged_poly)
+                    ty = (max(bp_y1, y_h2 + 15.0) + m_top_y) / 2.0
+                m_tx, m_ty, merged_text, m_th = _safe_text_pos(merged_holes, tx, ty, merged_text, text_h, merged_poly)
+                tx, ty = m_tx, m_ty
+                merged_strokes = text_to_strokes(merged_text, tx, ty, char_height=m_th, align='center')
+
+                merged_list[-1] = {
+                    'name': merged_name,
+                    'poly': merged_poly,
+                    'holes': merged_holes,
+                    'text': merged_text,
+                    'text_pos': (tx, ty),
+                    'text_height': m_th,
+                    'strokes': merged_strokes,
+                    'base_x_range': (merged_base_l, merged_base_r)
+                }
+            else:
+                merged_list.append(s)
+
+        supports = {s['name']: s for s in merged_list}
+
+        # --- 板取り配置 (Cut Layout: Image 1 / Test_jig.dxf 準拠) ---
+        y_row_supports = 260.0
+        y_row_bp = 140.0
+        y_row_feet = 20.0
+
+        cut_polys = []
+        cut_holes = []
+        cut_texts = []
+
+        # 支持部 (F, M, R, TE または統合部材) を1行目に配置
+        for s_key, s_data in supports.items():
+            if s_data.get('poly'):
+                dy_shift = y_row_supports - bp_y0
+                dx_shift = -bp_x0
+                s_poly_cut = [(pt[0] + dx_shift, pt[1] + dy_shift) for pt in s_data['poly']]
+                s_holes_cut = [(h[0] + dx_shift, h[1] + dy_shift, h[2]) for h in s_data['holes']]
+                s_strokes_cut = []
+                for s_pts in s_data.get('strokes', []):
+                    s_strokes_cut.append([(p[0] + dx_shift, p[1] + dy_shift) for p in s_pts])
+                s_text_cut = {
+                    'text': s_data['text'],
+                    'pos': (s_data['text_pos'][0] + dx_shift, s_data['text_pos'][1] + dy_shift),
+                    'height': s_data['text_height'],
+                    'part': s_key,
+                    'strokes': s_strokes_cut
+                }
+                cut_polys.append({'name': f"Support_{s_key}", 'pts': s_poly_cut})
+                cut_holes.extend(s_holes_cut)
+                cut_texts.append(s_text_cut)
+
+        # ベースプレートを2行目に配置
+        bp_dy_cut = y_row_bp - bp_y0
+        bp_dx_cut = -bp_x0
+        bp_poly_cut = [(pt[0] + bp_dx_cut, pt[1] + bp_dy_cut) for pt in bp_poly_assembled]
+        bp_holes_cut = [(h[0] + bp_dx_cut, h[1] + bp_dy_cut, h[2]) for h in bp_holes]
+        cut_polys.append({'name': "Base_Plate", 'pts': bp_poly_cut})
+        cut_holes.extend(bp_holes_cut)
+
+        # ジグ足 2個を3行目に配置
+        foot1_cut = [(pt[0] + s1_center_rel - foot_w/2.0, pt[1] + y_row_feet) for pt in foot_poly_unit]
+        foot2_cut = [(pt[0] + s2_center_rel - foot_w/2.0, pt[1] + y_row_feet) for pt in foot_poly_unit]
+        cut_polys.append({'name': "Jig_Foot_1", 'pts': foot1_cut})
+        cut_polys.append({'name': "Jig_Foot_2", 'pts': foot2_cut})
+
+        return {
+            'base_plate': {
+                'poly': bp_poly_assembled,
+                'holes': bp_holes,
+                'origin': (bp_x0, bp_y0),
+                'length': L_bp,
+                'height': H_bp,
+                'slot1': (s1_cx, bp_y0, slot_w, slot_d),
+                'slot2': (s2_cx, bp_y0, slot_w, slot_d)
+            },
+            'jig_feet': [
+                {'poly': foot1_poly_assembled, 'center_x': s1_cx},
+                {'poly': foot2_poly_assembled, 'center_x': s2_cx}
+            ],
+            'supports': supports,
+            'split_layout': {
+                'polys': cut_polys,
+                'holes': cut_holes,
+                'texts': cut_texts
+            }
+        }
+
+    def generate_jig_at_y(self, p, y_local: float, return_full=False, j_idx=0, wing_name=""):
         import numpy as np
         from shapely.geometry import Polygon, box, Point, LineString
         from shapely.ops import unary_union
         
-        t_jig = float(p.get('jig_thickness', 20.0))
+        def _safe_float(val, def_val=0.0):
+            try:
+                if val is None or val == "":
+                    return float(def_val)
+                return float(val)
+            except Exception:
+                return float(def_val)
+
+        t_jig = _safe_float(p.get('jig_thickness'), 20.0)
         align_mode = p.get('jig_extrude_align', '中心に合わせる')
         wing_type = p.get('wing_type', 'Right')
         y_j_s, y_j_e = self.get_jig_extrude_range(y_local, t_jig, align_mode, wing_type)
@@ -2273,22 +3512,22 @@ class RibGeneratorEngine:
 
         chord, spar_pct, washout, t, xb_t_list, x_dia = self.get_local_params(p, y_mid_jig)
         
-        te_cut = p.get('te_cut', 0.0)
+        te_cut = _safe_float(p.get('te_cut'), 0.0)
         d_m, dv_m = self.get_main_spar_dia_at_y(p, y_mid_jig)
-        d_r = p.get('rear_spar_dia', 0.0)
-        d_f = p.get('front_spar_dia', 0.0)
+        d_r = _safe_float(p.get('rear_spar_dia'), 0.0)
+        d_f = _safe_float(p.get('front_spar_dia'), 0.0)
         
-        front_dx_root = p.get('front_spar_dx_root', p.get('front_spar_dx', 0.0))
-        front_dx_tip = p.get('front_spar_dx_tip', p.get('front_spar_dx', 0.0))
-        front_dy_root = p.get('front_spar_dy_root', p.get('front_spar_dy', 0.0))
-        front_dy_tip = p.get('front_spar_dy_tip', p.get('front_spar_dy', 0.0))
+        front_dx_root = _safe_float(p.get('front_spar_dx_root', p.get('front_spar_dx', 0.0)))
+        front_dx_tip = _safe_float(p.get('front_spar_dx_tip', p.get('front_spar_dx', 0.0)))
+        front_dy_root = _safe_float(p.get('front_spar_dy_root', p.get('front_spar_dy', 0.0)))
+        front_dy_tip = _safe_float(p.get('front_spar_dy_tip', p.get('front_spar_dy', 0.0)))
         front_dx = front_dx_root * (1 - t) + front_dx_tip * t
         front_dy = front_dy_root * (1 - t) + front_dy_tip * t
 
-        rear_dx_root = p.get('rear_spar_dx_root', p.get('rear_spar_dx', 0.0))
-        rear_dx_tip = p.get('rear_spar_dx_tip', p.get('rear_spar_dx', 0.0))
-        rear_dy_root = p.get('rear_spar_dy_root', p.get('rear_spar_dy', 0.0))
-        rear_dy_tip = p.get('rear_spar_dy_tip', p.get('rear_spar_dy', 0.0))
+        rear_dx_root = _safe_float(p.get('rear_spar_dx_root', p.get('rear_spar_dx', 0.0)))
+        rear_dx_tip = _safe_float(p.get('rear_spar_dx_tip', p.get('rear_spar_dx', 0.0)))
+        rear_dy_root = _safe_float(p.get('rear_spar_dy_root', p.get('rear_spar_dy', 0.0)))
+        rear_dy_tip = _safe_float(p.get('rear_spar_dy_tip', p.get('rear_spar_dy', 0.0)))
         rear_dx = rear_dx_root * (1 - t) + rear_dx_tip * t
         rear_dy = rear_dy_root * (1 - t) + rear_dy_tip * t
         
@@ -2296,8 +3535,8 @@ class RibGeneratorEngine:
         y_global = y_local
         
         if p.get('rear_spar_cutoff_act', False):
-            y_start = p.get('rear_spar_cutoff_start', 500.0)
-            y_conn = p.get('rear_spar_main_conn', 800.0)
+            y_start = _safe_float(p.get('rear_spar_cutoff_start'), 500.0)
+            y_conn = _safe_float(p.get('rear_spar_main_conn'), 800.0)
             if y_start < y_conn:
                 # 打ち切り開始以降はリアスパ無効。斜めコネクタはexport_3d側で生成。
                 if y_global > y_start:
@@ -2305,10 +3544,11 @@ class RibGeneratorEngine:
                     rear_dx = 0.0
                     rear_dy = 0.0
 
-        
         try:
-            pts1 = self.load_dat(p.get('file1', ''))
-            pts2 = self.load_dat(p.get('file2', ''))
+            f1 = p.get('file1') or p.get('file1_path', '')
+            f2 = p.get('file2') or p.get('file2_path', '')
+            pts1 = self.load_dat(f1)
+            pts2 = self.load_dat(f2)
             if len(pts1) == 0 or len(pts2) == 0:
                 print(f"Jig generation error at Y={y_local}: Missing valid dat files")
                 return None
@@ -2379,7 +3619,36 @@ class RibGeneratorEngine:
         else:
             te_x_arr = np.array([])
             te_y_arr = np.array([])
-        
+
+        if p.get('jig_split_mode', True):
+            split_res = self.generate_split_jig_at_y(
+                p, y_global, c_m, d_m, dv_m, c_f, d_f, c_r, d_r,
+                te_x_arr, te_y_arr, j_idx=j_idx, wing_name=wing_name
+            )
+            jig_pts = split_res['base_plate']['poly']
+            if return_full:
+                return {
+                    'jig_pts': jig_pts,
+                    'split_jig': split_res,
+                    'split_layout': split_res['split_layout'],
+                    'base_plate': split_res['base_plate'],
+                    'jig_feet': split_res['jig_feet'],
+                    'supports': split_res['supports'],
+                    'wing_pts': rotated.tolist(),
+                    'c_m': c_m.tolist(),
+                    'd_m': d_m,
+                    'dv_m': dv_m,
+                    'c_f': c_f.tolist(),
+                    'd_f': d_f,
+                    'c_r': c_r.tolist(),
+                    'd_r': d_r,
+                    'y_local': y_local,
+                    'y_global': y_global,
+                    'j_idx': j_idx,
+                    'wing_name': wing_name
+                }
+            return jig_pts
+
         # Calculate Base Y
         base_height = float(p.get('jig_base_height', 100.0))
         base_y = c_m[1] - base_height

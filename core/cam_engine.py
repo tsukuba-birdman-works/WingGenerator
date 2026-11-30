@@ -90,6 +90,14 @@ class SpindleCAMEngine:
         diag_poly_pts_list = rib_res.diag_poly_pts_list
 
         d_m = float(getattr(rib_res, 'spar_hole_dia', params.get('spar_hole_dia', '0.0')) or 0.0)
+        dv_m = float(getattr(rib_res, 'spar_hole_dv', params.get('spar_hole_dv', d_m)) or d_m)
+        if hasattr(rib_res, 'hole_m') and rib_res.hole_m is not None and len(rib_res.hole_m) >= 3:
+            xs_m = [pt[0] - origin_pt[0] for pt in rib_res.hole_m]
+            ys_m = [pt[1] - origin_pt[1] for pt in rib_res.hole_m]
+            if d_m <= 0:
+                d_m = max(xs_m) - min(xs_m)
+            if dv_m <= 0:
+                dv_m = max(ys_m) - min(ys_m)
         d_f = float(params.get('front_spar_dia', '0.0'))
         d_r = float(params.get('rear_spar_dia', '0.0'))
 
@@ -120,7 +128,19 @@ class SpindleCAMEngine:
             return [(float(pt[0] - origin_pt[0]), float(pt[1] - origin_pt[1])) for pt in pts]
 
         # 2. Process Inner Holes
-        if d_m > 0 and len(rib_res.hole_m) > 0:
+        if hasattr(rib_res, 'hole_m') and rib_res.hole_m is not None and len(rib_res.hole_m) >= 3:
+            shifted = shift_path(rib_res.hole_m)
+            poly_m = Polygon(shifted)
+            if not poly_m.is_valid:
+                poly_m = poly_m.buffer(0)
+            offset_poly = poly_m.buffer(-tool_radius, resolution=32)
+            if offset_poly.is_empty:
+                dia_str = f"{d_m:.2f}x{dv_m:.2f}" if abs(d_m - dv_m) > 1e-3 else f"{d_m:.2f}"
+                warnings.append(f"Main Spar Hole (dia {dia_str}mm) is too small for tool (dia {tool_dia}mm)")
+            else:
+                for g in (offset_poly.geoms if offset_poly.geom_type == 'MultiPolygon' else [offset_poly]):
+                    inner_toolpaths.append(("Main Spar Hole", list(g.exterior.coords), False, False, None))
+        elif d_m > 0 and len(rib_res.hole_m) > 0:
             r_cut = (d_m / 2.0) - tool_radius
             if r_cut <= 0.05:
                 warnings.append(f"Main Spar Hole (dia {d_m}mm) is too small for tool (dia {tool_dia}mm)")
@@ -545,8 +565,12 @@ class SpindleCAMEngine:
             'warnings': warnings
         }
 
-    def compute_jig_cam_data(self, jig_pts, c_m, params: Dict[str, Any]) -> Dict[str, Any]:
+    def compute_jig_cam_data(self, jig_pts, c_m, params: Dict[str, Any], target_part: str = "All Layout") -> Dict[str, Any]:
         """Compute CAM toolpaths, tab positions, and 3D paths for a jig."""
+        if isinstance(jig_pts, dict) and ('split_layout' in jig_pts or 'split_jig' in jig_pts or 'polys' in jig_pts):
+            t_part = params.get('jig_cam_target_part', target_part)
+            return self.compute_split_jig_cam_data(jig_pts, params, target_part=t_part)
+
         warnings = []
         tool_dia = float(params.get('cam_tool_dia', '2.0'))
         tool_radius = tool_dia / 2.0
@@ -719,8 +743,12 @@ class SpindleCAMEngine:
 
         return "\n".join(gcode), warnings
 
-    def generate_jig_gcode(self, jig_pts, c_m, params: Dict[str, Any]) -> Tuple[str, List[str]]:
+    def generate_jig_gcode(self, jig_pts, c_m, params: Dict[str, Any], target_part: str = "All Layout") -> Tuple[str, List[str]]:
         """Generate 3-axis CNC router G-code for a jig outline."""
+        if isinstance(jig_pts, dict) and ('split_layout' in jig_pts or 'split_jig' in jig_pts or 'polys' in jig_pts):
+            t_part = params.get('jig_cam_target_part', target_part)
+            return self.generate_split_jig_gcode(jig_pts, params, target_part=t_part)
+
         cam_data = self.compute_jig_cam_data(jig_pts, c_m, params)
         warnings = cam_data['warnings']
         gcode = []
@@ -755,6 +783,431 @@ class SpindleCAMEngine:
         gcode.append("M30 ; End of program")
 
         return "\n".join(gcode), warnings
+
+    def compute_split_jig_cam_data(self, split_res: Dict[str, Any], params: Dict[str, Any], target_part: str = "All Layout") -> Dict[str, Any]:
+        """
+        Compute CAM toolpaths, tab positions, and 3D paths for a split jig.
+        Supports all-in-one sheet nesting or part-by-part cutting (Support F, M, R, TE, Base Plate, Jig Feet).
+        Multi-depth stepdown cutting, text marking engraving, and orbital hole boring.
+        """
+        warnings = []
+        tool_dia = float(params.get('cam_tool_dia', '2.0'))
+        tool_radius = tool_dia / 2.0
+        mat_thick = float(params.get('cam_mat_thick', '9.0'))
+        safe_z = float(params.get('cam_safe_z', '5.0'))
+        feed_rate = float(params.get('cam_feed_rate', '2000'))
+        spindle_speed = float(params.get('cam_spindle_speed', '12000'))
+        extra_depth = float(params.get('cam_extra_depth', '0.5'))
+        tab_thickness = float(params.get('tab_thickness', '3.0'))
+        outer_tab_w = float(params.get('outer_tab_width', '6.0'))
+        outer_tab_interval = float(params.get('outer_tab_interval', '80.0'))
+        tab_angle_deg = float(params.get('tab_angle_deg', '45.0'))
+        tabs_active = bool(params.get('tabs_active', True))
+        milling_dir = str(params.get('cam_milling_dir', 'Conventional')).strip()
+
+        stepdown = max(0.2, float(params.get('jig_cam_stepdown', 2.0)))
+        marking_depth = max(0.1, float(params.get('jig_cam_marking_depth', 0.5)))
+        marking_feed = max(100.0, float(params.get('jig_cam_marking_feed', 1500.0)))
+
+        cut_z = -(mat_thick + extra_depth)
+        tab_z = -mat_thick + tab_thickness
+        if tab_z > 0.0:
+            tab_z = 0.0
+
+        total_depth = mat_thick + extra_depth
+        num_passes = max(1, int(math.ceil(total_depth / stepdown)))
+        actual_dz = total_depth / num_passes
+        z_passes = [-actual_dz * (i + 1) for i in range(num_passes)]
+        z_passes[-1] = cut_z
+
+        if isinstance(split_res, dict) and 'split_layout' in split_res:
+            split_layout = split_res['split_layout']
+        elif isinstance(split_res, dict) and 'polys' in split_res:
+            split_layout = split_res
+        elif isinstance(split_res, dict) and 'split_jig' in split_res and 'split_layout' in split_res['split_jig']:
+            split_layout = split_res['split_jig']['split_layout']
+        else:
+            return self.compute_jig_cam_data(split_res.get('jig_pts', []), split_res.get('c_m', [0, 0]), params)
+
+        raw_polys = split_layout.get('polys', [])
+        all_holes = split_layout.get('holes', [])
+        all_texts = split_layout.get('texts', [])
+
+        # Filter target part
+        tp_norm = str(target_part).strip().lower()
+        if tp_norm in ['all', 'all layout', '全パーツ一括', '全パーツ一括 (all layout)', ''] or 'all' in tp_norm:
+            selected_polys = list(raw_polys)
+            part_display_name = "All Layout"
+        elif 'support_f' in tp_norm or '支持部 f' in tp_norm or '前縁' in tp_norm or tp_norm == 'f':
+            selected_polys = [p for p in raw_polys if 'support_f' in p['name'].lower()]
+            part_display_name = "Support F"
+        elif 'support_m' in tp_norm or '支持部 m' in tp_norm or '中央' in tp_norm or tp_norm == 'm':
+            selected_polys = [p for p in raw_polys if 'support_m' in p['name'].lower()]
+            part_display_name = "Support M"
+        elif 'support_r_te' in tp_norm or '支持部 r+te' in tp_norm or 'r+te' in tp_norm:
+            selected_polys = [p for p in raw_polys if 'support_r_te' in p['name'].lower() or ('support_r' in p['name'].lower() or 'support_te' in p['name'].lower())]
+            part_display_name = "Support R+TE"
+        elif 'support_r' in tp_norm or '支持部 r' in tp_norm or '後桁' in tp_norm or tp_norm == 'r':
+            selected_polys = [p for p in raw_polys if 'support_r' in p['name'].lower() and 'te' not in p['name'].lower()]
+            if not selected_polys:
+                selected_polys = [p for p in raw_polys if 'support_r_te' in p['name'].lower()]
+            part_display_name = "Support R" if selected_polys and 'support_r_te' not in selected_polys[0]['name'].lower() else "Support R+TE"
+        elif 'support_te' in tp_norm or '支持部 te' in tp_norm or '後縁' in tp_norm or tp_norm == 'te':
+            selected_polys = [p for p in raw_polys if 'support_te' in p['name'].lower() and 'support_r_te' not in p['name'].lower()]
+            if not selected_polys:
+                selected_polys = [p for p in raw_polys if 'support_r_te' in p['name'].lower()]
+            part_display_name = "Support TE" if selected_polys and 'support_r_te' not in selected_polys[0]['name'].lower() else "Support R+TE"
+        elif 'base_plate' in tp_norm or 'ベースプレート' in tp_norm or 'base' in tp_norm:
+            selected_polys = [p for p in raw_polys if 'base_plate' in p['name'].lower() or 'base' in p['name'].lower()]
+            part_display_name = "Base Plate"
+        elif 'foot' in tp_norm or 'feet' in tp_norm or 'ジグ足' in tp_norm or '足' in tp_norm:
+            selected_polys = [p for p in raw_polys if 'foot' in p['name'].lower() or 'feet' in p['name'].lower()]
+            part_display_name = "Jig Feet"
+        else:
+            matching = [p for p in raw_polys if tp_norm in p['name'].lower()]
+            if matching:
+                selected_polys = matching
+                part_display_name = matching[0]['name']
+            else:
+                selected_polys = list(raw_polys)
+                part_display_name = "All Layout"
+
+        if not selected_polys:
+            warnings.append(f"No geometry found for target part '{target_part}'")
+            return {
+                'target_part': part_display_name, 'origin_pt': np.array([0.0, 0.0]),
+                'tool_dia': tool_dia, 'tool_radius': tool_radius, 'mat_thick': mat_thick,
+                'safe_z': safe_z, 'cut_z': cut_z, 'tab_z': tab_z, 'stepdown': stepdown,
+                'num_passes': num_passes, 'z_passes': z_passes,
+                'marking_depth': marking_depth, 'marking_feed': marking_feed,
+                'feed_rate': feed_rate, 'spindle_speed': spindle_speed, 'milling_dir': milling_dir,
+                'tabs_active': tabs_active, 'outer_tab_w': outer_tab_w, 'tab_angle_deg': tab_angle_deg,
+                'wcs_polys': [], 'poly_jig': Polygon(), 'ref_polys': [], 'wcs_holes': [],
+                'wcs_strokes': [], 'toolpaths': [], 'marking_toolpaths': [], 'hole_toolpaths': [],
+                'contour_toolpaths': [], 'warnings': warnings
+            }
+
+        all_raw_pts = []
+        for p in selected_polys:
+            all_raw_pts.extend(p['pts'])
+        arr = np.array(all_raw_pts)
+        min_x, min_y = float(np.min(arr[:, 0])), float(np.min(arr[:, 1]))
+        max_x, max_y = float(np.max(arr[:, 0])), float(np.max(arr[:, 1]))
+
+        margin = tool_radius + 5.0
+        origin_pt = np.array([min_x - margin, min_y - margin])
+        origin_x, origin_y = origin_pt[0], origin_pt[1]
+
+        def to_wcs(pts):
+            return [(float(pt[0] - origin_x), float(pt[1] - origin_y)) for pt in pts]
+
+        wcs_polys = []
+        orig_shapely_polys = []
+        for p in selected_polys:
+            w_pts = to_wcs(p['pts'])
+            poly = Polygon(w_pts)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            orig_poly = Polygon(p['pts'])
+            if not orig_poly.is_valid:
+                orig_poly = orig_poly.buffer(0)
+            orig_shapely_polys.append(orig_poly)
+            wcs_polys.append({
+                'name': p['name'],
+                'pts': w_pts,
+                'poly': poly,
+                'orig_poly': orig_poly
+            })
+
+        # Find contained holes
+        contained_holes = []
+        for h in all_holes:
+            pt = Point(h[0], h[1])
+            if any(op.contains(pt) or op.distance(pt) < 1e-3 for op in orig_shapely_polys):
+                contained_holes.append((float(h[0] - origin_x), float(h[1] - origin_y), float(h[2])))
+
+        # Find contained texts
+        contained_strokes = []
+        for t in all_texts:
+            pt = Point(t['pos'][0], t['pos'][1])
+            if any(op.contains(pt) or op.distance(pt) < 1e-3 for op in orig_shapely_polys):
+                for st in t.get('strokes', []):
+                    contained_strokes.append(to_wcs(st))
+
+        # Helper for CCW
+        def is_ccw_path(path_list):
+            if not path_list or len(path_list) < 3: return True
+            area = 0.0
+            for k in range(len(path_list)-1):
+                area += (path_list[k+1][0] - path_list[k][0]) * (path_list[k+1][1] + path_list[k][1])
+            return area < 0.0
+
+        # 1. Operation 1: Marking Toolpaths
+        marking_toolpaths = []
+        for st_idx, stroke in enumerate(contained_strokes):
+            if len(stroke) < 2: continue
+            path_3d = [(float(pt[0]), float(pt[1]), -marking_depth) for pt in stroke]
+            marking_toolpaths.append({
+                'type': 'marking',
+                'name': f"Text Marking {st_idx+1}",
+                'raw_path': stroke,
+                'dense_path': stroke,
+                'path_3d': path_3d,
+                'feed_rate': marking_feed,
+                'z_cut': -marking_depth,
+                'is_outer': False,
+                'has_tabs': False,
+                'specific_z': -marking_depth
+            })
+
+        # 2. Operation 2: Bolt Holes
+        hole_toolpaths = []
+        for h_idx, (cx, cy, r_hole) in enumerate(contained_holes):
+            r_cut = r_hole - tool_radius
+            if r_cut < -0.05:
+                warnings.append(f"Hole {h_idx+1} (ø{2*r_hole:.1f}mm) is smaller than tool diameter ({tool_dia}mm)")
+                continue
+            elif r_cut <= 0.05:
+                # Plunge / peck drilling at center
+                drill_passes = [[(cx, cy, zp)] for zp in z_passes]
+                final_p3d = drill_passes[-1]
+                hole_toolpaths.append({
+                    'type': 'hole',
+                    'name': f"Hole Drill {h_idx+1} (ø{2*r_hole:.1f}mm)",
+                    'center': (cx, cy),
+                    'radius': r_hole,
+                    'raw_path': [(cx, cy)],
+                    'path_3d': final_p3d,
+                    'passes': drill_passes,
+                    'feed_rate': feed_rate,
+                    'z_cut': cut_z,
+                    'is_outer': False,
+                    'has_tabs': False,
+                    'specific_z': None
+                })
+            else:
+                # Orbital boring circle
+                n_circle_pts = 32
+                target_ccw = not milling_dir.startswith('Climb')
+                angles = np.linspace(0, 2*np.pi, n_circle_pts)
+                if not target_ccw:
+                    angles = angles[::-1]
+                circle_2d = [(cx + r_cut * np.cos(a), cy + r_cut * np.sin(a)) for a in angles]
+                hole_passes_3d = []
+                for zp in z_passes:
+                    hole_passes_3d.append([(pt[0], pt[1], zp) for pt in circle_2d])
+                final_p3d = hole_passes_3d[-1]
+                hole_toolpaths.append({
+                    'type': 'hole',
+                    'name': f"Hole Bore {h_idx+1} (ø{2*r_hole:.1f}mm)",
+                    'center': (cx, cy),
+                    'radius': r_hole,
+                    'raw_path': circle_2d,
+                    'path_3d': final_p3d,
+                    'passes': hole_passes_3d,
+                    'feed_rate': feed_rate,
+                    'z_cut': cut_z,
+                    'is_outer': False,
+                    'has_tabs': False,
+                    'specific_z': None
+                })
+
+        # 3. Operation 3: Outer Contours
+        contour_toolpaths = []
+        for p_info in wcs_polys:
+            poly = p_info['poly']
+            p_name = p_info['name']
+            offset_poly = poly.buffer(tool_radius, resolution=16)
+            if offset_poly.is_empty:
+                warnings.append(f"Contour offset failed for {p_name}")
+                continue
+
+            for g in (offset_poly.geoms if offset_poly.geom_type == 'MultiPolygon' else [offset_poly]):
+                raw_contour = list(g.exterior.coords)
+                if len(raw_contour) < 3: continue
+
+                # Rotate start to Max X
+                if np.allclose(raw_contour[0], raw_contour[-1]):
+                    path_core = raw_contour[:-1]
+                else:
+                    path_core = raw_contour
+                max_x_idx = max(range(len(path_core)), key=lambda k: path_core[k][0])
+                rotated_path = path_core[max_x_idx:] + path_core[:max_x_idx]
+                rotated_path.append(rotated_path[0])
+
+                # Direction
+                target_ccw = milling_dir.startswith('Climb')
+                if is_ccw_path(rotated_path) != target_ccw:
+                    rotated_path = rotated_path[::-1]
+
+                dense_path = self.resample_path(rotated_path, spacing=0.5)
+                if len(dense_path) < 2: continue
+
+                # Tab centers calculation
+                current_tab_centers = []
+                if tabs_active and outer_tab_interval > 0:
+                    diffs = [np.linalg.norm(np.array(dense_path[k+1]) - np.array(dense_path[k])) for k in range(len(dense_path)-1)]
+                    total_len = sum(diffs)
+                    if total_len > 20.0:
+                        num_tabs = max(2, int(round(total_len / outer_tab_interval)))
+                        seg_interval = total_len / num_tabs
+                        curr_d = 0.0
+                        target_d = seg_interval / 2.0
+                        for k in range(len(dense_path)-1):
+                            d = diffs[k]
+                            while curr_d + d >= target_d and len(current_tab_centers) < num_tabs:
+                                ratio = (target_d - curr_d) / d if d > 1e-6 else 0.0
+                                pt = np.array(dense_path[k]) + ratio * (np.array(dense_path[k+1]) - np.array(dense_path[k]))
+                                current_tab_centers.append((float(pt[0]), float(pt[1])))
+                                target_d += seg_interval
+                            curr_d += d
+
+                # Generate multi-pass 3D contours
+                contour_passes_3d = []
+                for zp in z_passes:
+                    if zp > tab_z or not tabs_active or not current_tab_centers:
+                        pass_3d = [(float(pt[0]), float(pt[1]), float(zp)) for pt in dense_path]
+                    else:
+                        def get_target_z(x, y, cur_zp):
+                            return self.get_z_at_point(x, y, current_tab_centers, outer_tab_w, cur_zp, tab_z, True, [], 0.0, tab_angle_deg)
+                        pass_3d = [(float(pt[0]), float(pt[1]), float(get_target_z(pt[0], pt[1], zp))) for pt in dense_path]
+                    contour_passes_3d.append(pass_3d)
+
+                final_pass_3d = contour_passes_3d[-1]
+                contour_toolpaths.append({
+                    'type': 'contour',
+                    'name': f"{p_name} Outer Contour",
+                    'raw_path': rotated_path,
+                    'dense_path': dense_path,
+                    'path_3d': final_pass_3d,
+                    'passes': contour_passes_3d,
+                    'tab_centers': current_tab_centers,
+                    'feed_rate': feed_rate,
+                    'z_cut': cut_z,
+                    'is_outer': True,
+                    'has_tabs': tabs_active,
+                    'specific_z': None
+                })
+
+        toolpaths = marking_toolpaths + hole_toolpaths + contour_toolpaths
+
+        return {
+            'target_part': part_display_name,
+            'origin_pt': origin_pt,
+            'tool_dia': tool_dia,
+            'tool_radius': tool_radius,
+            'mat_thick': mat_thick,
+            'safe_z': safe_z,
+            'cut_z': cut_z,
+            'tab_z': tab_z,
+            'stepdown': stepdown,
+            'num_passes': num_passes,
+            'z_passes': z_passes,
+            'marking_depth': marking_depth,
+            'marking_feed': marking_feed,
+            'feed_rate': feed_rate,
+            'spindle_speed': spindle_speed,
+            'milling_dir': milling_dir,
+            'tabs_active': tabs_active,
+            'outer_tab_w': outer_tab_w,
+            'tab_angle_deg': tab_angle_deg,
+            'wcs_polys': wcs_polys,
+            'poly_jig': unary_union([p['poly'] for p in wcs_polys]),
+            'ref_polys': [p['poly'] for p in wcs_polys],
+            'wcs_holes': contained_holes,
+            'wcs_strokes': contained_strokes,
+            'toolpaths': toolpaths,
+            'marking_toolpaths': marking_toolpaths,
+            'hole_toolpaths': hole_toolpaths,
+            'contour_toolpaths': contour_toolpaths,
+            'warnings': warnings
+        }
+
+    def generate_split_jig_gcode(self, split_res: Dict[str, Any], params: Dict[str, Any], target_part: str = "All Layout") -> Tuple[str, List[str]]:
+        """Generate 3-axis CNC router G-code for a split jig or part-by-part."""
+        cam_data = self.compute_split_jig_cam_data(split_res, params, target_part=target_part)
+        warnings = cam_data['warnings']
+        gcode = []
+
+        gcode.append("; ==============================================================================")
+        gcode.append(f"; 3-Axis Spindle CNC Router G-Code Program (Split Jig)")
+        gcode.append(f"; Target Part: {cam_data['target_part']}")
+        gcode.append(f"; Tool: Endmill ø{cam_data['tool_dia']:.1f}mm diameter")
+        gcode.append(f"; Material Thickness: {cam_data['mat_thick']:.1f}mm")
+        gcode.append(f"; Cut Depth: Z{cam_data['cut_z']:.3f} (Stepdown: {cam_data['stepdown']:.2f}mm, {cam_data['num_passes']} passes)")
+        gcode.append(f"; Marking Depth: Z{-cam_data['marking_depth']:.3f} (Feed: F{cam_data['marking_feed']:.0f} mm/min)")
+        gcode.append(f"; Cut Feed: F{cam_data['feed_rate']:.1f} mm/min, Spindle Speed: S{cam_data['spindle_speed']:.0f} RPM")
+        gcode.append(f"; Milling Direction: {cam_data['milling_dir']}")
+        gcode.append("; ==============================================================================")
+        gcode.append("G21 ; Units: Millimeters")
+        gcode.append("G90 ; Coordinate system: Absolute")
+        gcode.append(f"M3 S{cam_data['spindle_speed']:.0f} ; Spindle ON")
+        gcode.append(f"G0 Z{cam_data['safe_z']:.3f} ; Raise to clearance safe height\n")
+
+        # Op 1: Marking
+        if cam_data['marking_toolpaths']:
+            gcode.append(f"; --- Operation 1: Text Marking Engraving (Z={-cam_data['marking_depth']:.3f}mm, F{cam_data['marking_feed']:.0f}) ---")
+            for m_tp in cam_data['marking_toolpaths']:
+                p3d = m_tp['path_3d']
+                if len(p3d) < 2: continue
+                start_pt = p3d[0]
+                gcode.append(f"G0 X{start_pt[0]:.3f} Y{start_pt[1]:.3f} Z{cam_data['safe_z']:.3f}")
+                gcode.append(f"G1 Z{-cam_data['marking_depth']:.3f} F{min(600.0, cam_data['marking_feed']):.1f} ; Plunge to marking depth")
+                for pt in p3d[1:]:
+                    gcode.append(f"G1 X{pt[0]:.3f} Y{pt[1]:.3f} F{cam_data['marking_feed']:.1f}")
+                gcode.append(f"G0 Z{cam_data['safe_z']:.3f} ; Retract")
+            gcode.append("")
+
+        # Op 2: Holes
+        if cam_data['hole_toolpaths']:
+            gcode.append(f"; --- Operation 2: Bolt Holes (ø4.2mm, Multi-pass Boring) ---")
+            for h_tp in cam_data['hole_toolpaths']:
+                passes = h_tp.get('passes', [])
+                if not passes: continue
+                first_pt = passes[0][0]
+                gcode.append(f"\n; Machining {h_tp['name']} at X{h_tp['center'][0]:.2f} Y{h_tp['center'][1]:.2f}")
+                gcode.append(f"G0 X{first_pt[0]:.3f} Y{first_pt[1]:.3f} Z{cam_data['safe_z']:.3f}")
+                for p_idx, h_pass in enumerate(passes):
+                    zp = h_pass[0][2]
+                    gcode.append(f"; Hole Pass {p_idx+1}/{len(passes)} (Z={zp:.3f})")
+                    gcode.append(f"G1 Z{zp:.3f} F500.0 ; Plunge to pass depth")
+                    for pt in h_pass[1:]:
+                        gcode.append(f"G1 X{pt[0]:.3f} Y{pt[1]:.3f} F{cam_data['feed_rate']:.1f}")
+                gcode.append(f"G0 Z{cam_data['safe_z']:.3f} ; Retract")
+            gcode.append("")
+
+        # Op 3: Outer Contours
+        if cam_data['contour_toolpaths']:
+            gcode.append(f"; --- Operation 3: Outer Contours Multi-Pass Profile Cutting ---")
+            for c_tp in cam_data['contour_toolpaths']:
+                passes = c_tp.get('passes', [])
+                if not passes: continue
+                first_pt = passes[0][0]
+                gcode.append(f"\n; Cutting {c_tp['name']}")
+                gcode.append(f"G0 X{first_pt[0]:.3f} Y{first_pt[1]:.3f} Z{cam_data['safe_z']:.3f}")
+                gcode.append(f"G1 Z2.000 F1000.0 ; Approach stock surface")
+                for p_idx, c_pass in enumerate(passes):
+                    zp = cam_data['z_passes'][p_idx]
+                    has_tab_ramps = (zp <= cam_data['tab_z']) and c_tp.get('has_tabs', False)
+                    tab_note = f"with tabs (tab_z={cam_data['tab_z']:.2f})" if has_tab_ramps else "flat cut"
+                    gcode.append(f"; Pass {p_idx+1}/{len(passes)} (Nominal Z={zp:.3f}, {tab_note})")
+                    gcode.append(f"G1 Z{c_pass[0][2]:.3f} F500.0 ; Plunge to cut depth")
+                    for pt in c_pass[1:]:
+                        gcode.append(f"G1 X{pt[0]:.3f} Y{pt[1]:.3f} Z{pt[2]:.3f} F{cam_data['feed_rate']:.1f}")
+                gcode.append(f"G0 Z{cam_data['safe_z']:.3f} ; Retract")
+            gcode.append("")
+
+        # Footer
+        gcode.append("; ==============================================================================")
+        gcode.append("; Program End")
+        gcode.append("; ==============================================================================")
+        gcode.append("M5 ; Spindle OFF")
+        gcode.append(f"G0 Z{cam_data['safe_z']:.3f}")
+        gcode.append("G0 X0.000 Y0.000 ; Return to WCS Origin")
+        gcode.append("M30 ; End of program")
+
+        return "\n".join(gcode), warnings
+
 
     def compute_te_balsa_cam_data(self, te_balsa_pts, te_balsa_holes, params: Dict[str, Any]) -> Dict[str, Any]:
         """

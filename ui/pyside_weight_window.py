@@ -31,6 +31,7 @@ from core.engine import RibGeneratorEngine
 from ui.theme import (
     apply_app_theme,
     create_theme_toggle_button,
+    get_app_icon,
     set_button_cta,
     set_widget_role,
 )
@@ -98,6 +99,7 @@ class PySideWeightWindow(QMainWindow):
     def __init__(self, engine=None, params=None, parent=None, cleanup_files=None):
         super().__init__(parent)
         self.setWindowTitle("WingGenerator - Weight Calculator (PySide6)")
+        self.setWindowIcon(get_app_icon())
         self.resize(1320, 850)
         self.setMinimumSize(1100, 700)
 
@@ -610,7 +612,12 @@ def load_preset_params(preset_path: str) -> Dict[str, Any]:
         'truss_tab_width', 'main_spar_support_w', 'main_spar_support_h', 'main_spar_support_thick',
         'tab_thickness', 'outer_tab_width', 'outer_tab_interval', 'tab_angle_deg', 'tab_exclusion_stringer',
         'rear_spar_cutoff_start', 'rear_spar_main_conn',
-        'bolt_spacer_inner_dia', 'bolt_spacer_length'
+        'bolt_spacer_inner_dia', 'bolt_spacer_length',
+        'plank_zone_A_start', 'plank_zone_A_end', 'plank_zone_A_thick',
+        'plank_zone_B_start', 'plank_zone_B_end', 'plank_zone_B_thick',
+        'plank_zone_C_start', 'plank_zone_C_end', 'plank_zone_C_thick',
+        'plank_zone_D_start', 'plank_zone_D_end', 'plank_zone_D_thick',
+        'plank_zone_E_start', 'plank_zone_E_end', 'plank_zone_E_thick'
     ]
     for k in float_keys:
         params[k] = safe_f(params.get(k))
@@ -629,13 +636,19 @@ def load_preset_params(preset_path: str) -> Dict[str, Any]:
 
     bool_keys = [
         'te_cap_uf_act', 'te_cap_lf_act', 'te_cap_ur_act', 'te_cap_lr_act',
-        'rc1_act', 'rc2_act', 'te_balsa_act', 'diag1_active', 'diag2_active',
+        'rc1_act', 'rc1_recess', 'rc2_act', 'rc2_recess', 'te_balsa_act', 'diag1_active', 'diag2_active',
         'rear_spar_cutoff_act', 'tabs_active', 'le_interp_active',
         'cr_root_in_act', 'cr_root_out_act', 'cr_tip_in_act', 'cr_tip_out_act',
         'export_main_spar', 'export_front_spar', 'export_rear_spar', 'export_plank',
         'export_te', 'export_connectors', 'export_stringers', 'export_xbrace_wires',
         'export_diag_spars', 'export_carbon_ribs', 'export_te_caps', 'export_rib_caps',
-        'export_te_balsa', 'export_film', 'export_joint_sleeves'
+        'export_te_balsa', 'export_film', 'export_joint_sleeves',
+        'plank_stepped_act',
+        'plank_zone_A_act', 'plank_zone_A_linear',
+        'plank_zone_B_act', 'plank_zone_B_linear',
+        'plank_zone_C_act', 'plank_zone_C_linear',
+        'plank_zone_D_act', 'plank_zone_D_linear',
+        'plank_zone_E_act', 'plank_zone_E_linear'
     ]
     for k in bool_keys:
         params[k] = safe_b(params.get(k))
@@ -705,6 +718,28 @@ def load_preset_params(preset_path: str) -> Dict[str, Any]:
         except Exception:
             pass
     params['stringers_data'] = str_data
+
+    plank_zones = []
+    for name in ["A", "B", "C", "D", "E"]:
+        act = safe_b(params.get(f'plank_zone_{name}_act', False))
+        s_val = safe_f(params.get(f'plank_zone_{name}_start'), 0.0)
+        e_val = safe_f(params.get(f'plank_zone_{name}_end'), 0.0)
+        th_val = safe_f(params.get(f'plank_zone_{name}_thick'), 2.0)
+        lin_val = safe_b(params.get(f'plank_zone_{name}_linear', False))
+        if act and e_val > s_val:
+            plank_zones.append({
+                'name': name,
+                'start': s_val,
+                'end': e_val,
+                'thick': th_val,
+                'linear': lin_val
+            })
+    plank_zones.sort(key=lambda z: z['start'])
+    params['plank_zones'] = plank_zones
+    if plank_zones and params.get('plank_stepped_act', False):
+        params['plank_start'] = min(z['start'] for z in plank_zones)
+        params['plank_end'] = max(z['end'] for z in plank_zones)
+        params['plank_thick'] = max(z['thick'] for z in plank_zones)
     params['truss_angles_dict'] = {}
     params['wing_type'] = params.get('wing_type', 'Linear')
     params['root_bolt1'] = (safe_f(params.get('root_bolt1_dx'), None), safe_f(params.get('root_bolt1_dy'), None), safe_f(params.get('root_bolt1_dia'), -1.0))

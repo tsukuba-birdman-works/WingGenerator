@@ -231,10 +231,11 @@ def solve_xfoil_cp(
     so XFOIL is invoked only when a valid X11 DISPLAY is present and with
     space-free relative file names inside a temporary directory.
     """
-    xfoil_bin = shutil.which("xfoil")
+    from core.solver_locator import find_xfoil, get_xfoil_guide
+    xfoil_bin = find_xfoil()
     if not xfoil_bin:
-        raise RuntimeError("xfoil binary was not found on PATH.")
-    if not os.environ.get("DISPLAY"):
+        raise RuntimeError("xfoil binary was not found.\n" + get_xfoil_guide())
+    if sys.platform != "win32" and not os.environ.get("DISPLAY"):
         raise RuntimeError("X11 DISPLAY is not set (XFOIL requires DISPLAY on this system).")
 
     re_val = max(float(reynolds), 1e4)
@@ -274,12 +275,18 @@ def solve_xfoil_cp(
             "",
         ])
 
+        env = os.environ.copy()
+        bin_dir = os.path.dirname(os.path.abspath(xfoil_bin))
+        if bin_dir:
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
         proc = subprocess.run(
             [xfoil_bin],
             input="\n".join(cmd_lines),
             text=True,
             capture_output=True,
             cwd=tmpdir,
+            env=env,
             timeout=timeout,
         )
         elapsed = time.perf_counter() - t0

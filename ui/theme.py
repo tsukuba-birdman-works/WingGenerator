@@ -4,10 +4,11 @@ Centralized UI theme manager (Dark / Light CAD themes) for all PySide6 windows &
 
 import json
 import os
+import sys
 from typing import Dict
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QObject, Signal, Qt
+from PySide6.QtGui import QColor, QPalette, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 _PREF_PATH = os.path.expanduser("~/.config/ribgenerator_ui_theme.json")
@@ -533,11 +534,129 @@ def build_stylesheet(theme_name: str = "dark") -> str:
     """
 
 
+def get_app_icon() -> QIcon:
+    """Return application QIcon loaded from ui/icon.png and ui/icon.svg with multiple resolutions."""
+    icon = QIcon()
+    base_dir = os.path.dirname(__file__)
+    icon_png = os.path.join(base_dir, 'icon.png')
+    icon_svg = os.path.join(base_dir, 'icon.svg')
+
+    if os.path.exists(icon_png):
+        pix = QPixmap(icon_png)
+        if not pix.isNull():
+            for sz in (16, 24, 32, 48, 64, 128, 256):
+                scaled = pix.scaled(sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                icon.addPixmap(scaled)
+        icon.addFile(icon_png)
+
+    if os.path.exists(icon_svg):
+        icon.addFile(icon_svg)
+
+    return icon
+
+
+_desktop_entry_ensured = False
+
+
+def ensure_linux_desktop_entry():
+    """Ensure Linux desktop entry and hicolor theme icons exist and are up to date."""
+    global _desktop_entry_ensured
+    if sys.platform != "linux" or _desktop_entry_ensured:
+        return
+    _desktop_entry_ensured = True
+    try:
+        base_dir = os.path.dirname(__file__)
+        icon_png = os.path.join(base_dir, "icon.png")
+        icon_svg = os.path.join(base_dir, "icon.svg")
+        home = os.path.expanduser("~")
+        apps_dir = os.path.join(home, ".local", "share", "applications")
+        os.makedirs(apps_dir, exist_ok=True)
+
+        desktop_file = os.path.join(apps_dir, "winggenerator.desktop")
+        root_dir = os.path.abspath(os.path.join(base_dir, ".."))
+        main_py = os.path.join(root_dir, "main.py")
+        py_bin = sys.executable or "/usr/bin/python3"
+
+        desktop_content = f"""[Desktop Entry]
+Version=1.0
+Type=Application
+Name=WingGenerator
+Comment=Wing & Rib Generator CAD/CAM
+Exec={py_bin} {main_py}
+Icon=winggenerator
+Terminal=false
+Categories=Engineering;Development;
+StartupWMClass=winggenerator
+"""
+        should_write = True
+        if os.path.exists(desktop_file):
+            try:
+                with open(desktop_file, "r", encoding="utf-8") as f:
+                    if f.read().strip() == desktop_content.strip():
+                        should_write = False
+            except Exception:
+                should_write = True
+
+        if should_write:
+            with open(desktop_file, "w", encoding="utf-8") as f:
+                f.write(desktop_content)
+
+        # Install icons to hicolor
+        hicolor_base = os.path.join(home, ".local", "share", "icons", "hicolor")
+
+        # Scalable SVG
+        if os.path.exists(icon_svg):
+            svg_target_dir = os.path.join(hicolor_base, "scalable", "apps")
+            os.makedirs(svg_target_dir, exist_ok=True)
+            svg_target = os.path.join(svg_target_dir, "winggenerator.svg")
+            try:
+                import shutil
+                shutil.copy2(icon_svg, svg_target)
+            except Exception:
+                pass
+
+        # Multi-resolution PNGs
+        if os.path.exists(icon_png):
+            pix = QPixmap(icon_png)
+            if not pix.isNull():
+                for sz in (16, 24, 32, 48, 64, 128, 256):
+                    sz_dir = os.path.join(hicolor_base, f"{sz}x{sz}", "apps")
+                    os.makedirs(sz_dir, exist_ok=True)
+                    sz_path = os.path.join(sz_dir, "winggenerator.png")
+                    scaled = pix.scaled(sz, sz, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    scaled.save(sz_path, "PNG")
+
+        # Update caches quietly
+        try:
+            import subprocess
+            subprocess.run(["gtk-update-icon-cache", "-q", "-t", hicolor_base], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["update-desktop-database", apps_dir], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def apply_app_theme(theme_name: str = None, widget: QWidget = None) -> str:
     """Apply active or specified theme globally to QApplication (and repolish widget if provided)."""
     mgr = get_theme_manager()
     name = theme_name if theme_name in THEMES else mgr.current_theme
     mgr.set_theme(name, persist=False)
+    app = QApplication.instance()
+    if app is not None:
+        if not app.property("_winggenerator_app_id_init"):
+            app.setProperty("_winggenerator_app_id_init", True)
+            if not app.applicationName() or app.applicationName() in ("python3", "python"):
+                app.setApplicationName("winggenerator")
+            if hasattr(app, "setDesktopFileName") and not app.desktopFileName():
+                try:
+                    app.setDesktopFileName("winggenerator")
+                except Exception:
+                    pass
+            app_icon = get_app_icon()
+            if not app_icon.isNull():
+                app.setWindowIcon(app_icon)
+            ensure_linux_desktop_entry()
     if widget is not None:
         repolish_widget(widget)
     return name

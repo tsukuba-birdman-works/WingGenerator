@@ -8,7 +8,7 @@ class Wing3DBuilder:
         self.engine = engine
         self.p = params
 
-    def _collect_geometry_data(self):
+    def _collect_geometry_data(self, progress_callback=None):
         """
         3Dジオメトリデータを収集する共通処理。
         戻り値: (scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm)
@@ -23,9 +23,13 @@ class Wing3DBuilder:
         other_meshes = {}
 
         is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+        total_ribs = len(self.p.get('y_positions', []))
+        total_steps = max(1, total_ribs + 5)
 
         # 1. 通常リブのジオメトリ情報を生成 (根リブ基準)
         for i, y_local in enumerate(self.p['y_positions']):
+            if progress_callback:
+                progress_callback(i + 1, total_steps, f"リブ生成中 ({i+1}/{total_ribs})...")
             res, c_m, y_ext, y_start, thick = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
 
             # Ribs
@@ -127,10 +131,14 @@ class Wing3DBuilder:
                     scene_rib_data.append((y_start + thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
 
         # 2. カーボンリブのジオメトリ情報を生成
+        if progress_callback:
+            progress_callback(total_ribs + 1, total_steps, "カーボンリブ生成中...")
         if self.p['export_carbon_ribs']:
             self._generate_carbon_ribs_data(scene_rib_data)
 
         # 3. 各パーツのメッシュを生成 (根リブ基準: 根リブ Y=0.0。接合部長がある場合は根リブから内側 -joint_length に延伸)
+        if progress_callback:
+            progress_callback(total_ribs + 2, total_steps, "桁・パイプメッシュ生成中...")
         joint_len = float(self.p.get('joint_length', 0.0) or 0.0)
         if not is_center and joint_len > 0:
             main_spar_centers.insert(0, [0.0, -joint_len, 0.0])
@@ -154,6 +162,8 @@ class Wing3DBuilder:
         if self.p['export_rear_spar']:
             inner = self.p.get('rear_spar_inner_dia', self.p['rear_spar_dia'] - 2.0) / 2.0
             other_meshes["Rear_Spar"] = Wing3DExporter.generate_pipe_mesh(rear_spar_centers, self.p['rear_spar_dia'] / 2.0, inner)
+        if progress_callback:
+            progress_callback(total_ribs + 3, total_steps, "外皮・ストリンガー生成中...")
         if self.p['export_plank']: other_meshes["Plank_Skin"] = Wing3DExporter.generate_lofted_surface(plank_curves)
         if self.p['export_te']: other_meshes["TE_Skin"] = Wing3DExporter.generate_lofted_surface(te_curves)
         if self.p['export_film']: other_meshes["Film_Skin"] = Wing3DExporter.generate_lofted_surface(film_curves)
@@ -164,6 +174,8 @@ class Wing3DBuilder:
             for i, c_curves in enumerate(te_cap_curves):
                 if len(c_curves) >= 2: other_meshes[f"TE_Cap_{i}"] = Wing3DExporter.generate_lofted_surface(c_curves)
 
+        if progress_callback:
+            progress_callback(total_ribs + 4, total_steps, "コネクタ・ブレース生成中...")
         if self.p['export_connectors']: self._generate_connector_meshes(other_meshes, main_spar_centers, rear_spar_centers)
         if self.p['export_diag_spars']: self._generate_diag_spar_meshes(other_meshes, main_spar_centers, rear_spar_centers)
         if self.p['export_xbrace_wires']: self._generate_xbrace_meshes(other_meshes, rear_spar_centers)
@@ -204,7 +216,7 @@ class Wing3DBuilder:
         te_span_mm = self.p.get('wing_span', 0.0)
         return scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm
 
-    def build_geometry(self):
+    def build_geometry(self, progress_callback=None):
         """
         3Dジオメトリを構築し、メモリ上の辞書形式で返す。
         ファイルへの書き出しは行わない。3Dエクスポートと100%同一の正確な幾何形状を生成する。
@@ -218,9 +230,13 @@ class Wing3DBuilder:
             'main_spar_span_mm': float,        主桦スパン長 [mm]
         }
         """
-        scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm = self._collect_geometry_data()
+        scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm = self._collect_geometry_data(progress_callback=progress_callback)
         is_left = self.p['wing_type'] == "Left"
         rib_data_to_export = [d for d in scene_rib_data if d[-1] != 'Ribs' or self.p.get('export_ribs', True)]
+
+        total_steps = len(self.p.get('y_positions', [])) + 5
+        if progress_callback:
+            progress_callback(total_steps, total_steps, "3Dシーン合成中...")
 
         scene_geoms = Wing3DExporter.build_scene_geoms(
             rib_data_to_export, other_meshes, is_left_wing=is_left, part_colors=part_colors,
@@ -250,11 +266,14 @@ class Wing3DBuilder:
         }
         return scene_geoms, analytics
 
-    def build_and_export(self, filepath):
+    def build_and_export(self, filepath, progress_callback=None):
         import trimesh
-        scene_rib_data, other_meshes, part_colors, _rib_orig, _te_span = self._collect_geometry_data()
+        scene_rib_data, other_meshes, part_colors, _rib_orig, _te_span = self._collect_geometry_data(progress_callback=progress_callback)
         is_left = self.p['wing_type'] == "Left"
         rib_data_to_export = [d for d in scene_rib_data if d[-1] != 'Ribs' or self.p.get('export_ribs', True)]
+        total_steps = len(self.p.get('y_positions', [])) + 5
+        if progress_callback:
+            progress_callback(total_steps, total_steps, "3Dシーン保存中...")
         Wing3DExporter.export_3d_scene(filepath, rib_data_to_export, other_meshes, is_left_wing=is_left, part_colors=part_colors, params=self.p)
 
     def _generate_rib_at_y(self, y_local, rib_index, thickness, is_carbon=False, te_cut_override=None):
@@ -344,10 +363,15 @@ class Wing3DBuilder:
                 if self.p.get('rear_spar_cutoff_start', 500.0) < y_conn_end and y_c > y_conn_end:
                     continue
             
-            if conn_type.startswith("V-Shape"):
+            if str(conn_type).startswith("V"):
                 offset = r_conn
-                # default to inner=up if just "V-Shape" (old saves)
-                inner_goes_up = True if conn_type == "V-Shape" else ("In=Up" in conn_type or "In-up" in conn_type or "Out-down" in conn_type)
+                # root-up (or legacy In-up / Out-down): inner (root side) connects to upper spar surface
+                # root-down (or legacy In-down / Out-up): inner (root side) connects to lower spar surface
+                s_lower = str(conn_type).lower()
+                if "root-down" in s_lower or "in-down" in s_lower or "out-up" in s_lower:
+                    inner_goes_up = False
+                else:
+                    inner_goes_up = True
                 
                 y_inner = y_c - offset
                 y_outer = y_c + offset
@@ -486,7 +510,7 @@ class Wing3DBuilder:
                 if y_c not in conn_wraps:
                     is_v_shape = False
                     for cy, ctype in self.p['connectors']:
-                        if cy is not None and abs(cy - y_c) < 1e-3 and ctype.startswith("V-Shape"):
+                        if cy is not None and abs(cy - y_c) < 1e-3 and str(ctype).startswith("V"):
                             is_v_shape = True
                             break
                     

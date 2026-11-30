@@ -652,10 +652,15 @@ class FEACanvasWidget(QWidget):
     def _draw_grid(self, painter: QPainter, w: int, h: int):
         min_wx, max_wy = self.screen_to_world(0, 0)
         max_wx, min_wy = self.screen_to_world(w, h)
-        target_world = 85.0 / max(self.scale, 1e-6)
+        target_world = 80.0 / max(self.scale, 1e-6)
         exp = math.floor(math.log10(max(target_world, 1e-6)))
         frac = target_world / (10 ** exp)
-        step = (1.0 if frac < 1.5 else (2.0 if frac < 3.5 else (5.0 if frac < 7.5 else 10.0))) * (10 ** exp)
+        if frac < 2.2:
+            step = 1.0 * (10 ** exp)
+        elif frac < 7.0:
+            step = 5.0 * (10 ** exp)
+        else:
+            step = 10.0 * (10 ** exp)
 
         painter.setPen(QPen(self.grid_color, 1.0))
         x = math.floor(min_wx / step) * step

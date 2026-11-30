@@ -1,4 +1,4 @@
-# WingGenerator (Ver.1.1.2)
+# WingGenerator (Ver.1.2.3)
 
 TBW機・人力飛行機・UAV向けの **翼二次構造設計・加工データ生成・重量積算・強度解析** を統合した PySide6 CAD/CAM デスクトップアプリケーションです。
 
@@ -8,18 +8,25 @@ TBW機・人力飛行機・UAV向けの **翼二次構造設計・加工デー�
 
 ### Python パッケージ
 - Python 3.10 以降推奨
-- 必須ライブラリ: `PySide6`, `numpy`, `scipy`, `shapely`, `ezdxf`, `trimesh`
-- FEA メッシュ生成用: `gmsh`
+- 必須ライブラリ: `PySide6`, `numpy`, `scipy`, `shapely`, `ezdxf`
+- 拡張機能用: `trimesh` (3Dモデル出力), `gmsh` (FEAメッシュ生成), `matplotlib`
 
 ```bash
-pip install PySide6 numpy scipy shapely ezdxf trimesh gmsh
+pip install PySide6 numpy scipy shapely ezdxf trimesh gmsh matplotlib
 ```
 
+※ 起動時に依存環境チェックが自動実行されます。`python3 main.py --check-deps` で手動診断も可能です。
+
 ### 外部ツール（使用する機能に応じて導入）
-- **CalculiX (`ccx`)** — FEA 強度解析の実行に必須（PATH が通っていること）
+プロジェクト直下の `tools/` フォルダに実行ファイル（バイナリ / `.exe`）を配置するだけで、PATH 設定不要で自動認識されます。
+- **CalculiX (`ccx`)** — FEA 強度解析の実行に使用
+  - Windows: `ccx.exe` (および付属 `.dll`) を `tools/` フォルダに配置
   - Ubuntu / Debian: `sudo apt install calculix-ccx`
-  - Windows / macOS: CalculiX バイナリを導入し PATH に設定
-- **XFOIL (`xfoil`)** — *任意*: FEA の試験的機能「空力圧力分布自動生成」で粘性境界層解析を優先使用する場合に必要（未検出時や非X11環境では純 NumPy 製 2D Hess-Smith パネル法へ自動フォールバック）
+  - macOS: `brew install ccx-calculix` または `tools/` にバイナリ配置
+- **XFOIL (`xfoil`)** — *任意*: FEA 空力圧力分布自動生成で粘性境界層解析を優先使用する場合に使用（未検出時は純 NumPy 製 2D Hess-Smith パネル法へ自動フォールバック）
+  - Windows: `xfoil.exe` を `tools/` フォルダに配置
+  - Ubuntu / Debian: `sudo apt install xfoil`
+  - macOS: `brew install xfoil` または `tools/` にバイナリ配置
 - **Blender (`blender`)** — *任意*: 3D モデル生成時の一部パーツ（コネクタ／斜めコネクタ等）の精密ブーリアン差集合演算に使用
 
 ---

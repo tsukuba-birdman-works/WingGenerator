@@ -5,9 +5,9 @@ Matplotlibの代わりに QPainter を使用して 60FPS の滑らかな描画�
 
 import math
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import (
-    QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF
+    QPainter, QColor, QPen, QBrush, QFont, QFontMetrics, QPainterPath, QPolygonF
 )
 from PySide6.QtWidgets import QWidget
 
@@ -18,8 +18,10 @@ class RibCAD2DWidget(QWidget):
     - パン (中ボタン/右ボタンドラッグ)
     - ズーム (マウスホイール、カーソル位置中心)
     - 視点リセット (ダブルクリック / reset_view)
+    - レイヤー表示・非表示機能 (凡例クリック / ポップアップメニュー連動)
     - 適応型CADグリッド、原点軸、スケールバー、凡例、警告バナー
     """
+    layers_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -46,11 +48,18 @@ class RibCAD2DWidget(QWidget):
         self.y_label = "Y (mm)"
         self.custom_limits = None  # (xlim, ylim)
 
+        # レイヤー表示・非表示管理
+        self.hidden_layers = set()
+        self.legend_rect = None
+        self.legend_items_rects = []
+        self.hovered_legend_label = None
+
         # 表示設定
         self.show_grid = True
         self.show_axes = True
         self.show_legend = True
         self.show_ruler = True
+        self.current_grid_step = 100.0
 
         # カラーパレット (ダークCADスタイル)
         self.bg_theme = 'dark'
@@ -211,6 +220,38 @@ class RibCAD2DWidget(QWidget):
             'label': label
         })
 
+    def add_circle(self, cx: float, cy: float, r: float, color='#ef4444', width=1.0, fill_color=None, label=None):
+        """ワールド座標 (cx, cy) に半径 r の円（穴など）を追加"""
+        pen = QPen(QColor(color), width)
+        brush = QBrush(QColor(fill_color)) if fill_color else Qt.NoBrush
+        self.entities.append({
+            'type': 'circle',
+            'cx': float(cx),
+            'cy': float(cy),
+            'r': float(r),
+            'pen': pen,
+            'brush': brush,
+            'label': label
+        })
+
+    def add_text(self, x: float, y: float, text: str, color='#ffffff', size=9, align='center', bold=True, label=None, strokes=None):
+        """ワールド座標 (x, y) にテキスト注記を追加（複数行対応 / strokes単線ベクターフォント対応）"""
+        pen = QPen(QColor(color), 1.0)
+        self.entities.append({
+            'type': 'text',
+            'x': float(x),
+            'y': float(y),
+            'text': str(text),
+            'color': QColor(color),
+            'pen': pen,
+            'brush': QBrush(QColor(color)),
+            'size': int(size),
+            'align': align,
+            'bold': bold,
+            'label': label,
+            'strokes': strokes
+        })
+
     def set_title(self, title: str):
         self.title = title
 
@@ -223,6 +264,67 @@ class RibCAD2DWidget(QWidget):
 
     def set_custom_limits(self, xlim, ylim):
         self.custom_limits = (xlim, ylim)
+
+    # ==========================================
+    # レイヤー表示・非表示 API
+    # ==========================================
+    def toggle_layer(self, label: str):
+        """指定レイヤーの表示・非表示をトグル"""
+        if not label:
+            return
+        if label in self.hidden_layers:
+            self.hidden_layers.remove(label)
+        else:
+            self.hidden_layers.add(label)
+        self.layers_changed.emit()
+        self.update()
+
+    def set_layer_visible(self, label: str, visible: bool):
+        """指定レイヤーの表示状態を設定"""
+        if not label:
+            return
+        if visible:
+            self.hidden_layers.discard(label)
+        else:
+            self.hidden_layers.add(label)
+        self.layers_changed.emit()
+        self.update()
+
+    def is_layer_visible(self, label: str) -> bool:
+        """指定レイヤーが表示中かどうか"""
+        return label not in self.hidden_layers
+
+    def show_all_layers(self):
+        """全レイヤーを表示"""
+        if self.hidden_layers:
+            self.hidden_layers.clear()
+            self.layers_changed.emit()
+            self.update()
+
+    def hide_all_layers(self):
+        """全レイヤーを非表示"""
+        for e in self.entities:
+            lbl = e.get('label')
+            if lbl:
+                self.hidden_layers.add(lbl)
+        self.layers_changed.emit()
+        self.update()
+
+    def get_available_layers(self):
+        """現在登録されているレイヤー名（ラベル）の一覧を登録順で取得"""
+        layers = []
+        for e in self.entities:
+            lbl = e.get('label')
+            if lbl and lbl not in layers:
+                layers.append(lbl)
+        return layers
+
+    def _is_entity_visible(self, e):
+        """エンティティが表示対象かどうか判定"""
+        lbl = e.get('label')
+        if lbl and lbl in self.hidden_layers:
+            return False
+        return True
 
     # ==========================================
     # 視点自動調整 (Fit to Data)
@@ -240,6 +342,18 @@ class RibCAD2DWidget(QWidget):
                     all_pts.append(np.array([[e['x'], e['y']]]))
                 elif e['type'] == 'arrow':
                     all_pts.append(np.array([e['p1'], e['p2']]))
+                elif e['type'] == 'circle':
+                    cx, cy, r = e['cx'], e['cy'], e['r']
+                    all_pts.append(np.array([[cx - r, cy - r], [cx + r, cy + r]]))
+                elif e['type'] == 'text':
+                    if e.get('strokes'):
+                        s_pts = [p for stroke in e['strokes'] for p in stroke]
+                        if s_pts:
+                            all_pts.append(np.array(s_pts))
+                        else:
+                            all_pts.append(np.array([[e['x'], e['y']]]))
+                    else:
+                        all_pts.append(np.array([[e['x'], e['y']]]))
 
             if not all_pts:
                 self.pan_x = 0.0
@@ -290,6 +404,15 @@ class RibCAD2DWidget(QWidget):
         self.update()
 
     def mousePressEvent(self, event):
+        # 凡例クリックによるレイヤートグル (左クリック)
+        if event.button() == Qt.LeftButton and self.show_legend:
+            pos = event.position()
+            for rect, lbl in self.legend_items_rects:
+                if rect.contains(pos):
+                    self.toggle_layer(lbl)
+                    event.accept()
+                    return
+
         """中ボタン / 右ボタン でパン開始"""
         if event.button() in (Qt.MiddleButton, Qt.RightButton) or (event.button() == Qt.LeftButton and event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)):
             self.is_panning = True
@@ -298,9 +421,25 @@ class RibCAD2DWidget(QWidget):
             event.accept()
 
     def mouseMoveEvent(self, event):
-        """パン操作 & カーソル座標追従"""
+        """パン操作 & カーソル座標追従 & 凡例ホバー処理"""
         pos = event.position()
         self.cursor_world_x, self.cursor_world_y = self.screen_to_world(pos.x(), pos.y())
+
+        # 凡例ホバー判定
+        hovered_lbl = None
+        if self.show_legend and not self.is_panning:
+            for rect, lbl in self.legend_items_rects:
+                if rect.contains(pos):
+                    hovered_lbl = lbl
+                    break
+
+        if hovered_lbl != self.hovered_legend_label:
+            self.hovered_legend_label = hovered_lbl
+            if hovered_lbl is not None:
+                self.setCursor(Qt.PointingHandCursor)
+            elif not self.is_panning:
+                self.setCursor(Qt.ArrowCursor)
+            self.update()
 
         if self.is_panning and self.last_mouse_pos is not None:
             dx = pos.x() - self.last_mouse_pos.x()
@@ -311,8 +450,15 @@ class RibCAD2DWidget(QWidget):
             self.user_zoomed = True
             self.update()
         else:
-            # カーソル座標表示を更新
             self.update()
+
+    def leaveEvent(self, event):
+        """ウィジェット外へマウスが出たときのホバー解除"""
+        if self.hovered_legend_label is not None:
+            self.hovered_legend_label = None
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self.is_panning:
@@ -350,57 +496,94 @@ class RibCAD2DWidget(QWidget):
         painter.end()
 
     def _draw_grid_and_axes(self, painter: QPainter):
-        """適応型CADグリッドと座標軸の描画"""
+        """適応型CADグリッドと座標軸の描画（キリのいい 1, 5, 10 体系 & 目盛りラベル付き）"""
         w, h = self.width(), self.height()
         wx_min, wy_max = self.screen_to_world(0, 0)
         wx_max, wy_min = self.screen_to_world(w, h)
 
-        # 画面ピクセル長が 40px〜100px になるグリッド幅を決定
-        target_step_px = 60.0
+        # 画面ピクセル長が 50px〜150px になるキリの良いグリッド幅を決定 (1, 5, 10 体系: 1, 5, 10, 50, 100, 500...)
+        target_step_px = 80.0
         target_step_mm = target_step_px / max(self.scale, 1e-4)
 
-        # キリの良い数値 (1, 2, 5 * 10^n)
         exp = math.floor(math.log10(max(target_step_mm, 1e-3)))
         base = target_step_mm / (10 ** exp)
-        if base < 1.5:
+        if base < 2.2:
             step = 1.0 * (10 ** exp)
-        elif base < 3.5:
-            step = 2.0 * (10 ** exp)
-        elif base < 7.5:
+        elif base < 7.0:
             step = 5.0 * (10 ** exp)
         else:
             step = 10.0 * (10 ** exp)
+
+        self.current_grid_step = step
+
+        # 原点軸のスクリーン座標
+        sx_origin, sy_origin = self.world_to_screen(0, 0)
 
         # グリッド描画
         painter.setPen(QPen(self.grid_color, 1.0, Qt.SolidLine))
         start_x = math.floor(wx_min / step) * step
         curr_x = start_x
-        while curr_x <= wx_max:
+        while curr_x <= wx_max + step * 0.1:
             sx, _ = self.world_to_screen(curr_x, 0)
             painter.drawLine(int(sx), 0, int(sx), h)
             curr_x += step
 
         start_y = math.floor(wy_min / step) * step
         curr_y = start_y
-        while curr_y <= wy_max:
+        while curr_y <= wy_max + step * 0.1:
             _, sy = self.world_to_screen(0, curr_y)
             painter.drawLine(0, int(sy), w, int(sy))
             curr_y += step
 
         # 原点軸 (X=0, Y=0)
         if self.show_axes:
-            axis_pen = QPen(self.axis_color, 1.0, Qt.DashLine)
+            axis_pen = QPen(self.axis_color, 1.2, Qt.DashLine)
             painter.setPen(axis_pen)
-            sx_origin, sy_origin = self.world_to_screen(0, 0)
             if 0 <= sx_origin <= w:
                 painter.drawLine(int(sx_origin), 0, int(sx_origin), h)
             if 0 <= sy_origin <= h:
                 painter.drawLine(0, int(sy_origin), w, int(sy_origin))
 
+        # 目盛り数値ラベル (X軸・Y軸)
+        label_color = QColor(self.subtext_color)
+        label_color.setAlpha(150)
+        painter.setPen(label_color)
+        painter.setFont(QFont("Arial", 8))
+        fm = painter.fontMetrics()
+
+        # X目盛りラベル (X軸交差付近、または画面下端付近に配置)
+        lbl_y = int(min(max(sy_origin + 14, 25), h - 28))
+        curr_x = start_x
+        while curr_x <= wx_max + step * 0.1:
+            sx, _ = self.world_to_screen(curr_x, 0)
+            in_hud_x = (sx < 290 and lbl_y > h - 45)
+            in_title_x = (sx < 220 and lbl_y < 55)
+            if 30 <= sx <= w - 30 and not in_hud_x and not in_title_x:
+                val_str = f"{int(round(curr_x))}" if step >= 1.0 else f"{curr_x:.1f}"
+                tw = fm.horizontalAdvance(val_str)
+                painter.drawText(int(sx - tw / 2.0), lbl_y, val_str)
+            curr_x += step
+
+        # Y目盛りラベル (Y軸交差付近、または画面左端付近に配置)
+        lbl_x = int(min(max(sx_origin - 6, 35), w - 35))
+        curr_y = start_y
+        while curr_y <= wy_max + step * 0.1:
+            _, sy = self.world_to_screen(0, curr_y)
+            in_hud_y = (lbl_x < 290 and sy > h - 45)
+            in_title_y = (lbl_x < 220 and sy < 55)
+            is_origin = (abs(curr_y) < step * 0.1) and (0 <= sx_origin <= w and 0 <= sy_origin <= h)
+            if 25 <= sy <= h - 25 and not in_hud_y and not in_title_y and not is_origin:
+                val_str = f"{int(round(curr_y))}" if step >= 1.0 else f"{curr_y:.1f}"
+                tw = fm.horizontalAdvance(val_str)
+                painter.drawText(int(lbl_x - tw), int(sy + fm.ascent() / 2.0 - 1), val_str)
+            curr_y += step
+
     def _draw_entities(self, painter: QPainter):
         """全CAD要素の高速ベクター描画"""
         # 第一パス: 塗りつぶしポリゴン
         for e in self.entities:
+            if not self._is_entity_visible(e):
+                continue
             if e['type'] == 'polygon':
                 pts = e['pts']
                 poly = QPolygonF()
@@ -413,6 +596,8 @@ class RibCAD2DWidget(QWidget):
 
         # 第二パス: 折れ線 (輪郭線・穴・切削パス)
         for e in self.entities:
+            if not self._is_entity_visible(e):
+                continue
             if e['type'] == 'polyline':
                 pts = e['pts']
                 if len(pts) < 2:
@@ -429,6 +614,8 @@ class RibCAD2DWidget(QWidget):
 
         # 第三パス: マーカー (中心点、タブ、切削開始点など)
         for e in self.entities:
+            if not self._is_entity_visible(e):
+                continue
             if e['type'] == 'marker':
                 sx, sy = self.world_to_screen(e['x'], e['y'])
                 s = e['size']
@@ -448,6 +635,8 @@ class RibCAD2DWidget(QWidget):
 
         # 第四パス: 矢印 (切削方向)
         for e in self.entities:
+            if not self._is_entity_visible(e):
+                continue
             if e['type'] == 'arrow':
                 p1x, p1y = self.world_to_screen(*e['p1'])
                 p2x, p2y = self.world_to_screen(*e['p2'])
@@ -466,6 +655,63 @@ class RibCAD2DWidget(QWidget):
                 arrow_poly = QPolygonF([tip, b1, b2])
                 painter.setBrush(e['brush'])
                 painter.drawPolygon(arrow_poly)
+
+        # 第五パス: 実スケール円 (ネジ穴など)
+        for e in self.entities:
+            if not self._is_entity_visible(e):
+                continue
+            if e['type'] == 'circle':
+                sx, sy = self.world_to_screen(e['cx'], e['cy'])
+                r_px = max(1.0, e['r'] * self.scale)
+                painter.setPen(e['pen'])
+                painter.setBrush(e['brush'])
+                painter.drawEllipse(QPointF(sx, sy), r_px, r_px)
+
+        # 第六パス: テキスト注記 (ジグ刻印など)
+        for e in self.entities:
+            if not self._is_entity_visible(e):
+                continue
+            if e['type'] == 'text':
+                strokes = e.get('strokes')
+                if strokes:
+                    # 単線ベクターストロークフォント（頂点・線分データ）
+                    # ワールド座標系（mm）で定義されており、ズーム・パンに完全連動して
+                    # 部品表面の物理的な彫刻加工パス・テクスチャとして自然に描画される
+                    tool_w_px = max(1.2, min(3.5, 2.0 * self.scale))
+                    pen = QPen(e['color'], tool_w_px, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                    painter.setPen(pen)
+                    for stroke in strokes:
+                        if len(stroke) >= 2:
+                            for i in range(len(stroke) - 1):
+                                p1 = stroke[i]
+                                p2 = stroke[i+1]
+                                sx1, sy1 = self.world_to_screen(p1[0], p1[1])
+                                sx2, sy2 = self.world_to_screen(p2[0], p2[1])
+                                painter.drawLine(QPointF(sx1, sy1), QPointF(sx2, sy2))
+                else:
+                    sx, sy = self.world_to_screen(e['x'], e['y'])
+                    # スケールに応じた可読フォントサイズ（ズームしても潰れない適応サイズ）
+                    font_pt = max(7, min(14, int(e['size'] * (self.scale ** 0.35))))
+                    font = QFont("Arial", font_pt, QFont.Bold if e.get('bold', True) else QFont.Normal)
+                    painter.setFont(font)
+                    painter.setPen(e['color'])
+                    fm = QFontMetrics(font)
+
+                    lines = e['text'].split('\n')
+                    line_h = fm.lineSpacing()
+                    total_h = len(lines) * line_h
+                    start_sy = sy - total_h / 2.0 + fm.ascent()
+
+                    for l_idx, line in enumerate(lines):
+                        ly = start_sy + l_idx * line_h
+                        lw = fm.horizontalAdvance(line)
+                        if e.get('align') == 'center':
+                            lx = sx - lw / 2.0
+                        elif e.get('align') == 'right':
+                            lx = sx - lw
+                        else:
+                            lx = sx
+                        painter.drawText(QPointF(lx, ly), line)
 
     def _draw_hud(self, painter: QPainter):
         """タイトル、警告バナー、スケールバー、凡例を描画"""
@@ -497,10 +743,10 @@ class RibCAD2DWidget(QWidget):
             painter.setPen(QColor("#ffffff"))
             painter.drawText(QRectF(rx, 10, rect_w, 28), Qt.AlignCenter, warn_text)
 
-        # スケールバー & カーソル座標 (左下)
+        # スケールバー & カーソル座標 & グリッド幅 (左下)
         if self.show_ruler:
-            # 50mm または 100mm のバー長をピクセル換算
-            ruler_mm = 100.0 if self.scale * 100.0 <= 250.0 else 50.0
+            step = getattr(self, 'current_grid_step', 100.0)
+            ruler_mm = step
             ruler_px = ruler_mm * self.scale
             by = h - 18
             bx = 16
@@ -510,12 +756,14 @@ class RibCAD2DWidget(QWidget):
             painter.drawLine(int(bx + ruler_px), by - 4, int(bx + ruler_px), by + 4)
             painter.setFont(QFont("Arial", 8))
             painter.setPen(self.subtext_color)
-            painter.drawText(int(bx + ruler_px + 8), by + 4, f"{ruler_mm:.0f} mm")
+            step_str = f"{ruler_mm:.0f} mm" if ruler_mm >= 1.0 else f"{ruler_mm:.1f} mm"
+            painter.drawText(int(bx + ruler_px + 8), by + 4, step_str)
 
-            coord_str = f"X: {self.cursor_world_x:+.1f} mm  |  Y: {self.cursor_world_y:+.1f} mm  (Zoom: {self.scale * 100:.0f}%)"
+            coord_str = f"X: {self.cursor_world_x:+.1f} mm  |  Y: {self.cursor_world_y:+.1f} mm  |  Grid: {step_str}  (Zoom: {self.scale * 100:.0f}%)"
             painter.drawText(bx, by - 12, coord_str)
 
-        # 凡例 (右上)
+        # 凡例 (右上) - インタラクティブレイヤー切り替え対応
+        self.legend_items_rects = []
         if self.show_legend:
             labels_dict = {}
             for e in self.entities:
@@ -526,41 +774,116 @@ class RibCAD2DWidget(QWidget):
             if labels_dict:
                 painter.setFont(QFont("Arial", 8))
                 fm = painter.fontMetrics()
-                item_h = 18
+                item_h = 20
                 max_w = 0
                 for lbl in labels_dict.keys():
                     max_w = max(max_w, fm.horizontalAdvance(lbl))
-                box_w = max_w + 36
-                box_h = len(labels_dict) * item_h + 12
+
+                # チェックボックス(14px) + アイコン(16px) + 余白
+                box_w = max_w + 68
+                box_h = len(labels_dict) * item_h + 14
                 box_x = w - box_w - 14
                 box_y = 14
+                self.legend_rect = QRectF(box_x, box_y, box_w, box_h)
 
                 # 半透明背景
                 painter.setPen(QPen(QColor(63, 63, 70, 160), 1))
-                painter.setBrush(QBrush(QColor(24, 24, 27, 210)))
-                painter.drawRoundedRect(QRectF(box_x, box_y, box_w, box_h), 4, 4)
+                painter.setBrush(QBrush(QColor(24, 24, 27, 215)))
+                painter.drawRoundedRect(self.legend_rect, 6, 6)
 
-                # 各項目描画
-                curr_y = box_y + 16
+                curr_y = box_y + 8
                 for lbl, e in labels_dict.items():
-                    # アイコン描画
-                    ix = box_x + 8
-                    iy = curr_y - 4
-                    if e['type'] == 'polyline':
-                        painter.setPen(e['pen'])
-                        painter.drawLine(ix, iy, ix + 14, iy)
-                    elif e['type'] == 'polygon':
-                        painter.setPen(e['pen'])
-                        painter.setBrush(e['brush'])
-                        painter.drawRect(ix, iy - 4, 14, 8)
-                    elif e['type'] == 'marker':
-                        painter.setPen(e['pen'])
-                        painter.setBrush(e.get('brush', Qt.NoBrush))
-                        painter.drawEllipse(ix + 7, iy, 4, 4)
-                    elif e['type'] == 'arrow':
-                        painter.setPen(e['pen'])
-                        painter.drawLine(ix, iy, ix + 14, iy)
+                    item_rect = QRectF(box_x + 3, curr_y, box_w - 6, item_h)
+                    self.legend_items_rects.append((item_rect, lbl))
 
-                    painter.setPen(self.text_color)
-                    painter.drawText(ix + 20, curr_y, lbl)
+                    is_visible = self.is_layer_visible(lbl)
+                    is_hovered = (self.hovered_legend_label == lbl)
+
+                    # ホバー時ハイライト
+                    if is_hovered:
+                        painter.setPen(Qt.NoPen)
+                        painter.setBrush(QColor(255, 255, 255, 28))
+                        painter.drawRoundedRect(item_rect, 3, 3)
+
+                    center_y = curr_y + item_h / 2.0
+
+                    # 1. チェックボックス描画 (幅11px, 高さ11px)
+                    chk_size = 11.0
+                    chk_x = box_x + 8.0
+                    chk_y = center_y - chk_size / 2.0
+                    chk_rect = QRectF(chk_x, chk_y, chk_size, chk_size)
+
+                    if is_visible:
+                        painter.setPen(QPen(QColor("#3b82f6"), 1.2))
+                        painter.setBrush(QBrush(QColor("#2563eb")))
+                        painter.drawRoundedRect(chk_rect, 2, 2)
+                        # 白のチェックマーク ✓
+                        painter.setPen(QPen(QColor("#ffffff"), 1.6))
+                        p_check = QPainterPath()
+                        p_check.moveTo(chk_x + 2.5, chk_y + 5.5)
+                        p_check.lineTo(chk_x + 4.8, chk_y + 8.2)
+                        p_check.lineTo(chk_x + 8.5, chk_y + 2.8)
+                        painter.drawPath(p_check)
+                    else:
+                        painter.setPen(QPen(QColor("#71717a"), 1.2))
+                        painter.setBrush(QBrush(QColor("#27272a")))
+                        painter.drawRoundedRect(chk_rect, 2, 2)
+
+                    # 2. アイコン描画
+                    ix = box_x + 25.0
+                    alpha_factor = 1.0 if is_visible else 0.30
+
+                    icon_pen = QPen(e.get('pen', QColor(e.get('color', '#ffffff'))))
+                    col = icon_pen.color()
+                    col.setAlphaF(max(0.0, min(1.0, col.alphaF() * alpha_factor)))
+                    icon_pen.setColor(col)
+
+                    if e['type'] == 'polyline':
+                        painter.setPen(icon_pen)
+                        painter.drawLine(QPointF(ix, center_y), QPointF(ix + 14.0, center_y))
+                    elif e['type'] == 'polygon':
+                        icon_brush = QBrush(e.get('brush', Qt.NoBrush))
+                        b_col = icon_brush.color()
+                        b_col.setAlphaF(max(0.0, min(1.0, b_col.alphaF() * alpha_factor)))
+                        icon_brush.setColor(b_col)
+                        painter.setPen(icon_pen)
+                        painter.setBrush(icon_brush)
+                        painter.drawRect(QRectF(ix, center_y - 4.0, 14.0, 8.0))
+                    elif e['type'] == 'circle':
+                        painter.setPen(icon_pen)
+                        painter.setBrush(e.get('brush', Qt.NoBrush))
+                        painter.drawEllipse(QRectF(ix + 3.0, center_y - 3.5, 7.0, 7.0))
+                    elif e['type'] == 'text':
+                        painter.setPen(icon_pen)
+                        t_font = QFont("Arial", 8, QFont.Bold)
+                        painter.setFont(t_font)
+                        painter.drawText(QRectF(ix, center_y - 6.0, 14.0, 12.0), Qt.AlignCenter, "T")
+                    elif e['type'] == 'marker':
+                        m_brush = QBrush(e.get('brush', Qt.NoBrush))
+                        b_col = m_brush.color()
+                        b_col.setAlphaF(max(0.0, min(1.0, b_col.alphaF() * alpha_factor)))
+                        m_brush.setColor(b_col)
+                        painter.setPen(icon_pen)
+                        painter.setBrush(m_brush)
+                        painter.drawEllipse(QRectF(ix + 3.0, center_y - 3.5, 7.0, 7.0))
+                    elif e['type'] == 'arrow':
+                        painter.setPen(icon_pen)
+                        painter.drawLine(QPointF(ix, center_y), QPointF(ix + 14.0, center_y))
+
+                    # 3. ラベルテキスト描画
+                    text_x = box_x + 44.0
+                    text_y = center_y + 4.0
+                    if is_visible:
+                        painter.setPen(self.text_color)
+                        painter.drawText(QPointF(text_x, text_y), lbl)
+                    else:
+                        # 非表示時はグレーアウト & 取り消し線
+                        painter.setPen(QColor(130, 130, 138))
+                        painter.drawText(QPointF(text_x, text_y), lbl)
+                        text_w = fm.horizontalAdvance(lbl)
+                        painter.setPen(QPen(QColor(130, 130, 138), 1.0))
+                        painter.drawLine(QPointF(text_x, center_y), QPointF(text_x + text_w, center_y))
+
                     curr_y += item_h
+        else:
+            self.legend_rect = None

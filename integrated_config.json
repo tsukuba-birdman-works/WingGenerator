@@ -1,0 +1,18 @@
+{
+    "z_start": "133",
+    "z_int": "30",
+    "pts": "60",
+    "spar_layer": "HOLE",
+    "prop_range": "all",
+    "mold_x": "135",
+    "mold_y": "215",
+    "mold_seg": "210",
+    "mold_dr": "13.5",
+    "mold_dx": "15",
+    "mold_dy": "15",
+    "le_range": "all",
+    "le_y_cut": "25",
+    "le_base_t": "5",
+    "le_base_ext": "5",
+    "le_seg": "210"
+}

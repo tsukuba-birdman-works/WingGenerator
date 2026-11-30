@@ -28,6 +28,7 @@ from ui.aero_cp_dialog import AeroCpPreviewDialog
 from ui.theme import (
     apply_app_theme,
     create_theme_toggle_button,
+    get_app_icon,
     set_button_cta,
     set_widget_role,
 )
@@ -177,8 +178,19 @@ class AnalysisWorker(QObject):
 
             self._safe_emit(self.status, "Running CalculiX...")
             import subprocess
+            from core.solver_locator import find_ccx, get_ccx_guide
+            ccx_bin = find_ccx()
+            if not ccx_bin:
+                raise RuntimeError(
+                    "CalculiX (ccx) 実行バイナリが見つかりませんでした。\n\n"
+                    + get_ccx_guide()
+                )
             job_name = os.path.splitext(os.path.basename(inp_path))[0]
-            res = subprocess.run(["ccx", job_name], cwd=self.work_dir, capture_output=True, text=True)
+            env = os.environ.copy()
+            bin_dir = os.path.dirname(os.path.abspath(ccx_bin))
+            if bin_dir:
+                env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+            res = subprocess.run([ccx_bin, job_name], cwd=self.work_dir, env=env, capture_output=True, text=True)
 
             if res.returncode != 0:
                 err_msg = res.stderr.strip() if res.stderr else res.stdout.strip()
@@ -248,6 +260,7 @@ class PySideFEAWindow(QDialog):
         rib_label = self.rib_context.get('rib_label')
         title = f"CalculiX FEA Analysis - {rib_label}" if rib_label else "CalculiX FEA Analysis (PySide6)"
         self.setWindowTitle(title)
+        self.setWindowIcon(get_app_icon())
         self.resize(1100, 880)
         self.setMinimumSize(920, 720)
 
@@ -663,7 +676,14 @@ class PySideFEAWindow(QDialog):
         self.chk_fix_color.toggled.connect(self._replot)
         lay_act.addWidget(self.chk_fix_color)
 
-        self.lbl_status = QLabel("Ready.")
+        from core.solver_locator import find_ccx, get_ccx_guide
+        ccx_found = find_ccx()
+        if ccx_found:
+            self.lbl_status = QLabel("Ready.")
+            self.lbl_status.setToolTip(f"CalculiX: {ccx_found}")
+        else:
+            self.lbl_status = QLabel("CalculiX 未検出")
+            self.lbl_status.setToolTip("CalculiX (ccx) が見つかりません。tools/ に ccx.exe を配置するかインストールしてください。")
         self.lbl_status.setMinimumWidth(180)
         set_widget_role(self.lbl_status, "accent")
         self.lbl_status.setStyleSheet("font-weight: bold;")
@@ -839,6 +859,18 @@ class PySideFEAWindow(QDialog):
         return val
 
     def _run_analysis(self):
+        from core.solver_locator import find_ccx, get_ccx_guide
+        if not find_ccx():
+            guide = get_ccx_guide()
+            QMessageBox.warning(
+                self,
+                "CalculiX が見つかりません",
+                "CalculiX (ccx) ソルバー実行ファイルが検出されませんでした。\n\n"
+                f"{guide}\n\n"
+                "※ プロジェクト直下の 'tools/' フォルダに ccx 実行ファイルを配置するだけで自動認識されます。"
+            )
+            return
+
         is_aero = (self.combo_load_mode.currentIndex() == 1)
         csv_path = self.txt_csv.text().strip()
         if not is_aero and (not csv_path or not os.path.exists(csv_path)):

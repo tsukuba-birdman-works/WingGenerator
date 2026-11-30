@@ -23,6 +23,7 @@ except ImportError:
 from ui.theme import (
     apply_app_theme,
     create_theme_toggle_button,
+    get_app_icon,
     get_theme_manager,
     set_widget_role,
 )
@@ -33,7 +34,8 @@ class PySideLauncherWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WingGenerator - Ver.1.1.2 (Mode Select)")
+        self.setWindowTitle("WingGenerator - Ver.1.2.3 (Mode Select)")
+        self.setWindowIcon(get_app_icon())
         self.resize(1020, 270)
         self.setMinimumSize(940, 230)
 

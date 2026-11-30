@@ -20,3 +20,13 @@ temp_foam_*.dxf
 
 # Local scratch / debug
 scratch/
+
+# External solvers in tools/ (ignore binaries, keep README)
+tools/*.exe
+tools/*.dll
+tools/*.so
+tools/*.dylib
+tools/ccx*
+tools/xfoil*
+bin/
+!tools/README.md

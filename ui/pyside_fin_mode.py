@@ -30,6 +30,7 @@ from core.fin_engine import WingtipFinEngine
 from ui.theme import (
     apply_app_theme,
     create_theme_toggle_button,
+    get_app_icon,
     set_button_cta,
     set_widget_role,
 )
@@ -416,6 +417,7 @@ class PySideWingtipFinWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("WingGenerator - Wingtip Fin Generator (PySide6 CAD)")
+        self.setWindowIcon(get_app_icon())
         self.resize(1380, 890)
         self.setMinimumSize(1100, 750)
 

@@ -23,6 +23,25 @@ def _import_error_exit(err: ImportError):
 
 
 def main():
+    # 起動時の動作環境 & 依存関係チェック（必須・拡張ライブラリ・外部ソルバー）
+    try:
+        from core.dep_checker import check_all_dependencies, print_dependency_report
+        is_check_only = any(arg in sys.argv for arg in ("--check", "--check-deps", "--deps"))
+        dep_status = check_all_dependencies()
+        can_proceed = print_dependency_report(dep_status, force=is_check_only)
+        if not can_proceed:
+            sys.exit(1)
+        if is_check_only and not any(arg in sys.argv for arg in ("--batch", "--single", "--foam", "--fin", "--fea", "--weight")):
+            sys.exit(0)
+    except Exception as exc:
+        print(f"[Warning] 依存関係チェック中に例外が発生しました: {exc}")
+
+    try:
+        from PySide6.QtGui import QGuiApplication
+        QGuiApplication.setDesktopFileName("winggenerator")
+    except Exception:
+        pass
+
     if "--batch" in sys.argv:
         try:
             from ui.pyside_batch_mode import main as run_pyside_batch
