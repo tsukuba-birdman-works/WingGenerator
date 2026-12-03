@@ -11,7 +11,7 @@ import trimesh
 from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer, Signal
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QPolygonF,
-    QLinearGradient
+    QLinearGradient, QImage
 )
 from PySide6.QtWidgets import QWidget
 
@@ -81,6 +81,10 @@ class RibCAD3DWidget(QWidget):
         # 3D 空間上の補助線 (LineStrings): [(pts_Nx3, color, width, style), ...]
         self.aux_lines = []
 
+        # Zバッファレンダリング用プリマージ済みフラット配列キャッシュ
+        self._render_cache = None
+        self._render_cache_key = None
+
         # マウスドラッグ状態 & インタラクティブ高速追従
         self._orbit_active = False
         self._pan_active = False
@@ -135,7 +139,12 @@ class RibCAD3DWidget(QWidget):
             self.render_style = 'category'
             self.show_solid = True
             self.show_wireframe = False
+        self._invalidate_render_cache()
         self.update()
+
+    def _invalidate_render_cache(self):
+        self._render_cache = None
+        self._render_cache_key = None
 
     def get_render_style(self) -> str:
         return self.render_style
@@ -192,6 +201,7 @@ class RibCAD3DWidget(QWidget):
         for cat in self.full_wing_parts:
             self.full_wing_parts[cat] = []
         self.aux_lines = []
+        self._invalidate_render_cache()
         self.update()
 
     @staticmethod
@@ -204,7 +214,7 @@ class RibCAD3DWidget(QWidget):
 
         # 後縁材 (TE) の判定:
         # TE_Skin や TE_Part はスキン(外皮)ではなく通常パーツ(構造部材)として常時描画する
-        is_te_part = (lower_name == 'te_skin') or ('te_part' in lower_name) or (lower_name.startswith('te') and 'cap' not in lower_name and 'balsa' not in lower_name)
+        is_te_part = ('te_skin' in lower_name) or ('te_part' in lower_name) or (lower_name.startswith('te') and 'cap' not in lower_name and 'balsa' not in lower_name)
 
         # 実際の外皮スキン（プランク外皮、フィルム）
         is_actual_skin = ('skin' in lower_name or 'plank' in lower_name or 'film' in lower_name) and not is_te_part
@@ -234,6 +244,10 @@ class RibCAD3DWidget(QWidget):
             cat = 'ribs'
             alp_cat = 255
             depth_bias = 6.0
+        elif 'custompart' in lower_name:
+            col_cat = np.array([244, 63, 94])    # Rose / Coral (外部DXFパーツ)
+            cat = 'ribs'
+            alp_cat = 255
         elif 'rib' in lower_name:
             col_cat = np.array([56, 189, 248])   # Electric Cyan (通常リブ)
             cat = 'ribs'
@@ -373,6 +387,7 @@ class RibCAD3DWidget(QWidget):
                     })
 
         self._recompute_bounds_and_fit()
+        self._invalidate_render_cache()
         self.update()
 
     def set_full_wing_models(self, scene_geoms: dict, title="Full Wing Assembly", aux_lines=None):
@@ -399,6 +414,7 @@ class RibCAD3DWidget(QWidget):
             self.full_wing_parts[part_item['cat']].append(part_item)
 
         self._recompute_bounds_and_fit()
+        self._invalidate_render_cache()
         self.update()
 
     def _recompute_bounds_and_fit(self):
@@ -459,6 +475,15 @@ class RibCAD3DWidget(QWidget):
         self.dist = self.target_dist
         self.update()
 
+    def set_aircraft_front_view(self):
+        """航空機正面図（前縁 -X 側からスパン Y と上下 Z・上反角を正面視）"""
+        self.azim = -90.0
+        self.elev = 0.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.dist = self.target_dist
+        self.update()
+
     def set_side_view(self):
         self.azim = 90.0
         self.elev = 0.0
@@ -485,18 +510,22 @@ class RibCAD3DWidget(QWidget):
 
     def set_show_ribs(self, val: bool):
         self.show_ribs = val
+        self._invalidate_render_cache()
         self.update()
 
     def set_show_spars(self, val: bool):
         self.show_spars = val
+        self._invalidate_render_cache()
         self.update()
 
     def set_show_skins(self, val: bool):
         self.show_skins = val
+        self._invalidate_render_cache()
         self.update()
 
     def set_show_stringers(self, val: bool):
         self.show_stringers = val
+        self._invalidate_render_cache()
         self.update()
 
     # --- マウス・操作イベント ---
@@ -642,23 +671,9 @@ class RibCAD3DWidget(QWidget):
         ys = height * 0.5 + self.pan_y - (yc / zc) * f
         return np.column_stack([xs, ys]), zc
 
-    # --- レンダリング処理 ---
+    # --- Zバッファレンダリング用メッシュキャッシュ & ラスタライザ ---
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        self.draw(painter, self.width(), self.height())
-
-    def draw(self, painter: QPainter, w: int, h: int):
-        painter.setRenderHint(QPainter.Antialiasing, True)
-
-        # 1. 背景グラデーション (テーマ適応型)
-        top_c, bot_c, is_dark = self._get_bg_colors()
-        grad = QLinearGradient(0, 0, 0, h)
-        grad.setColorAt(0.0, top_c)
-        grad.setColorAt(1.0, bot_c)
-        painter.fillRect(0, 0, w, h, grad)
-
-        # 収集する描画パーツリスト: [(mesh, base_col, alpha, edges, depth_bias), ...]
+    def _collect_mesh_parts(self):
         mesh_parts = []
         style = getattr(self, 'render_style', 'category')
         col_key = 'realistic' if style == 'realistic' else ('gray' if style == 'gray' else 'category')
@@ -686,7 +701,296 @@ class RibCAD3DWidget(QWidget):
                 for item in self.full_wing_parts[c_k]:
                     base_c, alp = item[col_key]
                     mesh_parts.append((item['mesh'], base_c, alp, item['edges'], item.get('depth_bias', 0.0)))
+        return mesh_parts
 
+    @staticmethod
+    def _pack_flat_batch(items):
+        if not items:
+            return None
+        v_list, f_list, n_list, c_list, a_list, b_list = [], [], [], [], [], []
+        v_off = 0
+        for m, base_col, alpha, bias in items:
+            v = np.asarray(m.vertices, dtype=np.float32)
+            f = np.asarray(m.faces, dtype=np.int32)
+            if len(v) == 0 or len(f) == 0:
+                continue
+            n_f = len(f)
+            fn = np.asarray(m.face_normals, dtype=np.float32) if hasattr(m, 'face_normals') and len(m.face_normals) == n_f else np.zeros((n_f, 3), dtype=np.float32)
+            v_list.append(v)
+            f_list.append(f + v_off)
+            n_list.append(fn)
+            c_arr = np.asarray(base_col, dtype=np.float32)[:3]
+            c_list.append(np.broadcast_to(c_arr, (n_f, 3)).copy())
+            a_list.append(np.full(n_f, int(alpha), dtype=np.uint8))
+            # 1/z に掛ける微小バイアス (平面重なり Z-fighting 防止用: bias=12 -> +0.12%)
+            b_list.append(np.full(n_f, 1.0 + float(bias) * 1e-4, dtype=np.float32))
+            v_off += len(v)
+        if not v_list:
+            return None
+        return {
+            'V': np.vstack(v_list),
+            'F': np.vstack(f_list),
+            'N': np.vstack(n_list),
+            'C': np.vstack(c_list),
+            'A': np.concatenate(a_list),
+            'B': np.concatenate(b_list),
+        }
+
+    def _ensure_render_cache(self, mesh_parts):
+        cache_key = (
+            self.view_mode, self.render_style,
+            self.show_ribs, self.show_spars, self.show_skins, self.show_stringers,
+            len(mesh_parts)
+        )
+        if self._render_cache is not None and self._render_cache_key == cache_key:
+            return self._render_cache
+
+        opaque_items = []
+        trans_items = []
+        total_v = 0
+        total_f = 0
+        for m, base_col, alpha, _, bias in mesh_parts:
+            if not hasattr(m, 'faces') or len(m.faces) == 0:
+                continue
+            total_v += len(m.vertices)
+            total_f += len(m.faces)
+            if int(alpha) >= 250:
+                opaque_items.append((m, base_col, alpha, bias))
+            else:
+                trans_items.append((m, base_col, alpha, bias))
+
+        self._render_cache = {
+            'opaque': self._pack_flat_batch(opaque_items),
+            'trans': self._pack_flat_batch(trans_items),
+            'total_v': total_v,
+            'total_f': total_f,
+        }
+        self._render_cache_key = cache_key
+        return self._render_cache
+
+    def _rasterize_batch(self, batch, rw: int, rh: int, scale: float, cam_u, cam_v, cam_w,
+                         double_sided: bool = False, min_area: float = 0.05):
+        """
+        透視投影正確な 64bit パック 1/z 深度バッファ (np.maximum.at) による
+        ピクセル単位ソフトウェアラスタライザ。
+        戻り値: (zf_buf_uint64, rgb_uint8, alpha_uint8)
+        """
+        V = batch['V']
+        F = batch['F']
+        N = batch['N']
+        C = batch['C']
+        A = batch['A']
+        B = batch['B']
+
+        center = self.center.astype(np.float32)
+        cu = cam_u.astype(np.float32)
+        cv = cam_v.astype(np.float32)
+        cw = cam_w.astype(np.float32)
+
+        d = V - center
+        xc = d @ cu
+        yc = d @ cv
+        zc = np.float32(self.dist) + (d @ cw)
+
+        # ニアプレーン判定 (カメラ背後の頂点を含む三角形を除外)
+        f0, f1, f2 = F[:, 0], F[:, 1], F[:, 2]
+        z0_raw, z1_raw, z2_raw = zc[f0], zc[f1], zc[f2]
+        near_ok = (z0_raw > 2.0) & (z1_raw > 2.0) & (z2_raw > 2.0)
+
+        zc_safe = np.maximum(zc, np.float32(2.0))
+        iz_all = np.float32(1.0) / zc_safe
+        f_len = np.float32((rh * 0.5) / np.tan(np.radians(22.5)))
+        xs = np.float32(rw * 0.5 + self.pan_x * scale) + xc * (f_len * iz_all)
+        ys = np.float32(rh * 0.5 + self.pan_y * scale) - yc * (f_len * iz_all)
+
+        x0, y0 = xs[f0], ys[f0]
+        x1, y1 = xs[f1], ys[f1]
+        x2, y2 = xs[f2], ys[f2]
+
+        area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        min_x = np.minimum(np.minimum(x0, x1), x2)
+        max_x = np.maximum(np.maximum(x0, x1), x2)
+        min_y = np.minimum(np.minimum(y0, y1), y2)
+        max_y = np.maximum(np.maximum(y0, y1), y2)
+
+        min_a2 = np.float32(2.0 * min_area)
+        if double_sided:
+            vis = near_ok & (np.abs(area2) > min_a2) & (max_x >= 0) & (min_x < rw) & (max_y >= 0) & (min_y < rh)
+        else:
+            vis = near_ok & (area2 < -min_a2) & (max_x >= 0) & (min_x < rw) & (max_y >= 0) & (min_y < rh)
+
+        idx = np.nonzero(vis)[0]
+        zf_buf = np.zeros(rw * rh, dtype=np.uint64)
+        if len(idx) == 0:
+            return zf_buf, np.empty((0, 3), dtype=np.uint8), np.empty(0, dtype=np.uint8)
+
+        # カメラ基準の2灯CADライティング (キーライト右上前方 + 環境フィル)
+        l_key = (0.45 * cu + 0.55 * cv - 0.70 * cw)
+        l_key /= np.linalg.norm(l_key)
+        l_fill = (-0.50 * cu - 0.25 * cv - 0.83 * cw)
+        l_fill /= np.linalg.norm(l_fill)
+        n_vis = N[idx]
+        nd_key = np.abs(n_vis @ l_key)
+        nd_fill = np.abs(n_vis @ l_fill)
+        shade = np.clip(0.24 + 0.64 * nd_key + 0.18 * nd_fill, 0.22, 1.05)
+        rgb = np.clip(C[idx] * shade[:, None], 0.0, 255.0).astype(np.uint8)
+        alp = A[idx]
+
+        x0, y0 = x0[idx], y0[idx]
+        x1, y1 = x1[idx], y1[idx]
+        x2, y2 = x2[idx], y2[idx]
+        b_mult = B[idx]
+        iz0 = iz_all[f0[idx]] * b_mult
+        iz1 = iz_all[f1[idx]] * b_mult
+        iz2 = iz_all[f2[idx]] * b_mult
+        inv_area = np.float32(1.0) / area2[idx]
+
+        ix0 = np.clip(np.floor(min_x[idx]).astype(np.int32), 0, rw - 1)
+        ix1 = np.clip(np.ceil(max_x[idx]).astype(np.int32), 0, rw - 1)
+        iy0 = np.clip(np.floor(min_y[idx]).astype(np.int32), 0, rh - 1)
+        iy1 = np.clip(np.ceil(max_y[idx]).astype(np.int32), 0, rh - 1)
+
+        bw = ix1 - ix0 + 1
+        bh = iy1 - iy0 + 1
+        bbox_pix = bw * bh
+
+        # 1) 極小三角形 (<= 4px): 重心スプラット
+        tiny = bbox_pix <= 4
+        if np.any(tiny):
+            ti = np.nonzero(tiny)[0].astype(np.uint64)
+            cx = np.clip(np.round((x0[tiny] + x1[tiny] + x2[tiny]) * np.float32(1.0 / 3.0)).astype(np.int32), 0, rw - 1)
+            cy = np.clip(np.round((y0[tiny] + y1[tiny] + y2[tiny]) * np.float32(1.0 / 3.0)).astype(np.int32), 0, rh - 1)
+            ciz = ((iz0[tiny] + iz1[tiny] + iz2[tiny]) * np.float32(1.0 / 3.0)).astype(np.float32)
+            packed = (ciz.view(np.uint32).astype(np.uint64) << np.uint64(32)) | (ti + np.uint64(1))
+            np.maximum.at(zf_buf, cy * rw + cx, packed)
+
+        # 2) 中サイズ三角形 (4 < bbox_pix <= 4096): キャッシュ効率の良いチャンク一括ラスタライズ
+        med = (~tiny) & (bbox_pix <= 4096)
+        if np.any(med):
+            mi_all = np.nonzero(med)[0]
+            c_all = bbox_pix[mi_all]
+            c_sum = np.cumsum(c_all)
+            chunk_pix = 280000
+            start_i = 0
+            n_m = len(mi_all)
+            while start_i < n_m:
+                target = (c_sum[start_i - 1] if start_i > 0 else 0) + chunk_pix
+                end_i = int(np.searchsorted(c_sum, target, side='right'))
+                if end_i <= start_i:
+                    end_i = start_i + 1
+                mi = mi_all[start_i:end_i]
+                counts = c_all[start_i:end_i]
+                total_p = int(counts.sum())
+                tri_rep = np.repeat(mi, counts)
+                starts = np.cumsum(counts) - counts
+                local_k = np.arange(total_p, dtype=np.int32) - np.repeat(starts, counts)
+                bw_rep = np.repeat(bw[mi], counts)
+                px = np.repeat(ix0[mi], counts) + (local_k % bw_rep)
+                py = np.repeat(iy0[mi], counts) + (local_k // bw_rep)
+
+                pxf = px.astype(np.float32) + np.float32(0.5)
+                pyf = py.astype(np.float32) + np.float32(0.5)
+
+                tx0, ty0 = x0[tri_rep], y0[tri_rep]
+                tx1, ty1 = x1[tri_rep], y1[tri_rep]
+                tx2, ty2 = x2[tri_rep], y2[tri_rep]
+                ia = inv_area[tri_rep]
+
+                w0 = ((tx1 - pxf) * (ty2 - pyf) - (ty1 - pyf) * (tx2 - pxf)) * ia
+                w1 = ((tx2 - pxf) * (ty0 - pyf) - (ty2 - pyf) * (tx0 - pxf)) * ia
+                inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w0 + w1 <= 1.0001)
+                if np.any(inside):
+                    tri_in = tri_rep[inside]
+                    w0_i = w0[inside]
+                    w1_i = w1[inside]
+                    iz_in = (w0_i * iz0[tri_in] + w1_i * iz1[tri_in] + (np.float32(1.0) - w0_i - w1_i) * iz2[tri_in]).astype(np.float32)
+                    pix_in = py[inside] * rw + px[inside]
+                    packed = (iz_in.view(np.uint32).astype(np.uint64) << np.uint64(32)) | (tri_in.astype(np.uint64) + np.uint64(1))
+                    np.maximum.at(zf_buf, pix_in, packed)
+                start_i = end_i
+
+        # 3) 大サイズ三角形 (> 4096px: 長尺スパーやスキン等): 三角形単位メッシュグリッド
+        large = bbox_pix > 4096
+        if np.any(large):
+            for li in np.nonzero(large)[0]:
+                xs_l = np.arange(ix0[li], ix1[li] + 1, dtype=np.float32) + np.float32(0.5)
+                ys_l = np.arange(iy0[li], iy1[li] + 1, dtype=np.float32) + np.float32(0.5)
+                gx, gy = np.meshgrid(xs_l, ys_l)
+                ia = inv_area[li]
+                w0 = ((x1[li] - gx) * (y2[li] - gy) - (y1[li] - gy) * (x2[li] - gx)) * ia
+                w1 = ((x2[li] - gx) * (y0[li] - gy) - (y2[li] - gy) * (x0[li] - gx)) * ia
+                mask = (w0 >= -1e-4) & (w1 >= -1e-4) & (w0 + w1 <= 1.0001)
+                if np.any(mask):
+                    w0_m, w1_m = w0[mask], w1[mask]
+                    iz_l = (w0_m * iz0[li] + w1_m * iz1[li] + (np.float32(1.0) - w0_m - w1_m) * iz2[li]).astype(np.float32)
+                    py_l, px_l = np.nonzero(mask)
+                    pix_l = (iy0[li] + py_l) * rw + (ix0[li] + px_l)
+                    packed = (iz_l.view(np.uint32).astype(np.uint64) << np.uint64(32)) | np.uint64(li + 1)
+                    np.maximum.at(zf_buf, pix_l, packed)
+
+        return zf_buf, rgb, alp
+
+    def _render_solid_zbuffer(self, cache, w: int, h: int, cam_u, cam_v, cam_w, scale: float, min_area: float = 0.05):
+        rw = max(64, int(round(w * scale)))
+        rh = max(64, int(round(h * scale)))
+        eff_scale = rw / float(max(w, 1))
+
+        img = np.zeros((rh * rw, 4), dtype=np.uint8)
+        opaque_iz_u32 = np.zeros(rh * rw, dtype=np.uint32)
+
+        # Pass 1: 不透明メッシュ (Zバッファ厳密隠面消去)
+        if cache['opaque'] is not None:
+            zf_op, rgb_op, _ = self._rasterize_batch(
+                cache['opaque'], rw, rh, eff_scale, cam_u, cam_v, cam_w, double_sided=False, min_area=min_area
+            )
+            hit_op = zf_op != 0
+            if np.any(hit_op):
+                tri_idx = ((zf_op[hit_op] & np.uint64(0xFFFFFFFF)) - np.uint64(1)).astype(np.int32)
+                img[hit_op, :3] = rgb_op[tri_idx]
+                img[hit_op, 3] = 255
+                opaque_iz_u32[hit_op] = (zf_op[hit_op] >> np.uint64(32)).astype(np.uint32)
+
+        # Pass 2: 半透明メッシュ (フィルム / スキン等: 不透明パーツとの前後関係をZテストして合成)
+        if cache['trans'] is not None:
+            zf_tr, rgb_tr, alp_tr = self._rasterize_batch(
+                cache['trans'], rw, rh, eff_scale, cam_u, cam_v, cam_w, double_sided=True, min_area=min_area
+            )
+            hit_tr = zf_tr != 0
+            if np.any(hit_tr):
+                tr_iz_u32 = (zf_tr[hit_tr] >> np.uint64(32)).astype(np.uint32)
+                vis_tr = tr_iz_u32 > opaque_iz_u32[hit_tr]
+                if np.any(vis_tr):
+                    pix_vis = np.nonzero(hit_tr)[0][vis_tr]
+                    tri_tr = ((zf_tr[pix_vis] & np.uint64(0xFFFFFFFF)) - np.uint64(1)).astype(np.int32)
+                    src_rgb = rgb_tr[tri_tr].astype(np.float32)
+                    src_a = alp_tr[tri_tr].astype(np.float32) / 255.0
+                    dst_rgb = img[pix_vis, :3].astype(np.float32)
+                    dst_a = img[pix_vis, 3].astype(np.float32) / 255.0
+                    out_a = src_a + dst_a * (1.0 - src_a)
+                    safe_a = np.maximum(out_a, 1e-6)
+                    out_rgb = (src_rgb * src_a[:, None] + dst_rgb * (dst_a * (1.0 - src_a))[:, None]) / safe_a[:, None]
+                    img[pix_vis, :3] = np.clip(out_rgb, 0.0, 255.0).astype(np.uint8)
+                    img[pix_vis, 3] = np.clip(out_a * 255.0, 0.0, 255.0).astype(np.uint8)
+
+        return np.ascontiguousarray(img.reshape(rh, rw, 4))
+
+    # --- レンダリング処理 ---
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        self.draw(painter, self.width(), self.height())
+
+    def draw(self, painter: QPainter, w: int, h: int):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        # 1. 背景グラデーション (テーマ適応型)
+        top_c, bot_c, is_dark = self._get_bg_colors()
+        grad = QLinearGradient(0, 0, 0, h)
+        grad.setColorAt(0.0, top_c)
+        grad.setColorAt(1.0, bot_c)
+        painter.fillRect(0, 0, w, h, grad)
+
+        mesh_parts = self._collect_mesh_parts()
         if not mesh_parts and not self.aux_lines:
             painter.setPen(QColor(148, 163, 184) if is_dark else QColor(71, 85, 105))
             painter.setFont(QFont('Sans-serif', 11))
@@ -696,116 +1000,43 @@ class RibCAD3DWidget(QWidget):
             return
 
         cam_u, cam_v, cam_w = self._get_camera_basis()
+        cache = self._ensure_render_cache(mesh_parts)
+        total_faces_count = cache['total_f']
+        total_verts_count = cache['total_v']
 
-        # 平行光源 (右上前方)
-        light_dir = np.array([0.4, -0.6, 0.7])
-        light_dir /= np.linalg.norm(light_dir)
+        is_moving = self._is_interacting or self._is_dragging
+        should_render_solid = (self.render_style != 'wireframe') and self.show_solid
+        should_render_wire = (self.render_style == 'wireframe') or self.show_wireframe or (not self.show_solid)
 
-        total_faces_count = sum(len(m.faces) for m, _, _, _, _ in mesh_parts if hasattr(m, 'faces'))
-        total_verts_count = sum(len(m.vertices) for m, _, _, _, _ in mesh_parts if hasattr(m, 'vertices'))
+        # 2. ピクセル単位 Z-Buffer ソリッド描画
+        #    操作中もワイヤーフレームへ落とさず、適応解像度 (約400px幅) でZバッファ付きソリッドを高速描画し、
+        #    操作停止後 (120ms) に自動で 1.0x フル解像度へ切り替える
+        if should_render_solid and w > 0 and h > 0:
+            if is_moving and total_faces_count > 3000:
+                target_w = 400.0 if total_faces_count > 12000 else 540.0
+                render_scale = min(0.65, max(0.32, target_w / float(max(w, 1))))
+                min_area = 0.45 if total_faces_count > 12000 else 0.15
+            else:
+                render_scale = 1.0
+                min_area = 0.025
 
-        # スマートLOD: 操作中(ドラッグ・ホイール・視点変更等)で面数が 8,000 面を超える巨大モデルの場合は
-        # 100+ FPS の超高速ワイヤーフレームでヌルヌル追従し、操作停止後に高精細ソリッドを描画
-        is_fast_mode = (self._is_interacting or self._is_dragging) and total_faces_count > 8000
-        should_render_solid = (self.render_style != 'wireframe') and self.show_solid and not is_fast_mode
-        should_render_wire = (self.render_style == 'wireframe') or self.show_wireframe or is_fast_mode or (not self.show_solid)
+            img_rgba = self._render_solid_zbuffer(cache, w, h, cam_u, cam_v, cam_w, render_scale, min_area=min_area)
+            rh, rw = img_rgba.shape[:2]
+            qimg = QImage(img_rgba.data, rw, rh, rw * 4, QImage.Format_RGBA8888)
+            if rw != w or rh != h:
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                painter.drawImage(QRectF(0, 0, w, h), qimg)
+            else:
+                painter.drawImage(0, 0, qimg)
 
-        # 2. ソリッドメッシュ描画 (画面空間バックフェイスカリング + 深度ソート + ベクトル化高速パイプライン)
-        if should_render_solid:
-            # 翼全体表示時は画面上 0.25px 未満の不可視な微小ポリゴン(リブ肉抜き穴の2mm厚側壁等)を除外
-            min_area = 0.25 if self.view_mode == 'full_wing' else 0.0
-
-            all_zc = []
-            all_pts0 = []
-            all_pts1 = []
-            all_pts2 = []
-            all_cr = []
-            all_cg = []
-            all_cb = []
-            all_alpha = []
-
-            for m, base_col, alpha, _, bias in mesh_parts:
-                if not hasattr(m, 'faces') or len(m.faces) == 0:
-                    continue
-                v = m.vertices
-                f = m.faces
-                s_pts, zc_all = self._project(v, w, h, cam_u, cam_v, cam_w)
-
-                # 画面空間での外積チェック (2D Backface & Sub-pixel Culling)
-                p0 = s_pts[f[:, 0]]
-                p1 = s_pts[f[:, 1]]
-                p2 = s_pts[f[:, 2]]
-                cross2d = (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])
-                front_mask = cross2d < (-2.0 * min_area)
-                valid_idx = np.where(front_mask)[0]
-
-                if len(valid_idx) == 0:
-                    continue
-
-                f_zc = (zc_all[f[valid_idx, 0]] + zc_all[f[valid_idx, 1]] + zc_all[f[valid_idx, 2]]) / 3.0 - bias
-                normals = m.face_normals[valid_idx] if hasattr(m, 'face_normals') else np.zeros((len(valid_idx), 3))
-                diffuse = np.maximum(0.28, np.abs(normals @ light_dir))
-
-                crs = np.clip(base_col[0] * diffuse, 0, 255).astype(np.int32)
-                cgs = np.clip(base_col[1] * diffuse, 0, 255).astype(np.int32)
-                cbs = np.clip(base_col[2] * diffuse, 0, 255).astype(np.int32)
-
-                all_zc.append(f_zc)
-                all_pts0.append(p0[valid_idx])
-                all_pts1.append(p1[valid_idx])
-                all_pts2.append(p2[valid_idx])
-                all_cr.append(crs)
-                all_cg.append(cgs)
-                all_cb.append(cbs)
-                all_alpha.append(np.full(len(valid_idx), alpha, dtype=np.int32))
-
-            if all_zc:
-                zc_arr = np.concatenate(all_zc)
-                pts0_arr = np.concatenate(all_pts0)
-                pts1_arr = np.concatenate(all_pts1)
-                pts2_arr = np.concatenate(all_pts2)
-                cr_arr = np.concatenate(all_cr)
-                cg_arr = np.concatenate(all_cg)
-                cb_arr = np.concatenate(all_cb)
-                alpha_arr = np.concatenate(all_alpha)
-
-                # 遠い順 (大 -> 小) にソートして奥から描画 (画家のアルゴリズム)
-                order = np.argsort(-zc_arr)
-                pts0_arr = pts0_arr[order]
-                pts1_arr = pts1_arr[order]
-                pts2_arr = pts2_arr[order]
-                cr_arr = cr_arr[order]
-                cg_arr = cg_arr[order]
-                cb_arr = cb_arr[order]
-                alpha_arr = alpha_arr[order]
-
-                # 再利用 QPolygonF & ペン/ブラシキャッシュで描画ループを極限まで高速化
-                pen_brush_cache = {}
-                poly = QPolygonF([QPointF(), QPointF(), QPointF()])
-                n_faces_drawn = len(order)
-
-                for i in range(n_faces_drawn):
-                    poly[0] = QPointF(pts0_arr[i, 0], pts0_arr[i, 1])
-                    poly[1] = QPointF(pts1_arr[i, 0], pts1_arr[i, 1])
-                    poly[2] = QPointF(pts2_arr[i, 0], pts2_arr[i, 1])
-                    col_key = (int(cr_arr[i]), int(cg_arr[i]), int(cb_arr[i]), int(alpha_arr[i]))
-                    pb = pen_brush_cache.get(col_key)
-                    if pb is None:
-                        c = QColor(col_key[0], col_key[1], col_key[2], col_key[3])
-                        pb = (QPen(c, 0.7), QBrush(c))
-                        pen_brush_cache[col_key] = pb
-                    painter.setPen(pb[0])
-                    painter.setBrush(pb[1])
-                    painter.drawPolygon(poly)
-
-        # 3. ワイヤーフレーム描画 (個別トグル または 操作時ファストパス または ワイヤーフレームスタイル)
+        # 3. ワイヤーフレーム描画 (ワイヤーフレームスタイル または Wireframe トグルON時のみ)
         if should_render_wire:
             if not is_dark:
                 wire_pen = QPen(QColor(30, 41, 59, 220), 0.9, Qt.SolidLine)
             elif self.render_style == 'wireframe':
                 wire_pen = QPen(QColor(203, 213, 225, 220), 0.9, Qt.SolidLine)
             else:
-                wire_pen = QPen(QColor(148, 163, 184, 180), 0.9, Qt.SolidLine)
+                wire_pen = QPen(QColor(148, 163, 184, 150), 0.7, Qt.SolidLine)
             painter.setPen(wire_pen)
 
             all_lines = []
@@ -816,9 +1047,8 @@ class RibCAD3DWidget(QWidget):
                 if edges is None or len(edges) == 0:
                     continue
 
-                # 操作中ファストパス時はエッジを間引いて 100+ FPS を確保、静止時は全エッジ描画
-                if is_fast_mode and len(edges) > 300:
-                    step = max(1, len(edges) // 60)
+                if is_moving and total_faces_count > 10000 and len(edges) > 400:
+                    step = max(1, len(edges) // 160)
                 else:
                     step = 1
 
@@ -878,7 +1108,7 @@ class RibCAD3DWidget(QWidget):
         if n_faces > 0:
             painter.setFont(QFont('Monospace', 8))
             painter.setPen(sub_col)
-            status_tag = " [FAST 60+ FPS]" if (self._is_interacting or self._is_dragging) and n_faces > 8000 else ""
+            status_tag = " [INTERACTIVE]" if (self._is_interacting or self._is_dragging) and n_faces > 3000 else " [Z-BUF]"
             style_labels = {
                 'category': '1. Part Colors',
                 'realistic': '2. Realistic (3D Output)',

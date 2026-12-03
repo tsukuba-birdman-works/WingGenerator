@@ -3,11 +3,14 @@ RibCAD2DWidget - 超軽量・高レスポンスな 2D CAD プレビューウィ�
 Matplotlibの代わりに QPainter を使用して 60FPS の滑らかな描画、パン、ズームを実現。
 """
 
+import os
+import re
 import math
+import xml.sax.saxutils as _xml_escape
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import (
-    QPainter, QColor, QPen, QBrush, QFont, QFontMetrics, QPainterPath, QPolygonF
+    QPainter, QColor, QPen, QBrush, QFont, QFontMetrics, QPainterPath, QPolygonF, QImage
 )
 from PySide6.QtWidgets import QWidget
 
@@ -60,6 +63,7 @@ class RibCAD2DWidget(QWidget):
         self.show_legend = True
         self.show_ruler = True
         self.current_grid_step = 100.0
+        self._export_size = None
 
         # カラーパレット (ダークCADスタイル)
         self.bg_theme = 'dark'
@@ -124,16 +128,23 @@ class RibCAD2DWidget(QWidget):
     # ==========================================
     # 座標変換 (World <-> Screen)
     # ==========================================
+    def _viewport_size(self):
+        if getattr(self, '_export_size', None):
+            return self._export_size
+        return (self.width(), self.height())
+
     def world_to_screen(self, x: float, y: float):
         """ワールド座標 (mm) をスクリーン座標 (px) に変換"""
-        sx = self.width() / 2.0 + (x - self.pan_x) * self.scale
-        sy = self.height() / 2.0 - (y - self.pan_y) * self.scale
+        w, h = self._viewport_size()
+        sx = w / 2.0 + (x - self.pan_x) * self.scale
+        sy = h / 2.0 - (y - self.pan_y) * self.scale
         return sx, sy
 
     def screen_to_world(self, sx: float, sy: float):
         """スクリーン座標 (px) をワールド座標 (mm) に変換"""
-        wx = (sx - self.width() / 2.0) / self.scale + self.pan_x
-        wy = -(sy - self.height() / 2.0) / self.scale + self.pan_y
+        w, h = self._viewport_size()
+        wx = (sx - w / 2.0) / self.scale + self.pan_x
+        wy = -(sy - h / 2.0) / self.scale + self.pan_y
         return wx, wy
 
     # ==========================================
@@ -146,7 +157,7 @@ class RibCAD2DWidget(QWidget):
         self.warnings.clear()
         self.custom_limits = None
 
-    def add_polyline(self, pts, color, width=1.5, style=Qt.SolidLine, alpha=1.0, label=None):
+    def add_polyline(self, pts, color, width=1.5, style=Qt.SolidLine, alpha=1.0, label=None, width_mm=None):
         """折れ線・輪郭線を追加"""
         if pts is None or len(pts) < 2:
             return
@@ -156,10 +167,16 @@ class RibCAD2DWidget(QWidget):
         c = QColor(color)
         if alpha < 1.0:
             c.setAlphaF(alpha)
+        pen = (
+            QPen(c, max(2.0, width), style, Qt.RoundCap, Qt.RoundJoin)
+            if width_mm is not None
+            else QPen(c, width, style)
+        )
         self.entities.append({
             'type': 'polyline',
             'pts': pts_arr,
-            'pen': QPen(c, width, style),
+            'pen': pen,
+            'width_mm': float(width_mm) if width_mm is not None else None,
             'label': label
         })
 
@@ -234,7 +251,7 @@ class RibCAD2DWidget(QWidget):
             'label': label
         })
 
-    def add_text(self, x: float, y: float, text: str, color='#ffffff', size=9, align='center', bold=True, label=None, strokes=None):
+    def add_text(self, x: float, y: float, text: str, color='#ffffff', size=9, align='center', bold=True, label=None, strokes=None, stroke_width_mm=None):
         """ワールド座標 (x, y) にテキスト注記を追加（複数行対応 / strokes単線ベクターフォント対応）"""
         pen = QPen(QColor(color), 1.0)
         self.entities.append({
@@ -249,7 +266,8 @@ class RibCAD2DWidget(QWidget):
             'align': align,
             'bold': bold,
             'label': label,
-            'strokes': strokes
+            'strokes': strokes,
+            'stroke_width_mm': float(stroke_width_mm) if stroke_width_mm is not None else None
         })
 
     def set_title(self, title: str):
@@ -371,8 +389,9 @@ class RibCAD2DWidget(QWidget):
         self.pan_x = (float(xmin) + float(xmax)) / 2.0
         self.pan_y = (float(ymin) + float(ymax)) / 2.0
 
-        w = max(self.width(), 100)
-        h = max(self.height(), 100)
+        vw, vh = self._viewport_size()
+        w = max(vw, 100)
+        h = max(vh, 100)
         scale_x = (w * margin) / range_x
         scale_y = (h * margin) / range_y
         self.scale = max(min(scale_x, scale_y), 0.01)
@@ -477,11 +496,16 @@ class RibCAD2DWidget(QWidget):
     # ==========================================
     def paintEvent(self, event):
         painter = QPainter(self)
+        self._render_to_painter(painter)
+        painter.end()
+
+    def _render_to_painter(self, painter: QPainter):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
 
         # 1. 背景
-        painter.fillRect(self.rect(), self.bg_color)
+        w, h = self._viewport_size()
+        painter.fillRect(QRectF(0, 0, w, h), self.bg_color)
 
         # 2. グリッド & 原点軸
         if self.show_grid:
@@ -493,11 +517,9 @@ class RibCAD2DWidget(QWidget):
         # 4. HUD オーバレイ (タイトル、警告、凡例、ルーラー、座標情報)
         self._draw_hud(painter)
 
-        painter.end()
-
     def _draw_grid_and_axes(self, painter: QPainter):
         """適応型CADグリッドと座標軸の描画（キリのいい 1, 5, 10 体系 & 目盛りラベル付き）"""
-        w, h = self.width(), self.height()
+        w, h = self._viewport_size()
         wx_min, wy_max = self.screen_to_world(0, 0)
         wx_max, wy_min = self.screen_to_world(w, h)
 
@@ -608,7 +630,15 @@ class RibCAD2DWidget(QWidget):
                 for i in range(1, len(pts)):
                     sx, sy = self.world_to_screen(pts[i, 0], pts[i, 1])
                     path.lineTo(sx, sy)
-                painter.setPen(e['pen'])
+                w_mm = e.get('width_mm')
+                if w_mm is not None and w_mm > 0:
+                    pen = QPen(e['pen'])
+                    pen.setWidthF(max(0.8, w_mm * self.scale))
+                    pen.setCapStyle(Qt.RoundCap)
+                    pen.setJoinStyle(Qt.RoundJoin)
+                    painter.setPen(pen)
+                else:
+                    painter.setPen(e['pen'])
                 painter.setBrush(Qt.NoBrush)
                 painter.drawPath(path)
 
@@ -675,19 +705,21 @@ class RibCAD2DWidget(QWidget):
                 strokes = e.get('strokes')
                 if strokes:
                     # 単線ベクターストロークフォント（頂点・線分データ）
-                    # ワールド座標系（mm）で定義されており、ズーム・パンに完全連動して
-                    # 部品表面の物理的な彫刻加工パス・テクスチャとして自然に描画される
-                    tool_w_px = max(1.2, min(3.5, 2.0 * self.scale))
+                    # ワールド座標系（mm）で定義されており、エンドミル径そのままの切削幅で描画する
+                    sw_mm = e.get('stroke_width_mm')
+                    tool_w_px = max(0.8, (sw_mm if (sw_mm is not None and sw_mm > 0) else 2.0) * self.scale)
                     pen = QPen(e['color'], tool_w_px, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
                     painter.setPen(pen)
+                    painter.setBrush(Qt.NoBrush)
+                    path = QPainterPath()
                     for stroke in strokes:
                         if len(stroke) >= 2:
-                            for i in range(len(stroke) - 1):
-                                p1 = stroke[i]
-                                p2 = stroke[i+1]
-                                sx1, sy1 = self.world_to_screen(p1[0], p1[1])
-                                sx2, sy2 = self.world_to_screen(p2[0], p2[1])
-                                painter.drawLine(QPointF(sx1, sy1), QPointF(sx2, sy2))
+                            sx0, sy0 = self.world_to_screen(stroke[0][0], stroke[0][1])
+                            path.moveTo(sx0, sy0)
+                            for pt in stroke[1:]:
+                                sx1, sy1 = self.world_to_screen(pt[0], pt[1])
+                                path.lineTo(sx1, sy1)
+                    painter.drawPath(path)
                 else:
                     sx, sy = self.world_to_screen(e['x'], e['y'])
                     # スケールに応じた可読フォントサイズ（ズームしても潰れない適応サイズ）
@@ -715,7 +747,7 @@ class RibCAD2DWidget(QWidget):
 
     def _draw_hud(self, painter: QPainter):
         """タイトル、警告バナー、スケールバー、凡例を描画"""
-        w, h = self.width(), self.height()
+        w, h = self._viewport_size()
 
         # タイトル (左上)
         if self.title:
@@ -887,3 +919,239 @@ class RibCAD2DWidget(QWidget):
                     curr_y += item_h
         else:
             self.legend_rect = None
+
+    # ==========================================
+    # 2D 図面書き出し API (DXF / PNG / SVG)
+    # ==========================================
+    def _visible_entities(self):
+        return [
+            e for e in self.entities
+            if not (e.get('label') and e.get('label') in self.hidden_layers)
+        ]
+
+    def _compute_visible_bounds(self):
+        xs, ys = [], []
+        for e in self._visible_entities():
+            et = e.get('type')
+            if et in ('polyline', 'polygon'):
+                pts = e['pts']
+                if len(pts) > 0:
+                    xs.extend(pts[:, 0].tolist())
+                    ys.extend(pts[:, 1].tolist())
+            elif et == 'circle':
+                xs.extend([e['cx'] - e['r'], e['cx'] + e['r']])
+                ys.extend([e['cy'] - e['r'], e['cy'] + e['r']])
+            elif et == 'marker':
+                xs.append(e['x'])
+                ys.append(e['y'])
+            elif et == 'arrow':
+                xs.extend([e['p1'][0], e['p2'][0]])
+                ys.extend([e['p1'][1], e['p2'][1]])
+            elif et == 'text':
+                xs.append(e['x'])
+                ys.append(e['y'])
+        if not xs or not ys:
+            return (-100.0, -100.0, 100.0, 100.0)
+        return (float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)))
+
+    def export_png(self, filepath: str, width: int = 2800, height: int = 1400):
+        """現在描画されている2D図面を高解像度 PNG として書き出す。"""
+        saved_state = (self.pan_x, self.pan_y, self.scale, self._export_size)
+        try:
+            self._export_size = (int(width), int(height))
+            self.fit_to_data(margin=0.88)
+            img = QImage(int(width), int(height), QImage.Format_ARGB32)
+            img.fill(self.bg_color)
+            painter = QPainter(img)
+            self._render_to_painter(painter)
+            painter.end()
+            if not img.save(filepath, "PNG"):
+                raise IOError(f"PNG保存に失敗しました: {filepath}")
+        finally:
+            self.pan_x, self.pan_y, self.scale, self._export_size = saved_state
+            self.update()
+
+    def export_dxf(self, filepath: str):
+        """現在描画されている2D図面を 1:1 (mm) スケールの DXF として書き出す。"""
+        import ezdxf
+
+        doc = ezdxf.new('R2010')
+        msp = doc.modelspace()
+        if 'DASHED' not in doc.linetypes:
+            try:
+                doc.linetypes.add('DASHED', pattern=[0.6, 0.4, -0.2], description='Dashed')
+            except Exception:
+                pass
+
+        xmin, ymin, xmax, ymax = self._compute_visible_bounds()
+        span_diag = max(math.hypot(xmax - xmin, ymax - ymin), 10.0)
+        marker_r = max(2.0, min(15.0, span_diag * 0.004))
+
+        def _sanitize_layer(label):
+            if not label:
+                return "PLANFORM"
+            # Remove parenthesized Japanese or illegal DXF layer chars while keeping readability
+            clean = re.sub(r'[<>\\/"\':;?*|=,\s]+', '_', str(label).strip())
+            clean = re.sub(r'_+', '_', clean).strip('_')
+            return clean[:60] if clean else "PLANFORM"
+
+        def _ensure_layer(layer_name, qcolor: QColor):
+            if layer_name not in doc.layers:
+                try:
+                    rgb = (qcolor.red(), qcolor.green(), qcolor.blue())
+                    lay = doc.layers.add(layer_name)
+                    lay.rgb = rgb
+                except Exception:
+                    try:
+                        doc.layers.add(layer_name)
+                    except Exception:
+                        pass
+
+        for e in self._visible_entities():
+            et = e.get('type')
+            layer_name = _sanitize_layer(e.get('label'))
+            pen = e.get('pen')
+            brush = e.get('brush')
+            qcol = QColor("#e2e8f0")
+            if isinstance(pen, QPen) and pen.style() != Qt.NoPen:
+                qcol = pen.color()
+            elif isinstance(brush, QBrush) and brush.style() != Qt.NoBrush:
+                qcol = brush.color()
+            _ensure_layer(layer_name, qcol)
+
+            dxf_attr = {'layer': layer_name}
+            if isinstance(pen, QPen) and pen.style() in (Qt.DashLine, Qt.DashDotLine, Qt.DotLine) and 'DASHED' in doc.linetypes:
+                dxf_attr['linetype'] = 'DASHED'
+
+            if et == 'polygon':
+                pts = [(float(pt[0]), float(pt[1])) for pt in e['pts']]
+                if len(pts) >= 3:
+                    msp.add_lwpolyline(pts, close=True, dxfattribs=dxf_attr)
+            elif et == 'polyline':
+                pts = [(float(pt[0]), float(pt[1])) for pt in e['pts']]
+                if len(pts) >= 2:
+                    msp.add_lwpolyline(pts, close=False, dxfattribs=dxf_attr)
+            elif et == 'circle':
+                msp.add_circle((float(e['cx']), float(e['cy'])), float(e['r']), dxfattribs=dxf_attr)
+            elif et == 'marker':
+                mx, my = float(e['x']), float(e['y'])
+                sh = e.get('shape', '+')
+                if sh == 'x':
+                    msp.add_line((mx - marker_r, my - marker_r), (mx + marker_r, my + marker_r), dxfattribs=dxf_attr)
+                    msp.add_line((mx - marker_r, my + marker_r), (mx + marker_r, my - marker_r), dxfattribs=dxf_attr)
+                elif sh == 'o':
+                    msp.add_circle((mx, my), marker_r, dxfattribs=dxf_attr)
+                else:
+                    msp.add_line((mx - marker_r, my), (mx + marker_r, my), dxfattribs=dxf_attr)
+                    msp.add_line((mx, my - marker_r), (mx, my + marker_r), dxfattribs=dxf_attr)
+            elif et == 'text':
+                strokes = e.get('strokes')
+                if strokes:
+                    for st in strokes:
+                        if len(st) >= 2:
+                            msp.add_lwpolyline([(float(p[0]), float(p[1])) for p in st], close=False, dxfattribs=dxf_attr)
+                elif e.get('text'):
+                    mt = msp.add_mtext(str(e['text']), dxfattribs={'layer': layer_name, 'char_height': max(5.0, span_diag * 0.008)})
+                    mt.set_location((float(e['x']), float(e['y'])))
+
+        doc.saveas(filepath)
+
+    def export_svg(self, filepath: str, width: int = 2400, height: int = 1200):
+        """現在描画されている2D図面をベクター SVG として書き出す。"""
+        xmin, ymin, xmax, ymax = self._compute_visible_bounds()
+        range_x = max(xmax - xmin, 1.0)
+        range_y = max(ymax - ymin, 1.0)
+        cx = 0.5 * (xmin + xmax)
+        cy = 0.5 * (ymin + ymax)
+        margin = 0.88
+        scale = min((width * margin) / range_x, (height * margin) / range_y)
+
+        def to_svg(x, y):
+            return (width / 2.0 + (x - cx) * scale, height / 2.0 - (y - cy) * scale)
+
+        def qcol_hex(c: QColor):
+            return f"#{c.red():02x}{c.green():02x}{c.blue():02x}"
+
+        lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+            f'  <rect x="0" y="0" width="{width}" height="{height}" fill="{qcol_hex(self.bg_color)}"/>',
+        ]
+
+        # Origin axes
+        ox, oy = to_svg(0.0, 0.0)
+        ax_col = qcol_hex(self.axis_color)
+        if 0 <= ox <= width:
+            lines.append(f'  <line x1="{ox:.2f}" y1="0" x2="{ox:.2f}" y2="{height}" stroke="{ax_col}" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="6,4"/>')
+        if 0 <= oy <= height:
+            lines.append(f'  <line x1="0" y1="{oy:.2f}" x2="{width}" y2="{oy:.2f}" stroke="{ax_col}" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="6,4"/>')
+
+        for e in self._visible_entities():
+            et = e.get('type')
+            if et == 'polygon':
+                pts_str = " ".join(f"{sx:.2f},{sy:.2f}" for sx, sy in (to_svg(pt[0], pt[1]) for pt in e['pts']))
+                brush = e.get('brush', Qt.NoBrush)
+                pen = e.get('pen', Qt.NoPen)
+                fill_hex = qcol_hex(brush.color()) if isinstance(brush, QBrush) and brush.style() != Qt.NoBrush else "none"
+                fill_op = f"{brush.color().alphaF():.3f}" if isinstance(brush, QBrush) and brush.style() != Qt.NoBrush else "0"
+                stroke_hex = qcol_hex(pen.color()) if isinstance(pen, QPen) and pen.style() != Qt.NoPen else "none"
+                stroke_w = f"{max(0.6, pen.widthF()):.2f}" if isinstance(pen, QPen) and pen.style() != Qt.NoPen else "0"
+                lines.append(f'  <polygon points="{pts_str}" fill="{fill_hex}" fill-opacity="{fill_op}" stroke="{stroke_hex}" stroke-width="{stroke_w}"/>')
+            elif et == 'polyline':
+                pts_str = " ".join(f"{sx:.2f},{sy:.2f}" for sx, sy in (to_svg(pt[0], pt[1]) for pt in e['pts']))
+                pen = e['pen']
+                dash = ' stroke-dasharray="8,4"' if pen.style() in (Qt.DashLine, Qt.DashDotLine, Qt.DotLine) else ''
+                w_mm = e.get('width_mm')
+                if w_mm is not None and w_mm > 0:
+                    stroke_w = max(0.8, w_mm * scale)
+                    cap_attrs = ' stroke-linecap="round" stroke-linejoin="round"'
+                else:
+                    stroke_w = max(0.8, pen.widthF())
+                    cap_attrs = ''
+                lines.append(f'  <polyline points="{pts_str}" fill="none" stroke="{qcol_hex(pen.color())}" stroke-opacity="{pen.color().alphaF():.3f}" stroke-width="{stroke_w:.2f}"{cap_attrs}{dash}/>')
+            elif et == 'text':
+                strokes = e.get('strokes')
+                if strokes:
+                    sw_mm = e.get('stroke_width_mm')
+                    sw_px = max(0.8, (sw_mm if (sw_mm is not None and sw_mm > 0) else 2.0) * scale)
+                    col_hex = qcol_hex(e['color'])
+                    for st in strokes:
+                        if len(st) >= 2:
+                            pts_str = " ".join(f"{sx:.2f},{sy:.2f}" for sx, sy in (to_svg(pt[0], pt[1]) for pt in st))
+                            lines.append(f'  <polyline points="{pts_str}" fill="none" stroke="{col_hex}" stroke-width="{sw_px:.2f}" stroke-linecap="round" stroke-linejoin="round"/>')
+            elif et == 'circle':
+                sx, sy = to_svg(e['cx'], e['cy'])
+                sr = max(0.5, e['r'] * scale)
+                pen = e['pen']
+                lines.append(f'  <circle cx="{sx:.2f}" cy="{sy:.2f}" r="{sr:.2f}" fill="none" stroke="{qcol_hex(pen.color())}" stroke-width="{max(0.8, pen.widthF()):.2f}"/>')
+            elif et == 'marker':
+                sx, sy = to_svg(e['x'], e['y'])
+                sz = float(e.get('size', 6))
+                col = qcol_hex(e['pen'].color())
+                sh = e.get('shape', '+')
+                if sh == 'x':
+                    lines.append(f'  <line x1="{sx-sz:.2f}" y1="{sy-sz:.2f}" x2="{sx+sz:.2f}" y2="{sy+sz:.2f}" stroke="{col}" stroke-width="1.5"/>')
+                    lines.append(f'  <line x1="{sx-sz:.2f}" y1="{sy+sz:.2f}" x2="{sx+sz:.2f}" y2="{sy-sz:.2f}" stroke="{col}" stroke-width="1.5"/>')
+                elif sh == 'o':
+                    lines.append(f'  <circle cx="{sx:.2f}" cy="{sy:.2f}" r="{sz/2:.2f}" fill="none" stroke="{col}" stroke-width="1.5"/>')
+                else:
+                    lines.append(f'  <line x1="{sx-sz:.2f}" y1="{sy:.2f}" x2="{sx+sz:.2f}" y2="{sy:.2f}" stroke="{col}" stroke-width="1.5"/>')
+                    lines.append(f'  <line x1="{sx:.2f}" y1="{sy-sz:.2f}" x2="{sx:.2f}" y2="{sy+sz:.2f}" stroke="{col}" stroke-width="1.5"/>')
+
+        if self.title:
+            lines.append(f'  <text x="24" y="38" fill="{qcol_hex(self.text_color)}" font-family="Arial, sans-serif" font-size="22" font-weight="bold">{_xml_escape.escape(self.title)}</text>')
+        lines.append('</svg>')
+        with open(filepath, 'w', encoding='utf-8') as f:
+            f.write("\n".join(lines))
+
+    def export_drawing(self, filepath: str):
+        """拡張子 (.dxf / .png / .svg) に応じて2D図面を書き出す。"""
+        ext = os.path.splitext(filepath)[1].lower()
+        if ext == '.dxf':
+            self.export_dxf(filepath)
+        elif ext == '.svg':
+            self.export_svg(filepath)
+        elif ext in ('.png', '.jpg', '.jpeg'):
+            self.export_png(filepath)
+        else:
+            self.export_dxf(filepath + '.dxf')

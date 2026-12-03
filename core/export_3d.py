@@ -16,10 +16,17 @@ class Wing3DBuilder:
         from .materials import AVAILABLE_MATERIALS, MATERIAL_PBR_PROPERTIES
 
         scene_rib_data = []
-        main_spar_centers, front_spar_centers, rear_spar_centers = [], [], []
+        main_spar_centers, front_spar_centers, front_spar2_centers, rear_spar_centers = [], [], [], []
         plank_curves, te_curves, film_curves = [], [], []
-        stringer_curves, te_cap_curves = [], []
+        plank_sheet_curves = {}
+        stringer_segments = {}
+        stringer_last_rib = {}
+        stringer_order = []
+        te_cap_curves = []
         rib_orig_pts_list = []  # 各リブのオフセットなし翻型輪郭点列（両面テープ計算用）
+        rib_truss_reduction_pcts = []
+        sum_before_truss_area_mm2 = 0.0
+        sum_truss_area_mm2 = 0.0
         other_meshes = {}
 
         is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
@@ -30,29 +37,78 @@ class Wing3DBuilder:
         for i, y_local in enumerate(self.p['y_positions']):
             if progress_callback:
                 progress_callback(i + 1, total_steps, f"リブ生成中 ({i+1}/{total_ribs})...")
-            res, c_m, y_ext, y_start, thick = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
+            t_this = self.engine.get_rib_thickness_at_index(self.p, i, total_ribs, y_local)
+            res, c_m, y_mid_rib, y_start, thick = self._generate_rib_at_y(y_local, i, t_this)
+
+            # 連続スパン要素 (外皮・桁・ストリンガー等) は押し出し基準に依存せず y_local の真の翼断面でロフトする
+            if abs(y_local - y_mid_rib) > 1e-4:
+                p_loft = self.p.copy()
+                p_loft['fast_mode'] = True
+                res_loft = self.engine.generate_rib_at_y(
+                    p_loft, y_local, i, t_this,
+                    extrude_range_override=(y_local, y_local)
+                )
+                c_m_loft = res_loft.c_m
+            else:
+                res_loft = res
+                c_m_loft = c_m
+            y_loft = y_local
 
             # Ribs
             rel_outline = self._to_rel(res[0], c_m)
-            rel_holes = [self._to_rel(h, c_m) for h in [res[2], res[4], res[6], res[16], res[18]] + res[7] + res[8] + res[19] if len(h) > 0]
+            hole_f2 = getattr(res, 'hole_f2', None)
+            base_holes = [res[2], res[4], res[6], res[16], res[18]] + ([hole_f2] if hole_f2 is not None and len(hole_f2) > 0 else [])
+            rel_holes = [self._to_rel(h, c_m) for h in base_holes + res[7] + res[8] + res[19] if len(h) > 0]
             scene_rib_data.append((y_start, thick, rel_outline, rel_holes, 'Ribs'))
+
+            # リブごとのトラスによる面積削減率を計算 (トラス以外の穴を除いた実面積を基準)
+            try:
+                if len(res[0]) >= 3:
+                    from shapely.geometry import Polygon as ShPolygon
+                    from shapely.ops import unary_union as sh_unary_union
+                    poly_outer = ShPolygon(res[0]).buffer(0)
+                    if not poly_outer.is_empty and poly_outer.area > 1e-6:
+                        non_truss_holes = [h for h in base_holes + list(res[8]) + list(res[19]) if h is not None and len(h) >= 3]
+                        nt_polys = [p_h for p_h in (ShPolygon(h).buffer(0) for h in non_truss_holes) if not p_h.is_empty]
+                        poly_before = poly_outer.difference(sh_unary_union(nt_polys)).buffer(0) if nt_polys else poly_outer
+                        area_before = float(poly_before.area)
+                        if area_before > 1e-6:
+                            truss_holes_list = [h for h in (res[7] or []) if h is not None and len(h) >= 3]
+                            t_polys = [p_t for p_t in (ShPolygon(h).buffer(0) for h in truss_holes_list) if not p_t.is_empty]
+                            if t_polys:
+                                poly_after = poly_before.difference(sh_unary_union(t_polys)).buffer(0)
+                                area_truss = max(0.0, area_before - float(poly_after.area))
+                            else:
+                                area_truss = 0.0
+                            rib_truss_reduction_pcts.append(area_truss / area_before * 100.0)
+                            sum_before_truss_area_mm2 += area_before
+                            sum_truss_area_mm2 += area_truss
+            except Exception:
+                pass
 
             # オフセットなし元翻型輪郭（final_rib_orig = res[20]）
             orig_pts = np.array(res.final_rib_orig)
             if len(orig_pts) >= 2:
                 rib_orig_pts_list.append(orig_pts)
 
-            # Spars
-            main_spar_centers.append([0.0, y_ext, 0.0])
-            if self.p['front_spar_dia'] > 0 and len(res[6]) > 0: front_spar_centers.append([res[5][0] - c_m[0], y_ext, res[5][1] - c_m[1]])
+            # Spars (翼スパン位置 y_loft で不変ロフト)
+            main_spar_centers.append([0.0, y_loft, 0.0])
+            if self.p['front_spar_dia'] > 0 and len(res_loft[6]) > 0: front_spar_centers.append([res_loft[5][0] - c_m_loft[0], y_loft, res_loft[5][1] - c_m_loft[1]])
+            c_f2_loft = getattr(res_loft, 'c_f2', None)
+            hole_f2_loft = getattr(res_loft, 'hole_f2', None)
+            if float(self.p.get('front_spar2_dia', -1.0) or -1.0) > 0 and c_f2_loft is not None and hole_f2_loft is not None and len(hole_f2_loft) > 0:
+                front_spar2_centers.append([c_f2_loft[0] - c_m_loft[0], y_loft, c_f2_loft[1] - c_m_loft[1]])
             # リアスパは打ち切り開始点以前のみ rear_spar_centers に追加する
             # （打ち切り区間の斜めコネクタは _generate_diag_connector_mesh で独立生成）
-            if self.p['rear_spar_dia'] > 0 and len(res[4]) > 0:
+            if self.p['rear_spar_dia'] > 0:
                 y_global_rib = y_local
                 cutoff_active = self.p.get('rear_spar_cutoff_act', False)
                 y_start_cutoff = self.p.get('rear_spar_cutoff_start', 500.0)
-                if not cutoff_active or y_global_rib <= y_start_cutoff:
-                    rear_spar_centers.append([res[3][0] - c_m[0], y_ext, res[3][1] - c_m[1]])
+                if not cutoff_active:
+                    if len(res_loft[4]) > 0:
+                        rear_spar_centers.append([res_loft[3][0] - c_m_loft[0], y_loft, res_loft[3][1] - c_m_loft[1]])
+                elif y_global_rib <= y_start_cutoff:
+                    rear_spar_centers.append([res_loft[3][0] - c_m_loft[0], y_loft, res_loft[3][1] - c_m_loft[1]])
 
 
             # Bolt Spacers
@@ -90,23 +146,47 @@ class Wing3DBuilder:
                 if spacer_mesh:
                     other_meshes[f"Bolt2_Spacer_{i}"] = spacer_mesh
                     
-            # Skins
-            if len(res[13]) > 0: plank_curves.append(np.insert(self._to_rel(res[13], c_m), 1, y_ext, axis=1))
-            if len(res[14]) > 0: te_curves.append(np.insert(self._to_rel(res[14], c_m), 1, y_ext, axis=1))
-            if len(res[20]) > 0: film_curves.append(np.insert(self._to_rel(res[20], c_m), 1, y_ext, axis=1))
+            # Skins (連続スパン要素は y_loft = y_local にて生成)
+            if len(res_loft[13]) > 0: plank_curves.append(np.insert(self._to_rel(res_loft[13], c_m_loft), 1, y_loft, axis=1))
+            raw_sheet = getattr(res_loft, 'sheet_poly_rot', None)
+            if raw_sheet is not None and len(raw_sheet) > 0:
+                if isinstance(raw_sheet, np.ndarray) and raw_sheet.ndim == 2:
+                    sheet_segs = [raw_sheet]
+                else:
+                    sheet_segs = [np.asarray(s) for s in raw_sheet if s is not None and len(s) > 0]
+                for s_idx, s_pts in enumerate(sheet_segs):
+                    if len(s_pts) > 0:
+                        plank_sheet_curves.setdefault(s_idx, []).append(
+                            np.insert(self._to_rel(s_pts, c_m_loft), 1, y_loft, axis=1)
+                        )
+            if len(res_loft[14]) > 0: te_curves.append(np.insert(self._to_rel(res_loft[14], c_m_loft), 1, y_loft, axis=1))
+            if len(res_loft[20]) > 0: film_curves.append(np.insert(self._to_rel(res_loft[20], c_m_loft), 1, y_loft, axis=1))
 
-            # Stringers
-            if not stringer_curves: stringer_curves = [[] for _ in res[21]]
-            s_data = self.p.get('stringers_data', [])
-            for idx, st_pts in enumerate(res[21]):
-                if idx < len(s_data) and s_data[idx].get('plank_int', False):
-                    continue
-                if idx < len(stringer_curves): stringer_curves[idx].append(np.insert(self._to_rel(st_pts, c_m), 1, y_ext, axis=1))
+            # Stringers (全スパン＋局所ストリンガー対応: IDベースで連続区間ごとにロフト)
+            wing_type = self.p.get('wing_type', 'Right')
+            active_s_data = self.engine.filter_stringers_for_y(self.p.get('stringers_data', []), y_local, wing_type)
+            for idx, st_pts in enumerate(res_loft[21]):
+                if idx < len(active_s_data):
+                    st_info = active_s_data[idx]
+                    if st_info.get('plank_int', False):
+                        continue
+                    sid = st_info.get('id', f"str_idx_{idx}")
+                else:
+                    sid = f"str_idx_{idx}"
+                curve_3d = np.insert(self._to_rel(st_pts, c_m_loft), 1, y_loft, axis=1)
+                if sid not in stringer_segments:
+                    stringer_segments[sid] = [[curve_3d]]
+                    stringer_order.append(sid)
+                elif stringer_last_rib.get(sid) == i - 1:
+                    stringer_segments[sid][-1].append(curve_3d)
+                else:
+                    stringer_segments[sid].append([curve_3d])
+                stringer_last_rib[sid] = i
 
             # TE Caps
-            if not te_cap_curves: te_cap_curves = [[] for _ in res[22]]
-            for idx, cap_pts in enumerate(res[22]):
-                if idx < len(te_cap_curves): te_cap_curves[idx].append(np.insert(self._to_rel(cap_pts, c_m), 1, y_ext, axis=1))
+            if not te_cap_curves: te_cap_curves = [[] for _ in res_loft[22]]
+            for idx, cap_pts in enumerate(res_loft[22]):
+                if idx < len(te_cap_curves): te_cap_curves[idx].append(np.insert(self._to_rel(cap_pts, c_m_loft), 1, y_loft, axis=1))
 
             # Rib Caps
             if self.p['export_rib_caps']:
@@ -129,6 +209,19 @@ class Wing3DBuilder:
                     # Sandwich: 2 plates on both sides of the rib
                     scene_rib_data.append((y_start - balsa_thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
                     scene_rib_data.append((y_start + thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
+
+            # Spar Hole Balsa (桁穴バルサ)
+            if self.p.get('export_spar_balsa', True) and (self.p.get('main_spar_balsa_act', False) or self.p.get('rear_spar_balsa_act', False)):
+                spar_balsa_parts = getattr(res, 'spar_balsa_parts', None) or []
+                sb_thick = float(self.p.get('spar_balsa_thick', 1.0) or 1.0)
+                if sb_thick > 0:
+                    for sb in spar_balsa_parts:
+                        ext = sb.get('exterior')
+                        if ext is not None and len(ext) >= 3:
+                            rel_ext = self._to_rel(ext, c_m)
+                            rel_holes = [self._to_rel(h, c_m) for h in sb.get('holes', []) if h is not None and len(h) >= 3]
+                            scene_rib_data.append((y_start - sb_thick, sb_thick, rel_ext, rel_holes, 'Spar_Balsa'))
+                            scene_rib_data.append((y_start + thick, sb_thick, rel_ext, rel_holes, 'Spar_Balsa'))
 
         # 2. カーボンリブのジオメトリ情報を生成
         if progress_callback:
@@ -159,17 +252,37 @@ class Wing3DBuilder:
         if self.p['export_front_spar']:
             inner = self.p.get('front_spar_inner_dia', self.p['front_spar_dia'] - 2.0) / 2.0
             other_meshes["Front_Spar"] = Wing3DExporter.generate_pipe_mesh(front_spar_centers, self.p['front_spar_dia'] / 2.0, inner)
+            f2_dia = float(self.p.get('front_spar2_dia', -1.0) or -1.0)
+            if f2_dia > 0 and len(front_spar2_centers) >= 2:
+                f2_in_raw = float(self.p.get('front_spar2_inner_dia', -1.0) if self.p.get('front_spar2_inner_dia') not in (None, '') else -1.0)
+                inner2 = (f2_in_raw / 2.0) if f2_in_raw > 0 else max(0.0, f2_dia / 2.0 - 1.0)
+                other_meshes["Front_Spar_2"] = Wing3DExporter.generate_pipe_mesh(front_spar2_centers, f2_dia / 2.0, inner2)
         if self.p['export_rear_spar']:
             inner = self.p.get('rear_spar_inner_dia', self.p['rear_spar_dia'] - 2.0) / 2.0
             other_meshes["Rear_Spar"] = Wing3DExporter.generate_pipe_mesh(rear_spar_centers, self.p['rear_spar_dia'] / 2.0, inner)
         if progress_callback:
             progress_callback(total_ribs + 3, total_steps, "外皮・ストリンガー生成中...")
         if self.p['export_plank']: other_meshes["Plank_Skin"] = Wing3DExporter.generate_lofted_surface(plank_curves)
+        if self.p.get('export_plank_sheet', self.p.get('export_plank', True)) and plank_sheet_curves:
+            if len(plank_sheet_curves) == 1:
+                only_curves = next(iter(plank_sheet_curves.values()))
+                sheet_mesh = Wing3DExporter.generate_lofted_surface(only_curves)
+                if sheet_mesh is not None:
+                    other_meshes["Plank_Sheet"] = sheet_mesh
+            else:
+                for s_idx, s_curves in sorted(plank_sheet_curves.items()):
+                    sheet_mesh = Wing3DExporter.generate_lofted_surface(s_curves)
+                    if sheet_mesh is not None:
+                        other_meshes[f"Plank_Sheet_{s_idx}"] = sheet_mesh
         if self.p['export_te']: other_meshes["TE_Skin"] = Wing3DExporter.generate_lofted_surface(te_curves)
         if self.p['export_film']: other_meshes["Film_Skin"] = Wing3DExporter.generate_lofted_surface(film_curves)
         if self.p['export_stringers']:
-            for i, s_curves in enumerate(stringer_curves):
-                if len(s_curves) >= 2: other_meshes[f"Stringer_{i}"] = Wing3DExporter.generate_lofted_surface(s_curves)
+            str_mesh_idx = 0
+            for sid in stringer_order:
+                for seg_curves in stringer_segments.get(sid, []):
+                    if len(seg_curves) >= 2:
+                        other_meshes[f"Stringer_{str_mesh_idx}"] = Wing3DExporter.generate_lofted_surface(seg_curves)
+                        str_mesh_idx += 1
         if self.p['export_te_caps']:
             for i, c_curves in enumerate(te_cap_curves):
                 if len(c_curves) >= 2: other_meshes[f"TE_Cap_{i}"] = Wing3DExporter.generate_lofted_surface(c_curves)
@@ -185,8 +298,8 @@ class Wing3DBuilder:
             self._generate_diag_connector_mesh(other_meshes, rear_spar_centers)
 
         # 4. 色情報を定義
-        def get_mat_props(mat_key, default_rgba=[200, 200, 200, 255]):
-            mat_name = self.p.get(mat_key, '')
+        def get_mat_props(mat_key, default_rgba=[200, 200, 200, 255], default_mat_name=None):
+            mat_name = self.p.get(mat_key) or default_mat_name or ''
             rgba = AVAILABLE_MATERIALS.get(mat_name, default_rgba)
             pbr = MATERIAL_PBR_PROPERTIES.get(mat_name, (0.1, 0.5)) # default metallic, roughness
             return (rgba, pbr[0], pbr[1])
@@ -195,26 +308,125 @@ class Wing3DBuilder:
             'Ribs': get_mat_props('mat_ribs'),
             'Main_Spar': get_mat_props('mat_main_spar', [30,30,30,255]),
             'Front_Spar': get_mat_props('mat_front_spar', [30,30,30,255]),
+            'Front_Spar_2': get_mat_props('mat_front_spar', [30,30,30,255]),
             'Rear_Spar': get_mat_props('mat_rear_spar', [30,30,30,255]),
             'Diag_Connector': get_mat_props('mat_rear_spar', [30,30,30,255]),  # リアスパと同素材
             'Plank_Skin': get_mat_props('mat_plank'),
+            'Plank_Sheet': get_mat_props('mat_plank_sheet', [240, 240, 240, 255], 'Ethylene Sheet (White)'),
             'TE_Skin': get_mat_props('mat_te'),
             'Connector': get_mat_props('mat_connectors', [30,30,30,255]),
             'Stringer': get_mat_props('mat_stringers'),
             'XBraceWire': get_mat_props('mat_xbrace_wires'),
             'Diag_Spar': get_mat_props('mat_diag_spars', [30,30,30,255]),
             'CarbonRibs': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
+            'CarbonRibs_Inner': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
+            'CarbonRibs_Outer': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
             'TE_Cap': get_mat_props('mat_te_caps', [30,30,30,255]),
             'Rib_Cap': get_mat_props('mat_rib_caps', [30,30,30,255]),
             'TE_Balsa': get_mat_props('mat_te_balsa', [205, 170, 125, 255]),
+            'Spar_Balsa': get_mat_props('mat_spar_balsa', [205, 170, 125, 255]),
             'JointSleeve_Cap': get_mat_props('mat_js_cap', [30, 30, 30, 255]),
             'JointSleeve_Foam': get_mat_props('mat_js_foam', [100, 100, 255, 255]),
             'JointSleeve_Skin': get_mat_props('mat_js_skin', [30, 30, 30, 255]),
             'Film_Skin': get_mat_props('mat_film', [250, 250, 255, 80])
         }
 
+        # 外部 DXF パーツ (リブと平行配置)
+        if self.p.get('export_custom_parts', True):
+            self._generate_custom_dxf_parts_meshes(other_meshes, part_colors)
+
         te_span_mm = self.p.get('wing_span', 0.0)
+        self._last_truss_stats = {
+            'rib_truss_reduction_pcts': rib_truss_reduction_pcts,
+            'rib_truss_avg_reduction_pct': float(np.mean(rib_truss_reduction_pcts)) if rib_truss_reduction_pcts else 0.0,
+            'rib_truss_area_cm2': sum_truss_area_mm2 / 100.0,
+            'rib_before_truss_area_cm2': sum_before_truss_area_mm2 / 100.0,
+        }
         return scene_rib_data, other_meshes, part_colors, rib_orig_pts_list, te_span_mm
+
+    def _generate_custom_dxf_parts_meshes(self, other_meshes, part_colors):
+        """外部 DXF 図面をリブと平行な平面に押し出し配置して other_meshes / part_colors へ追加する。"""
+        parts = self.p.get('custom_dxf_parts', [])
+        if not parts:
+            return
+        try:
+            import os
+            import trimesh
+            from shapely.geometry import Polygon
+            from core.materials import AVAILABLE_MATERIALS, MATERIAL_PBR_PROPERTIES
+        except ImportError:
+            return
+        wing_type = self.p.get('wing_type', 'Right')
+        for idx, cp in enumerate(parts):
+            if not isinstance(cp, dict) or not cp.get('active', True):
+                continue
+            dxf_path = str(cp.get('dxf_path', '')).strip()
+            if not dxf_path or not os.path.exists(dxf_path):
+                continue
+            thick = float(cp.get('thickness', 3.0) or 0.0)
+            if thick <= 0:
+                continue
+            polys_data = self.engine.load_dxf_polygons(dxf_path)
+            if not polys_data:
+                continue
+            ox = float(cp.get('x', 0.0) or 0.0)
+            oy = float(cp.get('y', 0.0) or 0.0)
+            rot_deg = float(cp.get('rotation', 0.0) or 0.0)
+            span_y = float(cp.get('span_y', 0.0) or 0.0)
+            align_mode = str(cp.get('extrude_align', '中心に合わせる') or '中心に合わせる')
+            y_start, y_end = self.engine.get_custom_part_extrude_range(span_y, thick, align_mode, wing_type)
+            actual_t = max(y_end - y_start, 0.01)
+
+            r_th = np.radians(rot_deg)
+            cos_r, sin_r = float(np.cos(r_th)), float(np.sin(r_th))
+            base_aoa = float(self.p.get('base_aoa', 0.0) or 0.0)
+            s_th = np.radians(-base_aoa)
+            cos_s, sin_s = float(np.cos(s_th)), float(np.sin(s_th))
+
+            def _rot_pt(px, py):
+                fpx, fpy = float(px), float(py)
+                rx = fpx * cos_r - fpy * sin_r
+                ry = fpx * sin_r + fpy * cos_r
+                tx, ty = rx + ox, ry + oy
+                return (tx * cos_s - ty * sin_s, tx * sin_s + ty * cos_s)
+
+            part_meshes = []
+            for pd in polys_data:
+                ext = pd.get('exterior')
+                if ext is None or len(ext) < 3:
+                    continue
+                ext_s = [_rot_pt(pt[0], pt[1]) for pt in ext]
+                holes_s = [
+                    [_rot_pt(pt[0], pt[1]) for pt in h]
+                    for h in pd.get('holes', []) if h is not None and len(h) >= 3
+                ]
+                try:
+                    poly = Polygon(ext_s, holes=holes_s).buffer(0)
+                    if poly.is_empty:
+                        continue
+                    geoms = list(poly.geoms) if poly.geom_type == 'MultiPolygon' else [poly]
+                    for g in geoms:
+                        if g.geom_type == 'Polygon' and g.area > 0.05:
+                            m = trimesh.creation.extrude_polygon(g, height=actual_t)
+                            v = m.vertices.copy()
+                            m.vertices = np.column_stack([v[:, 0], v[:, 2] + y_start, v[:, 1]])
+                            m.invert()  # Y/Z軸入れ替えによる鏡映反転（面の裏返り）を補正
+                            part_meshes.append(m)
+                except Exception:
+                    continue
+
+            if not part_meshes:
+                continue
+            combined = trimesh.util.concatenate(part_meshes) if len(part_meshes) > 1 else part_meshes[0]
+            raw_name = str(cp.get('name', f'Part_{idx + 1}')).strip()
+            safe_name = ''.join(ch if (ch.isalnum() or ch in ('_', '-')) else '_' for ch in raw_name) or f'Part_{idx + 1}'
+            mesh_key = f"CustomPart_{idx + 1}_{safe_name}"
+            other_meshes[mesh_key] = combined
+
+            mat_name = str(cp.get('material', 'Carbon (Gloss)'))
+            rgba = AVAILABLE_MATERIALS.get(mat_name, [200, 200, 200, 255])
+            pbr = MATERIAL_PBR_PROPERTIES.get(mat_name, (0.1, 0.5))
+            part_colors[mesh_key] = (rgba, pbr[0], pbr[1])
 
     def build_geometry(self, progress_callback=None):
         """
@@ -263,41 +475,247 @@ class Wing3DBuilder:
             'rib_perimeters_mm': rib_perimeters_mm,
             'te_span_mm': te_span_mm,
             'main_spar_span_mm': ms_span_mm,
+            **getattr(self, '_last_truss_stats', {}),
         }
         return scene_geoms, analytics
 
     def build_and_export(self, filepath, progress_callback=None):
-        import trimesh
+        import os
+        ext = os.path.splitext(filepath)[1].lower()
         scene_rib_data, other_meshes, part_colors, _rib_orig, _te_span = self._collect_geometry_data(progress_callback=progress_callback)
         is_left = self.p['wing_type'] == "Left"
         rib_data_to_export = [d for d in scene_rib_data if d[-1] != 'Ribs' or self.p.get('export_ribs', True)]
         total_steps = len(self.p.get('y_positions', [])) + 5
+        if ext in ('.step', '.stp', '.iges', '.igs', '.brep'):
+            if progress_callback:
+                progress_callback(total_steps, total_steps, f"CAD ソリッド ({ext.upper()}) 書き出し中...")
+            self._export_step_brep(filepath, rib_data_to_export, is_left_wing=is_left)
+            return
         if progress_callback:
-            progress_callback(total_steps, total_steps, "3Dシーン保存中...")
+            progress_callback(total_steps, total_steps, f"3Dシーン ({ext.upper()}) 保存中...")
         Wing3DExporter.export_3d_scene(filepath, rib_data_to_export, other_meshes, is_left_wing=is_left, part_colors=part_colors, params=self.p)
 
-    def _generate_rib_at_y(self, y_local, rib_index, thickness, is_carbon=False, te_cut_override=None):
-        res = self.engine.generate_rib_at_y(self.p, y_local, rib_index, thickness, is_carbon, te_cut_override)
-        is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+    def _export_step_brep(self, filepath, rib_data_to_export, is_left_wing=False):
+        """
+        gmsh (OpenCASCADE) を用いて、FreeCAD / Fusion 360 等の 3D CAD で直接編集可能な
+        B-Rep ソリッド STEP (.step / .stp) / IGES (.igs) / BREP ファイルを書き出す。
+        対象: リブ・カーボンリブ・後縁バルサ・桁穴バルサ・リブキャップ・外部DXFパーツ・主桁・前桁・後桁 (単位: mm)。
+        """
+        import os
+        import glob
+        import importlib.util
+        from shapely.geometry import Polygon
+
+        gmsh = None
+        try:
+            import gmsh as _gmsh
+            gmsh = _gmsh
+        except ImportError:
+            for p_gmsh in glob.glob(os.path.expanduser("~/.local/lib/python*/site-packages/gmsh.py")):
+                try:
+                    spec = importlib.util.spec_from_file_location("gmsh", p_gmsh)
+                    _gmsh = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(_gmsh)
+                    gmsh = _gmsh
+                    break
+                except Exception:
+                    continue
+        if gmsh is None:
+            raise RuntimeError(
+                "STEP / IGES 出力には gmsh (OpenCASCADE) が必要です。\n"
+                "pip install gmsh を実行するか、3MF / STL / OBJ 形式をご利用ください。"
+            )
+
+        was_init = gmsh.isInitialized()
+        if not was_init:
+            gmsh.initialize()
+        try:
+            gmsh.option.setNumber("General.Terminal", 0)
+            gmsh.model.add("WingGenerator_STEP")
+            occ = gmsh.model.occ
+
+            def _add_loop_on_y(pts_2d, y_val, simplify_tol=0.2):
+                poly = Polygon(pts_2d).buffer(0).simplify(simplify_tol, preserve_topology=True)
+                if poly.is_empty or poly.geom_type != 'Polygon':
+                    return None
+                coords = list(poly.exterior.coords)[:-1]
+                if len(coords) < 3:
+                    return None
+                p_tags = [occ.addPoint(float(x), float(y_val), float(z)) for x, z in coords]
+                l_tags = [occ.addLine(p_tags[i], p_tags[(i + 1) % len(p_tags)]) for i in range(len(p_tags))]
+                return occ.addCurveLoop(l_tags)
+
+            def _extrude_planar(ext_pts, hole_pts_list, y_start, thick, simplify_tol=0.2):
+                if thick <= 1e-4 or ext_pts is None or len(ext_pts) < 3:
+                    return
+                ext_loop = _add_loop_on_y(ext_pts, y_start, simplify_tol=simplify_tol)
+                if ext_loop is None:
+                    return
+                hole_loops = []
+                for h in (hole_pts_list or []):
+                    if h is not None and len(h) >= 3:
+                        hl = _add_loop_on_y(h, y_start, simplify_tol=max(0.12, simplify_tol * 0.75))
+                        if hl is not None:
+                            hole_loops.append(hl)
+                try:
+                    surf = occ.addPlaneSurface([ext_loop] + hole_loops)
+                    occ.extrude([(2, surf)], 0.0, float(thick), 0.0)
+                except Exception:
+                    pass
+
+            # 1. リブ・カーボンリブ・後縁バルサ・桁穴バルサ・リブキャップ
+            for y_s, thick, ext, holes, kind in rib_data_to_export:
+                if str(kind).endswith('_Cutter'):
+                    continue
+                _extrude_planar(ext, holes, float(y_s), float(thick), simplify_tol=0.2)
+
+            # 2. 外部 DXF パーツ
+            wing_type = self.p.get('wing_type', 'Right')
+            base_aoa = float(self.p.get('base_aoa', 0.0) or 0.0)
+            s_th = np.radians(-base_aoa)
+            cos_s, sin_s = float(np.cos(s_th)), float(np.sin(s_th))
+
+            if self.p.get('export_custom_parts', True):
+                for cp in self.p.get('custom_dxf_parts', []):
+                    if not isinstance(cp, dict) or not cp.get('active', True):
+                        continue
+                    dxf_path = str(cp.get('dxf_path', '')).strip()
+                    if not dxf_path or not os.path.exists(dxf_path):
+                        continue
+                    thick = float(cp.get('thickness', 3.0) or 0.0)
+                    if thick <= 0:
+                        continue
+                    polys_data = self.engine.load_dxf_polygons(dxf_path)
+                    ox = float(cp.get('x', 0.0) or 0.0)
+                    oy = float(cp.get('y', 0.0) or 0.0)
+                    r_th = np.radians(float(cp.get('rotation', 0.0) or 0.0))
+                    cos_r, sin_r = float(np.cos(r_th)), float(np.sin(r_th))
+                    span_y = float(cp.get('span_y', 0.0) or 0.0)
+                    ys, ye = self.engine.get_custom_part_extrude_range(
+                        span_y, thick, cp.get('extrude_align', '中心に合わせる'), wing_type
+                    )
+
+                    def _rot_pt(px, py):
+                        fpx, fpy = float(px), float(py)
+                        rx = fpx * cos_r - fpy * sin_r
+                        ry = fpx * sin_r + fpy * cos_r
+                        tx, ty = rx + ox, ry + oy
+                        return (tx * cos_s - ty * sin_s, tx * sin_s + ty * cos_s)
+
+                    for pd in polys_data:
+                        ext = pd.get('exterior')
+                        if ext is None or len(ext) < 3:
+                            continue
+                        ext_r = [_rot_pt(pt[0], pt[1]) for pt in ext]
+                        holes_r = [[_rot_pt(pt[0], pt[1]) for pt in h] for h in pd.get('holes', []) if h is not None and len(h) >= 3]
+                        _extrude_planar(ext_r, holes_r, ys, ye - ys, simplify_tol=0.15)
+
+            # 3. 主桁・前桁・後桁 (解析的円筒 / テーパー円錐台パイプ)
+            y_positions = self.p.get('y_positions', [])
+            is_center = wing_type in ('Center', '中央', 'center', 'Center (中央)')
+            if len(y_positions) >= 2:
+                joint_len = float(self.p.get('joint_length', 0.0) or 0.0)
+                y0_ms = float(y_positions[0]) if is_center else -joint_len
+                y1_ms = float(y_positions[-1])
+
+                def _add_pipe_occ(p_start, p_end, r_out_0, r_out_1, r_in_0, r_in_1):
+                    dv = np.array(p_end, dtype=float) - np.array(p_start, dtype=float)
+                    if np.linalg.norm(dv) < 1e-3 or r_out_0 <= 0 or r_out_1 <= 0:
+                        return
+                    try:
+                        if abs(r_out_0 - r_out_1) < 1e-4:
+                            outer_tag = occ.addCylinder(p_start[0], p_start[1], p_start[2], dv[0], dv[1], dv[2], r_out_0)
+                        else:
+                            outer_tag = occ.addCone(p_start[0], p_start[1], p_start[2], dv[0], dv[1], dv[2], r_out_0, r_out_1)
+                        if r_in_0 > 0.1 and r_in_1 > 0.1 and r_in_0 < r_out_0 - 0.05 and r_in_1 < r_out_1 - 0.05:
+                            if abs(r_in_0 - r_in_1) < 1e-4:
+                                inner_tag = occ.addCylinder(p_start[0], p_start[1], p_start[2], dv[0], dv[1], dv[2], r_in_0)
+                            else:
+                                inner_tag = occ.addCone(p_start[0], p_start[1], p_start[2], dv[0], dv[1], dv[2], r_in_0, r_in_1)
+                            occ.cut([(3, outer_tag)], [(3, inner_tag)])
+                    except Exception:
+                        pass
+
+                if self.p.get('export_main_spar', True):
+                    dh0, _ = self.engine.get_main_spar_dia_at_y(self.p, y0_ms)
+                    dh1, _ = self.engine.get_main_spar_dia_at_y(self.p, y1_ms)
+                    r_in = float(self.p.get('main_spar_inner_dia', 0.0) or 0.0) / 2.0
+                    if is_center and y0_ms < 0 < y1_ms:
+                        dh_c, _ = self.engine.get_main_spar_dia_at_y(self.p, 0.0)
+                        _add_pipe_occ((0.0, y0_ms, 0.0), (0.0, 0.0, 0.0), dh0 / 2.0, dh_c / 2.0, r_in, r_in)
+                        _add_pipe_occ((0.0, 0.0, 0.0), (0.0, y1_ms, 0.0), dh_c / 2.0, dh1 / 2.0, r_in, r_in)
+                    else:
+                        _add_pipe_occ((0.0, y0_ms, 0.0), (0.0, y1_ms, 0.0), dh0 / 2.0, dh1 / 2.0, r_in, r_in)
+
+                def _rot_spar(dx, dy):
+                    return (dx * cos_s - dy * sin_s, dx * sin_s + dy * cos_s)
+
+                f_dia = float(self.p.get('front_spar_dia', -1.0) or -1.0)
+                if self.p.get('export_front_spar', True) and f_dia > 0:
+                    fdx = float(self.p.get('front_spar_dx', 0.0) or 0.0)
+                    fdy = float(self.p.get('front_spar_dy', 0.0) or 0.0)
+                    fx, fz = _rot_spar(fdx, fdy)
+                    f_in = float(self.p.get('front_spar_inner_dia', 0.0) or 0.0) / 2.0
+                    _add_pipe_occ((fx, float(y_positions[0]), fz), (fx, float(y_positions[-1]), fz), f_dia / 2.0, f_dia / 2.0, f_in, f_in)
+                f2_dia = float(self.p.get('front_spar2_dia', -1.0) or -1.0)
+                if self.p.get('export_front_spar', True) and f2_dia > 0:
+                    f2dx = float(self.p.get('front_spar2_dx', 0.0) or 0.0)
+                    f2dy = float(self.p.get('front_spar2_dy', 0.0) or 0.0)
+                    f2x, f2z = _rot_spar(f2dx, f2dy)
+                    f2_in = float(self.p.get('front_spar2_inner_dia', 0.0) or 0.0) / 2.0
+                    _add_pipe_occ((f2x, float(y_positions[0]), f2z), (f2x, float(y_positions[-1]), f2z), f2_dia / 2.0, f2_dia / 2.0, f2_in, f2_in)
+
+                r_dia = float(self.p.get('rear_spar_dia', -1.0) or -1.0)
+                if self.p.get('export_rear_spar', True) and r_dia > 0:
+                    rdx0 = float(self.p.get('rear_spar_dx_root', self.p.get('rear_spar_dx', 0.0)) or 0.0)
+                    rdy0 = float(self.p.get('rear_spar_dy_root', self.p.get('rear_spar_dy', 0.0)) or 0.0)
+                    rdx1 = float(self.p.get('rear_spar_dx_tip', self.p.get('rear_spar_dx', 0.0)) or 0.0)
+                    rdy1 = float(self.p.get('rear_spar_dy_tip', self.p.get('rear_spar_dy', 0.0)) or 0.0)
+                    rx0, rz0 = _rot_spar(rdx0, rdy0)
+                    rx1, rz1 = _rot_spar(rdx1, rdy1)
+                    r_in = float(self.p.get('rear_spar_inner_dia', 0.0) or 0.0) / 2.0
+                    if is_center:
+                        _add_pipe_occ((rx1, float(y_positions[0]), rz1), (rx0, 0.0, rz0), r_dia / 2.0, r_dia / 2.0, r_in, r_in)
+                        _add_pipe_occ((rx0, 0.0, rz0), (rx1, float(y_positions[-1]), rz1), r_dia / 2.0, r_dia / 2.0, r_in, r_in)
+                    else:
+                        _add_pipe_occ((rx0, float(y_positions[0]), rz0), (rx1, float(y_positions[-1]), rz1), r_dia / 2.0, r_dia / 2.0, r_in, r_in)
+
+            if is_left_wing:
+                all_vols = occ.getEntities(3)
+                if all_vols:
+                    occ.mirror(all_vols, 0.0, 1.0, 0.0, 0.0)
+
+            occ.synchronize()
+            gmsh.write(filepath)
+        finally:
+            try:
+                gmsh.model.remove()
+            except Exception:
+                pass
+            if not was_init:
+                gmsh.finalize()
+
+    def _generate_rib_at_y(self, y_local, rib_index, thickness, is_carbon=False, te_cut_override=None, extrude_range_override=None):
+        res = self.engine.generate_rib_at_y(
+            self.p, y_local, rib_index, thickness, is_carbon, te_cut_override,
+            extrude_range_override=extrude_range_override,
+        )
         wing_type = self.p.get('wing_type', 'Right')
         total_ribs = len(self.p['y_positions'])
         align_mode = self.p.get('rib_extrude_align', '中心に合わせる')
 
-        # 根リブ基準: y_s, y_e がそのまま根リブからの区間
-        y_s, y_e = self.engine.get_rib_extrude_range(y_local, rib_index, total_ribs, thickness, align_mode, wing_type)
-        y_global_start = y_s
-        y_global_end = y_e
-
-        if rib_index == 0 or rib_index == total_ribs - 1:
-            y_ext = y_local
+        if extrude_range_override is not None:
+            y_global_start, y_global_end = float(extrude_range_override[0]), float(extrude_range_override[1])
         else:
-            y_ext = (y_global_start + y_global_end) / 2.0
+            # 根リブ基準: y_s, y_e がそのまま根リブからの区間
+            y_global_start, y_global_end = self.engine.get_rib_extrude_range(y_local, rib_index, total_ribs, thickness, align_mode, wing_type)
+
+        y_ext = (y_global_start + y_global_end) / 2.0
 
         return res, res.c_m, y_ext, y_global_start, (y_global_end - y_global_start)
 
     def _generate_carbon_ribs_data(self, scene_rib_data):
-        c_thick, t_rib = self.p['cr_thick'], self.p['rib_thick']
-        is_center = self.p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+        c_thick = self.p['cr_thick']
         wing_type = self.p.get('wing_type', 'Right')
         total_ribs = len(self.p['y_positions'])
         align_mode = self.p.get('rib_extrude_align', '中心に合わせる')
@@ -307,62 +725,119 @@ class Wing3DBuilder:
             idx = cconf['idx']
             if idx >= total_ribs: continue
             y_local = self.p['y_positions'][idx]
-            
-            # 根リブ基準
-            y_s, y_e = self.engine.get_rib_extrude_range(y_local, idx, total_ribs, t_rib, align_mode, wing_type)
-            y_std_start = y_s
-            y_std_end = y_e
+            t_end_rib = self.engine.get_rib_thickness_at_index(self.p, idx, total_ribs, y_local)
+            pos = cconf.get('pos', 'inner')
 
-            if is_center and idx == 0:  # Left tip
-                y_3d = y_std_end if cconf['pos'] == 'inner' else (y_std_start - c_thick)
-            elif is_center and idx == total_ribs - 1:  # Right tip
-                y_3d = (y_std_start - c_thick) if cconf['pos'] == 'inner' else y_std_end
-            elif cconf['loc'] == 'root':
-                y_3d = y_std_end if cconf['pos'] == 'inner' else (y_std_start - c_thick)
-            elif cconf['loc'] == 'tip':
-                y_3d = (y_std_start - c_thick) if cconf['pos'] == 'inner' else y_std_end
-            else:
-                y_3d = y_std_end if cconf['pos'] == 'inner' else (y_std_start - c_thick)
+            y_3d, y_3d_end = self.engine.get_carbon_rib_extrude_range(
+                y_local, idx, total_ribs, t_end_rib, c_thick, align_mode, wing_type,
+                loc=cconf.get('loc', 'root'), pos=pos,
+            )
 
             te_cut_override = self.p['te_cut'] if cconf['te'] else 0.0
-            res, c_m, _, _, _ = self._generate_rib_at_y(y_local, idx, c_thick, is_carbon=True, te_cut_override=te_cut_override)
+            res, c_m, _, _, _ = self._generate_rib_at_y(
+                y_local, idx, c_thick, is_carbon=True, te_cut_override=te_cut_override,
+                extrude_range_override=(y_3d, y_3d_end),
+            )
             
             rel_outline = self._to_rel(res[0], c_m)
-            rel_holes = [self._to_rel(h, c_m) for h in [res[2], res[4], res[6], res[16], res[18]] + res[7] + res[8] + res[19] if len(h) > 0]
-            scene_rib_data.append((y_3d, c_thick, rel_outline, rel_holes, 'CarbonRibs'))
+            hole_f2 = getattr(res, 'hole_f2', None)
+            base_holes = [res[2], res[4], res[6], res[16], res[18]] + ([hole_f2] if hole_f2 is not None and len(hole_f2) > 0 else [])
+            rel_holes = [self._to_rel(h, c_m) for h in base_holes + res[7] + res[8] + res[19] if len(h) > 0]
+            cr_mat_key = 'CarbonRibs_Inner' if pos == 'inner' else 'CarbonRibs_Outer'
+            scene_rib_data.append((y_3d, c_thick, rel_outline, rel_holes, cr_mat_key))
+
+    def _get_rear_cutoff_segment(self, rear_spar_centers):
+        """
+        リアスパ打ち切りが有効な場合、斜めリアスパ（Diag_Connector）の
+        始点 p_cutoff と終点 p_conn（主桁接続点）を返す。無効なら (None, None)。
+        rear_spar_centers が空（例: 打ち切り開始 Y=0 で翼根から斜め開始）でも
+        core/engine.py と同じ式で p_cutoff を正確に算出する。
+        """
+        if not self.p.get('rear_spar_cutoff_act', False):
+            return None, None
+        try:
+            y_start_cutoff = float(self.p.get('rear_spar_cutoff_start', 500.0))
+        except (ValueError, TypeError):
+            y_start_cutoff = 500.0
+        try:
+            y_conn = float(self.p.get('rear_spar_main_conn', 800.0))
+        except (ValueError, TypeError):
+            y_conn = 800.0
+        if y_start_cutoff >= y_conn or self.p.get('rear_spar_dia', 0.0) <= 0:
+            return None, None
+
+        if len(rear_spar_centers) > 0:
+            p_cutoff = np.array(rear_spar_centers[-1], dtype=float)
+        else:
+            rear_dx_root = self.p.get('rear_spar_dx_root')
+            if rear_dx_root is None: rear_dx_root = self.p.get('rear_spar_dx', 0.0)
+            rear_dx_tip = self.p.get('rear_spar_dx_tip')
+            if rear_dx_tip is None: rear_dx_tip = self.p.get('rear_spar_dx', 0.0)
+            rear_dy_root = self.p.get('rear_spar_dy_root')
+            if rear_dy_root is None: rear_dy_root = self.p.get('rear_spar_dy', 0.0)
+            rear_dy_tip = self.p.get('rear_spar_dy_tip')
+            if rear_dy_tip is None: rear_dy_tip = self.p.get('rear_spar_dy', 0.0)
+            try:
+                rdx_r, rdx_t = float(rear_dx_root), float(rear_dx_tip)
+                rdy_r, rdy_t = float(rear_dy_root), float(rear_dy_tip)
+            except (ValueError, TypeError):
+                return None, None
+
+            y_positions = self.p.get('y_positions', [])
+            cutoff_y_locals = [y for y in y_positions if y <= y_start_cutoff]
+            y_start_actual = float(cutoff_y_locals[-1]) if cutoff_y_locals else float(y_start_cutoff)
+            _, _, _, last_blend, _, _ = self.engine.get_local_params(self.p, max(0.0, y_start_actual))
+            rdx_s = rdx_r * (1.0 - last_blend) + rdx_t * last_blend
+            rdy_s = rdy_r * (1.0 - last_blend) + rdy_t * last_blend
+            base_aoa_s = float(self.p.get('base_aoa', 0.0) or 0.0)
+            s_theta_s = np.radians(-base_aoa_s)
+            R_spar_s = np.array([[np.cos(s_theta_s), -np.sin(s_theta_s)], [np.sin(s_theta_s), np.cos(s_theta_s)]])
+            delta_s = np.array([rdx_s, rdy_s]).dot(R_spar_s.T)
+            p_cutoff = np.array([float(delta_s[0]), y_start_actual, float(delta_s[1])], dtype=float)
+
+        dh_conn, _ = self.engine.get_main_spar_dia_at_y(self.p, y_conn)
+        r_main_conn = dh_conn / 2.0
+        norm_xz = float(np.hypot(p_cutoff[0], p_cutoff[2]))
+        x_cn = (p_cutoff[0] / norm_xz * r_main_conn) if norm_xz > 1e-6 else r_main_conn
+        z_cn = (p_cutoff[2] / norm_xz * r_main_conn) if norm_xz > 1e-6 else 0.0
+        p_conn = np.array([x_cn, y_conn, z_cn], dtype=float)
+        return p_cutoff, p_conn
+
+    def _build_effective_rear_path(self, rear_spar_centers):
+        """直線リアスパ＋打ち切り斜めリアスパを繋いだ有効リアスパ中心線点列を返す。"""
+        path = [np.array(pt, dtype=float) for pt in rear_spar_centers]
+        p_cutoff, p_conn = self._get_rear_cutoff_segment(rear_spar_centers)
+        if p_cutoff is not None and p_conn is not None:
+            if not path or np.linalg.norm(path[-1] - p_cutoff) > 1e-4:
+                path.append(p_cutoff)
+            if np.linalg.norm(path[-1] - p_conn) > 1e-4:
+                path.append(p_conn)
+        return path
 
     def _generate_connector_meshes(self, meshes, main_spar_centers, rear_spar_centers):
-        if self.p['rear_spar_dia'] <= 0 or not self.p['connectors'] or len(rear_spar_centers) < 2: return
+        eff_rear = self._build_effective_rear_path(rear_spar_centers)
+        eff_conns = self.engine.get_effective_connectors(self.p)
+        if self.p['rear_spar_dia'] <= 0 or not eff_conns or len(eff_rear) < 2: return
         
         def get_rear_pt(y_val):
-            for i in range(len(rear_spar_centers)-1):
-                pA = np.array(rear_spar_centers[i])
-                pB = np.array(rear_spar_centers[i+1])
+            for i in range(len(eff_rear)-1):
+                pA = eff_rear[i]
+                pB = eff_rear[i+1]
                 if pA[1] <= y_val <= pB[1]:
                     t = (y_val - pA[1]) / (pB[1] - pA[1]) if pB[1] != pA[1] else 0
                     return pA + t * (pB - pA)
-            if y_val < rear_spar_centers[0][1]: return np.array(rear_spar_centers[0])
-            return np.array(rear_spar_centers[-1])
+            if y_val < eff_rear[0][1]: return eff_rear[0].copy()
+            return eff_rear[-1].copy()
 
         r_conn = self.p['rear_spar_dia'] / 2.0
 
         # Construct solid representation of main and rear spars for boolean difference
         main_radii = [self.engine.get_main_spar_dia_at_y(self.p, pt[1])[0] / 2.0 for pt in main_spar_centers]
         solid_main = Wing3DExporter.generate_swept_mesh(main_spar_centers, main_radii)
-        solid_rear = Wing3DExporter.generate_swept_mesh(rear_spar_centers, r_conn)
+        solid_rear = Wing3DExporter.generate_swept_mesh([pt.tolist() for pt in eff_rear], r_conn)
         sub_meshes = [m for m in [solid_main, solid_rear] if m is not None]
 
-        for i, (y_c, conn_type) in enumerate(self.p['connectors']):
-            if y_c is None or y_c == '': continue # パラメータが空の場合はスキップ
-            try:
-                y_c = float(y_c)
-            except (ValueError, TypeError):
-                continue
-            if self.p.get('rear_spar_cutoff_act', False):
-                y_conn_end = self.p.get('rear_spar_main_conn', 800.0)
-                if self.p.get('rear_spar_cutoff_start', 500.0) < y_conn_end and y_c > y_conn_end:
-                    continue
-            
+        for i, (y_c, conn_type, is_neg_side) in enumerate(eff_conns):
             if str(conn_type).startswith("V"):
                 offset = r_conn
                 # root-up (or legacy In-up / Out-down): inner (root side) connects to upper spar surface
@@ -373,8 +848,12 @@ class Wing3DBuilder:
                 else:
                     inner_goes_up = True
                 
-                y_inner = y_c - offset
-                y_outer = y_c + offset
+                if is_neg_side:
+                    y_inner = y_c + offset
+                    y_outer = y_c - offset
+                else:
+                    y_inner = y_c - offset
+                    y_outer = y_c + offset
                 
                 y_up = y_inner if inner_goes_up else y_outer
                 y_down = y_outer if inner_goes_up else y_inner
@@ -424,21 +903,30 @@ class Wing3DBuilder:
                 meshes[f"Connector_{i}_upper"] = conn_upper
 
     def _generate_diag_spar_meshes(self, meshes, main_spar_centers, rear_spar_centers):
-        if len(rear_spar_centers) < 2: return
-        p1_r, p2_r = np.array(rear_spar_centers[0]), np.array(rear_spar_centers[-1])
-        def get_rear_pt(y): return p1_r + ((y - p1_r[1]) / (p2_r[1] - p1_r[1]) if p2_r[1] != p1_r[1] else 0) * (p2_r - p1_r)
+        eff_rear = self._build_effective_rear_path(rear_spar_centers)
+        if len(eff_rear) < 2: return
+        def get_rear_pt(y_val):
+            for i in range(len(eff_rear)-1):
+                pA, pB = eff_rear[i], eff_rear[i+1]
+                if pA[1] <= y_val <= pB[1]:
+                    t = (y_val - pA[1]) / (pB[1] - pA[1]) if pB[1] != pA[1] else 0
+                    return pA + t * (pB - pA)
+            if y_val < eff_rear[0][1]: return eff_rear[0].copy()
+            return eff_rear[-1].copy()
 
         r_rear = self.p['rear_spar_dia'] / 2.0
         
         # Construct solid representation of main and rear spars for boolean difference
         main_radii = [self.engine.get_main_spar_dia_at_y(self.p, pt[1])[0] / 2.0 for pt in main_spar_centers]
         solid_main = Wing3DExporter.generate_swept_mesh(main_spar_centers, main_radii)
-        solid_rear = Wing3DExporter.generate_swept_mesh(rear_spar_centers, r_rear)
+        solid_rear = Wing3DExporter.generate_swept_mesh([pt.tolist() for pt in eff_rear], r_rear)
         sub_meshes = [m for m in [solid_main, solid_rear] if m is not None]
 
-        for i, active, Y_m, Y_r, R_diag in [(1, self.p['diag1_active'], self.p['diag1_y_main'], self.p['diag1_y_rear'], self.p['rear_spar_dia']/2.0),
-                                             (2, self.p['diag2_active'], self.p['diag2_y_main'], self.p['diag2_y_rear'], self.p['rear_spar_dia']/2.0)]:
-            if not active: continue
+        eff_diags = self.engine.get_effective_diag_spars(self.p)
+        R_diag = self.p['rear_spar_dia'] / 2.0
+        seen_diag_idx = set()
+        for i, Y_m, Y_r in eff_diags:
+            if R_diag <= 0: continue
             dh_m, _ = self.engine.get_main_spar_dia_at_y(self.p, Y_m)
             R_main_m = dh_m / 2.0
             p_m, p_r = np.array([0.0, Y_m, 0.0]), get_rear_pt(Y_r)
@@ -446,28 +934,36 @@ class Wing3DBuilder:
             dist_xz = np.linalg.norm(vec_xz)
             if dist_xz > 1e-5:
                 u_xz = vec_xz / dist_xz
-                # 始点と終点を、各スパーの半径分だけ内側にオフセット
-                p_start, p_end = p_m + u_xz * (R_main_m - R_diag), p_r - u_xz * (r_rear - R_diag)
-                if np.linalg.norm(p_end - p_start) > 1e-5:
-                    # Use diag1 or diag2 inner dia depending on the diag loop. We don't have the index easily here, so we use diag1 as default.
+                # 中心線始点は主桁表面 (p_m + u_xz * R_main_m)、終点はリアスパ側 (p_r - u_xz * (r_rear - R_diag))
+                p_start = p_m + u_xz * R_main_m
+                p_end = p_r - u_xz * (r_rear - R_diag)
+                vec_pipe = p_end - p_start
+                L_pipe = float(np.linalg.norm(vec_pipe))
+                if L_pipe > 1e-5:
+                    u_pipe = vec_pipe / L_pipe
+                    ext_main = min(R_main_m * 0.9, R_diag * 2.5)
+                    p_mesh_start = p_start - u_pipe * ext_main
                     inner = self.p.get('rear_spar_inner_dia', R_diag*2 - 2.0) / 2.0
-                    diag_mesh = Wing3DExporter.generate_pipe_mesh([p_start, p_end], R_diag, inner)
+                    diag_mesh = Wing3DExporter.generate_pipe_mesh([p_mesh_start, p_end], R_diag, inner)
                     if diag_mesh and sub_meshes:
                         diag_mesh = Wing3DExporter.blender_difference(diag_mesh, sub_meshes)
-                    meshes[f"Diag_Spar_{i}"] = diag_mesh
+                    mesh_key = f"Diag_Spar_{i}" if i not in seen_diag_idx else f"Diag_Spar_{i}_mirror"
+                    seen_diag_idx.add(i)
+                    meshes[mesh_key] = diag_mesh
 
     def _generate_xbrace_meshes(self, meshes, rear_spar_centers):
-        if not self.p['export_xbrace_wires'] or len(rear_spar_centers) < 2: return
+        eff_rear = self._build_effective_rear_path(rear_spar_centers)
+        if not self.p['export_xbrace_wires'] or len(eff_rear) < 2: return
 
         def get_rear_pt(y_val):
-            for i in range(len(rear_spar_centers)-1):
-                pA = np.array(rear_spar_centers[i])
-                pB = np.array(rear_spar_centers[i+1])
+            for i in range(len(eff_rear)-1):
+                pA = eff_rear[i]
+                pB = eff_rear[i+1]
                 if pA[1] <= y_val <= pB[1]:
                     t = (y_val - pA[1]) / (pB[1] - pA[1]) if pB[1] != pA[1] else 0
                     return pA + t * (pB - pA)
-            if y_val < rear_spar_centers[0][1]: return np.array(rear_spar_centers[0])
-            return np.array(rear_spar_centers[-1])
+            if y_val < eff_rear[0][1]: return eff_rear[0].copy()
+            return eff_rear[-1].copy()
 
         R_main = self.p['spar_hole_dia'] / 2.0
         r_conn = self.p['rear_spar_dia'] / 2.0
@@ -475,18 +971,9 @@ class Wing3DBuilder:
         wire_idx = 0
         main_wraps = set()
         conn_wraps = set()
-        wing_span_val = float(self.p.get('wing_span', 0.0) or 0.0)
-        for y_s, y_e, offset in self.p['xb_zones']:
-            if y_s is None or y_e is None: continue
-            try:
-                y_s = float(y_s)
-                y_e = float(y_e)
-            except (ValueError, TypeError):
-                continue
-            if self.p.get('rear_spar_cutoff_act', False):
-                y_conn_end = self.p.get('rear_spar_main_conn', 800.0)
-                if self.p.get('rear_spar_cutoff_start', 500.0) < y_conn_end and (y_s > y_conn_end or y_e > y_conn_end):
-                    continue
+        eff_conns = self.engine.get_effective_connectors(self.p)
+        eff_xb_zones = self.engine.get_effective_xb_zones(self.p)
+        for y_s, y_e, offset in eff_xb_zones:
             p_rear_s, p_rear_e = get_rear_pt(y_s), get_rear_pt(y_e)
             y_m_s, y_m_e = p_rear_s[1] - offset, p_rear_e[1] + offset
 
@@ -495,8 +982,8 @@ class Wing3DBuilder:
             vec_e = p_rear_e - np.array([0.0, y_m_e, 0.0])
             u_e = vec_e / np.linalg.norm(vec_e) if np.linalg.norm(vec_e) > 0 else np.array([1.0, 0.0, 0.0])
 
-            c_wrap_s = p_rear_s - u_s * (r_conn * 2.0)
-            c_wrap_e = p_rear_e - u_e * (r_conn * 2.0)
+            c_wrap_s = p_rear_s - u_s * (r_conn + wire_radius * 2.0)
+            c_wrap_e = p_rear_e - u_e * (r_conn + wire_radius * 2.0)
 
             for y_val in (y_m_s, y_m_e):
                 if y_val not in main_wraps:
@@ -509,8 +996,8 @@ class Wing3DBuilder:
             for y_c, c_wrap, u_vec in [(y_s, c_wrap_s, u_s), (y_e, c_wrap_e, u_e)]:
                 if y_c not in conn_wraps:
                     is_v_shape = False
-                    for cy, ctype in self.p['connectors']:
-                        if cy is not None and abs(cy - y_c) < 1e-3 and str(ctype).startswith("V"):
+                    for cy, ctype, _ in eff_conns:
+                        if abs(cy - y_c) < 1e-3 and str(ctype).startswith("V"):
                             is_v_shape = True
                             break
                     
@@ -527,9 +1014,10 @@ class Wing3DBuilder:
 
             R_main_s = self.engine.get_main_spar_dia_at_y(self.p, y_m_s)[0] / 2.0
             R_main_e = self.engine.get_main_spar_dia_at_y(self.p, y_m_e)[0] / 2.0
+            # 主桁--リアスパ中心線上の平面内にXブレースワイヤーを配置し、リブ穴中心を通過させる
             p_m1 = np.array([0.0, y_m_s, 0.0]) + u_s * (R_main_s + wire_radius)
-            p_c1 = c_wrap_e + np.array([0.0, 0.0, r_conn + wire_radius])
-            p_c2 = c_wrap_s + np.array([0.0, 0.0, -(r_conn + wire_radius)])
+            p_c1 = c_wrap_e
+            p_c2 = c_wrap_s
             p_m2 = np.array([0.0, y_m_e, 0.0]) + u_e * (R_main_e + wire_radius)
             
             meshes[f"XBraceWire_{wire_idx}"] = Wing3DExporter.generate_swept_mesh([p_m1, p_c1], wire_radius); wire_idx += 1
@@ -539,24 +1027,19 @@ class Wing3DBuilder:
         """
         リアスパ打ち切りコネクタを一本の直線パイプとして生成する。
 
-        rear_spar_centers の末端点（打ち切り開始点の3D座標）から、
-        主桁上の接続点（y_conn の位置 = (0, y_conn_global, 0)）への
+        打ち切り開始点の3D座標（rear_spar_centers の末端点、または翼根から斜め開始時は
+        打ち切り開始 Y 位置のリアスパ座標）から、主桁上の接続点 (0, y_conn, 0) への
         パイプを1本生成する。リブ位置で分割されないため完全に直線となる。
         """
-        if len(rear_spar_centers) == 0:
+        p_cutoff, p_conn = self._get_rear_cutoff_segment(rear_spar_centers)
+        if p_cutoff is None or p_conn is None:
             return
 
-        y_conn_global = self.p.get('rear_spar_main_conn', 800.0)
+        y_conn_global = float(p_conn[1])
         r_pipe = self.p['rear_spar_dia'] / 2.0
         dh_conn, _ = self.engine.get_main_spar_dia_at_y(self.p, y_conn_global)
         R_main = dh_conn / 2.0
         inner = self.p.get('rear_spar_inner_dia', self.p['rear_spar_dia'] - 2.0) / 2.0
-
-        # 打ち切り開始点の3D座標（rear_spar_centers の最後の点）
-        p_cutoff = np.array(rear_spar_centers[-1])
-
-        # 接続先: 主桁軸上の y_conn の位置
-        p_conn = np.array([0.0, y_conn_global, 0.0])
 
         # パイプの方向ベクトル（打ち切り点 → 主桁接続点）
         vec = p_conn - p_cutoff
@@ -566,19 +1049,23 @@ class Wing3DBuilder:
 
         u = vec / length
 
-        # 始点: 打ち切り点からパイプ半径分だけ主桁側にオフセット（リアスパ管内に埋まらないよう）
-        p_start = p_cutoff + u * r_pipe
+        # 始点: 直線リアスパ本体がある場合はリアスパ管内に埋まらないようオフセット、
+        # 翼根から斜め開始（直線リアスパなし）の場合は p_cutoff からそのまま開始
+        p_start = (p_cutoff + u * r_pipe) if len(rear_spar_centers) >= 2 else p_cutoff
 
-        # 終点: 主桁中心からパイプ半径分だけ手前にオフセット（主桁管内に埋まらないよう）
-        p_end = p_conn - u * R_main
-
-        if np.linalg.norm(p_end - p_start) < 1e-5:
+        # 終点 p_conn は主桁表面のため、メッシュ生成時のみ主桁内部へわずかに延長して Boolean 差分で密着トリム
+        if np.linalg.norm(p_conn - p_start) < 1e-5:
             return
+        ext_main = min(R_main * 0.9, r_pipe * 2.5)
+        p_mesh_end = p_conn + u * ext_main
 
-        diag_mesh = Wing3DExporter.generate_pipe_mesh([p_start.tolist(), p_end.tolist()], r_pipe, inner)
+        diag_mesh = Wing3DExporter.generate_pipe_mesh([p_start.tolist(), p_mesh_end.tolist()], r_pipe, inner)
 
         # Boolean差分: 主桁・リアスパとの交差部分を除去してきれいな接合にする
-        solid_main = Wing3DExporter.generate_swept_mesh([[0.0, 0.0, 0.0], [0.0, y_conn_global + R_main, 0.0]], [self.engine.get_main_spar_dia_at_y(self.p, 0.0)[0] / 2.0, R_main])
+        solid_main = Wing3DExporter.generate_swept_mesh(
+            [[0.0, 0.0, 0.0], [0.0, y_conn_global + max(R_main * 2.0, ext_main + r_pipe * 2.0), 0.0]],
+            [self.engine.get_main_spar_dia_at_y(self.p, 0.0)[0] / 2.0, R_main],
+        )
         solid_rear = Wing3DExporter.generate_swept_mesh(rear_spar_centers, r_pipe) if len(rear_spar_centers) >= 2 else None
         sub_meshes = [m for m in [solid_main, solid_rear] if m is not None]
 
@@ -611,14 +1098,9 @@ class Wing3DBuilder:
             t1 = js['t1']
             t2 = js['t2']
 
-            # 根リブ基準: 右翼・左翼の場合、主桁接合部は [-joint_len, 0] に延伸される
-            # スリーブの start/end は接合部先端からの位置 (0 ~ joint_len)
-            if not is_center and joint_len > 0:
-                y_s_actual = -joint_len + y_start
-                y_e_actual = -joint_len + y_end
-            else:
-                y_s_actual = y_start
-                y_e_actual = y_end
+            # 根リブ基準 (Y=0 が根リブ。接合部領域は負の値 [-joint_len, 0]、翼本体側は正の値)
+            y_s_actual = y_start
+            y_e_actual = y_end
 
             dh_s, dv_s = self.engine.get_main_spar_dia_at_y(self.p, y_s_actual)
             dh_e, dv_e = self.engine.get_main_spar_dia_at_y(self.p, y_e_actual)
@@ -674,7 +1156,7 @@ class Wing3DBuilder:
                     if foam_mesh: meshes[f"JointSleeve_Foam_{i}"] = foam_mesh
 
             # 中央翼の場合、正の側のスリーブを負の側（左翼側）にも対称配置
-            if is_center and (y_start > 0 or y_end > 0):
+            if is_center and y_start >= 0 and y_end > 0:
                 y_center_c = -(y_start + y_end) / 2.0
                 dh_cs_c, dv_cs_c = self.engine.get_main_spar_dia_at_y(self.p, -(y_start + t1 / 2.0))
                 dh_ce_c, dv_ce_c = self.engine.get_main_spar_dia_at_y(self.p, -(y_end - t1 / 2.0))
@@ -763,7 +1245,7 @@ class Wing3DExporter:
 
                     except Exception as e: last_err = str(e); print("Extrude Error:", e)
 
-                if mat_key in ['Ribs', 'CarbonRibs']:
+                if mat_key in ['Ribs', 'CarbonRibs', 'CarbonRibs_Inner', 'CarbonRibs_Outer']:
                     try:
                         from shapely.geometry import box
                         # カッターは後縁材のスロット加工用。穴（トラス穴・肉抜き穴）を含めると
@@ -827,12 +1309,15 @@ class Wing3DExporter:
             apply_color(ribs_mesh, c)
             scene_geoms['Ribs'] = ribs_mesh
 
-        carbon_m_list = [m for m, k in meshes if k == 'CarbonRibs']
-        if carbon_m_list:
-            cr_mesh = trimesh.util.concatenate(carbon_m_list)
-            c = part_colors.get('CarbonRibs', ([30, 30, 30, 255], 0.2, 0.1))
-            apply_color(cr_mesh, c)
-            scene_geoms['CarbonRibs'] = cr_mesh
+        carbon_m_list = []
+        for cr_key in ('CarbonRibs', 'CarbonRibs_Inner', 'CarbonRibs_Outer'):
+            cr_list = [m for m, k in meshes if k == cr_key]
+            if cr_list:
+                carbon_m_list.extend(cr_list)
+                cr_mesh = trimesh.util.concatenate(cr_list)
+                c = part_colors.get(cr_key, part_colors.get('CarbonRibs', ([30, 30, 30, 255], 0.2, 0.1)))
+                apply_color(cr_mesh, c)
+                scene_geoms[cr_key] = cr_mesh
 
         rc_m_list = [m for m, k in meshes if k == 'Rib_Cap']
         if rc_m_list:
@@ -848,7 +1333,14 @@ class Wing3DExporter:
             apply_color(balsa_mesh, c)
             scene_geoms['TE_Balsa'] = balsa_mesh
 
-        cutter_pairs = [(m, k) for m, k in meshes if k in ['Ribs_Cutter', 'CarbonRibs_Cutter']]
+        spar_balsa_m_list = [m for m, k in meshes if k == 'Spar_Balsa']
+        if spar_balsa_m_list:
+            sb_mesh = trimesh.util.concatenate(spar_balsa_m_list)
+            c = part_colors.get('Spar_Balsa', ([205, 170, 125, 255], 0.0, 0.8))
+            apply_color(sb_mesh, c)
+            scene_geoms['Spar_Balsa'] = sb_mesh
+
+        cutter_pairs = [(m, k) for m, k in meshes if k in ['Ribs_Cutter', 'CarbonRibs_Cutter', 'CarbonRibs_Inner_Cutter', 'CarbonRibs_Outer_Cutter']]
         if not cutter_pairs:
             cutter_pairs = [(m, 'Ribs_Cutter') for m in ribs_m_list] + [(m, 'CarbonRibs_Cutter') for m in carbon_m_list]
         for name, m in other_meshes.items():
@@ -1350,16 +1842,30 @@ class Wing3DExporter:
         
         try:
             base_mesh.export(base_path)
+            groups = []
+            group_bounds = []
+            pad = 1.0
             for idx, m in enumerate(valid_subtract):
                 p = os.path.join(temp_dir, f"sub_{id(base_mesh)}_{idx}.stl")
                 m.export(p)
                 sub_paths.append(p)
-                
+                bmin, bmax = m.bounds[0] - pad, m.bounds[1] + pad
+                placed = False
+                for gi, gb_list in enumerate(group_bounds):
+                    if not any(np.all(bmin <= ob_max) and np.all(ob_min <= bmax) for ob_min, ob_max in gb_list):
+                        groups[gi].append(p)
+                        gb_list.append((bmin, bmax))
+                        placed = True
+                        break
+                if not placed:
+                    groups.append([p])
+                    group_bounds.append([(bmin, bmax)])
+
             out_path = os.path.join(temp_dir, f"out_{id(base_mesh)}.stl")
             if os.path.exists(out_path):
                 os.remove(out_path)
-                
-            # Write Python script for Blender
+
+            # Write Python script for Blender (AABB 非重なりグループごとに順次 DIFFERENCE 適用)
             script_lines = [
                 "import bpy",
                 "import os",
@@ -1367,15 +1873,8 @@ class Wing3DExporter:
                 "bpy.ops.object.delete(use_global=True)",
                 f"if hasattr(bpy.ops.wm, 'stl_import'): bpy.ops.wm.stl_import(filepath={repr(base_path)})",
                 f"else: bpy.ops.import_mesh.stl(filepath={repr(base_path)})",
-            ]
-            for p in sub_paths:
-                script_lines.append(f"if hasattr(bpy.ops.wm, 'stl_import'): bpy.ops.wm.stl_import(filepath={repr(p)})")
-                script_lines.append(f"else: bpy.ops.import_mesh.stl(filepath={repr(p)})")
-                
-            script_lines.extend([
                 "bpy.ops.object.make_single_user(type='ALL', object=True, obdata=True)",
                 "base_obj = bpy.data.objects[0]",
-                "sub_objs = list(bpy.data.objects)[1:]",
                 "bpy.ops.object.select_all(action='DESELECT')",
                 "base_obj.select_set(True)",
                 "bpy.context.view_layer.objects.active = base_obj",
@@ -1384,39 +1883,49 @@ class Wing3DExporter:
                 "bpy.ops.mesh.remove_doubles()",
                 "bpy.ops.mesh.normals_make_consistent(inside=False)",
                 "bpy.ops.object.mode_set(mode='OBJECT')",
-                "if len(sub_objs) > 1:",
-                "    bpy.ops.object.select_all(action='DESELECT')",
-                "    for other in sub_objs:",
-                "        other.select_set(True)",
-                "    bpy.context.view_layer.objects.active = sub_objs[0]",
-                "    bpy.ops.object.join()",
-                "    joined_sub = bpy.context.view_layer.objects.active",
-                "    bpy.ops.object.mode_set(mode='EDIT')",
-                "    bpy.ops.mesh.select_all(action='SELECT')",
-                "    bpy.ops.mesh.remove_doubles()",
-                "    bpy.ops.mesh.normals_make_consistent(inside=False)",
-                "    bpy.ops.object.mode_set(mode='OBJECT')",
-                "elif len(sub_objs) == 1:",
-                "    joined_sub = sub_objs[0]",
-                "else:",
-                "    joined_sub = None",
-                "if joined_sub is not None:",
-                "    bpy.ops.object.select_all(action='DESELECT')",
-                "    base_obj.select_set(True)",
-                "    bpy.context.view_layer.objects.active = base_obj",
-                "    mod = base_obj.modifiers.new(name='Boolean', type='BOOLEAN')",
-                "    mod.object = joined_sub",
-                "    mod.operation = 'DIFFERENCE'",
-                f"    mod.solver = '{solver}'",
-                "    try:",
-                "        bpy.ops.object.modifier_apply(modifier=mod.name)",
-                "    except Exception:",
-                "        try: mod.solver = 'FAST'",
-                "        except Exception: mod.solver = 'FLOAT'",
-                "        bpy.ops.object.modifier_apply(modifier=mod.name)",
-                "    bpy.ops.object.select_all(action='DESELECT')",
-                "    joined_sub.select_set(True)",
-                "    bpy.ops.object.delete()",
+            ]
+            for g_paths in groups:
+                for p in g_paths:
+                    script_lines.append(f"if hasattr(bpy.ops.wm, 'stl_import'): bpy.ops.wm.stl_import(filepath={repr(p)})")
+                    script_lines.append(f"else: bpy.ops.import_mesh.stl(filepath={repr(p)})")
+                script_lines.extend([
+                    "bpy.ops.object.make_single_user(type='ALL', object=True, obdata=True)",
+                    "sub_objs = [o for o in bpy.data.objects if o != base_obj]",
+                    "if len(sub_objs) > 1:",
+                    "    bpy.ops.object.select_all(action='DESELECT')",
+                    "    for other in sub_objs:",
+                    "        other.select_set(True)",
+                    "    bpy.context.view_layer.objects.active = sub_objs[0]",
+                    "    bpy.ops.object.join()",
+                    "    joined_sub = bpy.context.view_layer.objects.active",
+                    "    bpy.ops.object.mode_set(mode='EDIT')",
+                    "    bpy.ops.mesh.select_all(action='SELECT')",
+                    "    bpy.ops.mesh.remove_doubles()",
+                    "    bpy.ops.mesh.normals_make_consistent(inside=False)",
+                    "    bpy.ops.object.mode_set(mode='OBJECT')",
+                    "elif len(sub_objs) == 1:",
+                    "    joined_sub = sub_objs[0]",
+                    "else:",
+                    "    joined_sub = None",
+                    "if joined_sub is not None:",
+                    "    bpy.ops.object.select_all(action='DESELECT')",
+                    "    base_obj.select_set(True)",
+                    "    bpy.context.view_layer.objects.active = base_obj",
+                    "    mod = base_obj.modifiers.new(name='Boolean', type='BOOLEAN')",
+                    "    mod.object = joined_sub",
+                    "    mod.operation = 'DIFFERENCE'",
+                    f"    mod.solver = '{solver}'",
+                    "    try:",
+                    "        bpy.ops.object.modifier_apply(modifier=mod.name)",
+                    "    except Exception:",
+                    "        try: mod.solver = 'FAST'",
+                    "        except Exception: mod.solver = 'FLOAT'",
+                    "        bpy.ops.object.modifier_apply(modifier=mod.name)",
+                    "    bpy.ops.object.select_all(action='DESELECT')",
+                    "    joined_sub.select_set(True)",
+                    "    bpy.ops.object.delete()",
+                ])
+            script_lines.extend([
                 "bpy.ops.object.select_all(action='DESELECT')",
                 "base_obj.select_set(True)",
                 "bpy.context.view_layer.objects.active = base_obj",

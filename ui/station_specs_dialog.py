@@ -41,48 +41,11 @@ from ui.theme import (
 )
 
 
-def calculate_y_positions_from_params(span: float, interval: float, is_center: bool = False) -> List[float]:
+def calculate_y_positions_from_params(span: float, interval: float, is_center: bool = False, center_rib_mode: str = '通常') -> List[float]:
     """リブのY座標リストを計算"""
-    if span <= 0 or interval <= 0:
-        return []
-
-    if is_center:
-        half_span = span / 2.0
-        rem = half_span % interval
-        if rem < 1e-3 or abs(interval - rem) < 1e-3:
-            y_half = list(np.arange(0, half_span + 1e-3, interval))
-        else:
-            y_half = [0.0]
-            curr = 0.0
-            while curr + interval < half_span - 1e-3:
-                curr += interval
-                y_half.append(round(curr, 4))
-            if abs(y_half[-1] - half_span) > 1e-3:
-                if (half_span - y_half[-1]) < 1.0 and len(y_half) > 1:
-                    y_half[-1] = half_span
-                else:
-                    y_half.append(half_span)
-
-        y_left = [-float(y) for y in reversed(y_half) if y > 0]
-        y_right = [float(y) for y in y_half if y > 0]
-        return y_left + [0.0] + y_right
-    else:
-        rem = span % interval
-        if rem < 1e-3 or abs(interval - rem) < 1e-3:
-            y_pos = list(np.arange(0, span + 1e-3, interval))
-        else:
-            edge = (rem + interval) / 2.0
-            y_pos = [0.0]
-            if span > edge:
-                y_pos.append(edge)
-                curr = edge
-                while curr + interval < span - edge + 1e-3:
-                    curr += interval
-                    y_pos.append(curr)
-            if abs(y_pos[-1] - span) > 1e-3:
-                y_pos.append(span)
-
-        return [float(round(y, 4)) for y in y_pos]
+    from core.engine import RibGeneratorEngine
+    wing_type = 'Center' if is_center else 'Right'
+    return RibGeneratorEngine.compute_rib_y_positions(span, interval, wing_type, center_rib_mode)
 
 
 def extract_station_specs(params: Dict[str, Any], include_carbon: bool = False) -> Dict[str, Any]:
@@ -121,6 +84,7 @@ def extract_station_specs(params: Dict[str, Any], include_carbon: bool = False) 
     joint = safe_f(params.get('joint_length', 0.0))
     interval = safe_f(params.get('rib_interval', 0.0))
     wing_type = str(params.get('wing_type', 'Right')).strip()
+    center_rib_mode = str(params.get('center_rib_mode', '通常') or '通常').strip()
     is_center = wing_type in ('Center', '中央', 'center', 'Center (中央)')
 
     stations = []
@@ -129,7 +93,7 @@ def extract_station_specs(params: Dict[str, Any], include_carbon: bool = False) 
     if 'y_positions' in params and params['y_positions']:
         y_positions = [float(y) for y in params['y_positions']]
     else:
-        y_positions = calculate_y_positions_from_params(span, interval, is_center)
+        y_positions = calculate_y_positions_from_params(span, interval, is_center, center_rib_mode)
 
     for i, y in enumerate(y_positions):
         if is_center:
@@ -206,12 +170,14 @@ def extract_station_specs(params: Dict[str, Any], include_carbon: bool = False) 
         cr_tip_out = bool(params.get('cr_tip_out_act', False))
 
         if is_center:
-            center_idx = int(np.argmin([abs(y) for y in y_positions]))
-            y_center = y_positions[center_idx]
-            if cr_root_in:
-                stations.append({'part': "カーボンリブ", 'category': "carbon_rib", 'y_pos': y_center, 'detail': "Center Inner"})
-            if cr_root_out:
-                stations.append({'part': "カーボンリブ", 'category': "carbon_rib", 'y_pos': y_center, 'detail': "Center Outer"})
+            has_center_rib = any(abs(y) < 1e-4 for y in y_positions)
+            if has_center_rib:
+                center_idx = int(np.argmin([abs(y) for y in y_positions]))
+                y_center = y_positions[center_idx]
+                if cr_root_in:
+                    stations.append({'part': "カーボンリブ", 'category': "carbon_rib", 'y_pos': y_center, 'detail': "Center Inner"})
+                if cr_root_out:
+                    stations.append({'part': "カーボンリブ", 'category': "carbon_rib", 'y_pos': y_center, 'detail': "Center Outer"})
             if cr_tip_in:
                 stations.append({'part': "カーボンリブ", 'category': "carbon_rib", 'y_pos': y_positions[0], 'detail': "Left Tip Inner"})
                 stations.append({'part': "カーボンリブ", 'category': "carbon_rib", 'y_pos': y_positions[-1], 'detail': "Right Tip Inner"})

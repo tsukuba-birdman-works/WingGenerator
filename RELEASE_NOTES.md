@@ -1,5 +1,45 @@
 # WingGenerator リリースノート (Release Notes)
 
+## Ver.1.3.4 (2026-12-03)
+
+### 新機能 (New Features)
+- **全翼統合生成・上反角アセンブリモード (`Full Wing Assembly Mode`: `core/full_wing_engine.py`, `ui/pyside_full_wing_mode.py`, `ui/pyside_launcher.py`)**:
+  - 統合ランチャーおよび `PySideFullWingWindow` から起動でき、中央翼（任意）＋第1〜N翼の各単翼設定 JSON を連結して左右対称の全翼を統合構築（サンプル構成: [preset/full_wing_config.json](preset/full_wing_config.json)）。
+  - **3種の上反角モード**: `1. 無効 (0° フラット)` / `2. 不連続 (折れ角)` / `3. 連続 (滑らか曲線)` を切り替え可能。`連続` モードでは接合部接線が設定上反角に一致するよう桁・プランク・ストリンガー・フィルム等の全翼部品を滑らかに曲げて生成。
+  - **2D 正面図 (Y-Z)・2D 平面図 (Y-X)・3D 全翼プレビュー**: 全翼の接合部座標サマリー（投影全幅・最大翼端高さ Z）の表示に加え、全翼平面形の `DXF / PNG / SVG` 書き出しおよび全翼 3D モデルの `GLB / 3MF / STL / OBJ` 書き出しに対応（バックグラウンドスレッド生成＋キャッシュ対応）。
+- **全翼重量計算機能 & 翼別主桁重量 (`PySideFullWingWeightWindow`, `calculate_full_wing_weights`, `main_spar_weight_g`)**:
+  - 全翼モードから「重量計算...」ボタンで全翼一括の重量集計ウィンドウ（`ui/pyside_weight_window.py`）を起動可能。物性値パラメータ・設定ファイル（`preset/weight.json` 等）は Batch Mode と完全共通で、翼別重量サマリー・カテゴリ別集計・全パーツ詳細・CSV 出力に対応。
+  - 桁タブの主桁設定に **主桁重量 (g) (`main_spar_weight_g`)** を追加。各翼設定 JSON に記述でき、Batch Mode の重量計算・Full Wing Mode の全翼重量計算の双方に自動反映されます。
+- **CNC フライス用 G コードの積極的円弧補間 (`G2`/`G3`)・直線統合・原点非経由化 (`core/cam_engine.py`)**:
+  - スピンドル CNC G コード生成器全 5 種（リブ `generate_gcode`、分割ジグ `generate_split_jig_gcode`、一体ジグ `generate_jig_gcode`、後縁バルサ `generate_te_balsa_gcode`、桁穴バルサ `generate_spar_balsa_gcode`）に XY 円弧補間・直線統合を実装。
+  - ヘッダーに `G17`（XY 平面選択）を明記し、丸穴ボーリング・コーナー R・リブ外形の滑らかな曲線に `G2` / `G3`（相対 `I`/`J` オフセット、Kåsa 円当てはめ＋始終点垂直二等分線最適化、1ブロック最大 180°、丸め後半径誤差 `<= 0.002 mm` 検証付き）を積極適用。
+  - 連続する直線を無駄に細分化しないよう不動点収束の同一直線 `G1` マージ（`line_tol = 0.005 mm`）を実施。リブ外形のタブ昇降斜面（`±45°` ランプ）は一定 Z 区間のみ円弧化し、Z 変化区間は精度を維持した 3D `G1 X Y Z` として出力。
+  - **原点起点／原点復帰動作の除去**: 開始時の原点経由および分割ジグ終了時の `G0 X0.000 Y0.000` 原点復帰を廃止し、マシンの現在位置から `G0 Z{safe_z}` → `M3 S...` → 最初の切削パス直上（`G0 X.. Y..`）へ移動して開始、最後のパス終了点直上で `G0 Z{safe_z}` → `M5` → `M30` により終了するように統一。
+- **位置合わせスパ 1 / 2 (`front_spar` / `front_spar2`) の統一対応**:
+  - 従来の「フロントスパ」を「位置合わせスパ 1」へ改称し、「位置合わせスパ 2」を追加。リブ外配置時の CNC ブリッジタブ、分割ジグの支持部自動生成、DXF/3D 出力、重量計算まで位置合わせスパ 1 と同一の挙動へ完全統一。
+- **ジグ設計・CNC 機能の拡充**:
+  - **桁別支持深さ (%) 設定**: 主桁（`jig_main_spar_depth_pct`, 初期値 60%）・リアスパ（`jig_rear_spar_depth_pct`, 100%）・位置合わせスパ（`jig_align_spar_depth_pct`, 100%）ごとにジグクレードル深さを指定可能に。
+  - **ジグ凹直角コーナーのドッグボーン自動挿入 (`_add_concave_right_angle_dogbones`)**: スロットや切り欠き等の直角・鋭角凹コーナーに工具半径分の往復オーバーカットを自動挿入し、嵌合時の干渉を解消。
+  - **ジグ刻印 ON/OFF (`jig_cam_marking_act`) & 共通寸法ロック保護 (`_JigDefaultGuardFilter`)**: CNC での文字彫刻オンオフ切替に加え、標準冶具のベースプレート・ジグ足共通寸法に対する誤編集防止ロック＆ `default_params.json` 専用保存/再読込を追加。
+- **構造部材・CAD/CAM 出力の拡充**:
+  - **桁穴バルサ (`main_spar_balsa_act` / `rear_spar_balsa_act` / `spar_balsa_thick`)**: 主桁・リアスパ周りのバルサ補強リングの設計、プレビュー、DXF 出力（`dxf_layer_spar_balsa`）、3D 出力・重量計上（`export_spar_balsa` / `mat_spar_balsa`）、CNC G コード出力（`generate_spar_balsa_gcode`）に対応。
+  - **シートプランク (`export_plank_sheet` / `mat_plank_sheet`)**: プランク段付き設定の「シート」属性に対応するシートプランク材（既定 `Ethylene Sheet (White)`）を独立出力・重量計上可能に。
+  - **外部 DXF パーツタブ (`_build_custom_dxf_parts_tab`)**: マウント板等の任意 DXF 断面をリブと平行位置に配置し、2D プレビュー・3D 出力・重量計算へ組み込み可能に。
+  - **中央翼センターリブ設定 (`center_rib_mode`: `通常` / `なし`)**: 中央翼の中心 Y=0 リブの有無を切り替え、最中央区間のフォーム切り出し・プランク・構造を適正化。
+  - **桁座標基準切替 & 出力形式拡充**: 翼弦基準／機体グリッド基準の座標切替、Batch Mode 3D 出力への CAD ソリッド形式（**STEP `.step`/`.stp`**、IGES、BREP、3MF、STL、PLY）追加、2D 平面形・図面エクスポート（`DXF / SVG / PNG`）、およびソフトウェア Z バッファによる高速 3D レンダリング（`ui/rib_cad_3d_widget.py`）を実装。
+- **FEA 強度解析の高度化 (`core/fea_engine.py`, `ui/pyside_fea_window.py`, `ui/fea_cad_widget.py`)**:
+  - 2次要素（`CPS6` / `S6`）への自動アップグレードによる応力・変形精度向上。
+  - **線形座屈解析 (`*BUCKLE`)**: 面内座屈および 3D シェル座屈モードに対応し、固有値（座屈荷重倍率）・モード選択切替・2.5D 変形可視化を追加。
+  - **弾性スパー接着層モデル (`Compliant Spar Adhesive Layer`)**: 主桁・後桁周縁に弧長比例の `SPRING1` 接着層ばね要素を導入し、境界特異応力を回避しつつ接着せん断応力を安定評価。
+
+### 改善・不具合修正 (Improvements & Bug Fixes)
+- **ジグ刻印テキストの実エンドミル径プレビュー描画 (`ui/rib_cad_2d_widget.py`, `ui/pyside_batch_mode.py`)**: Standard / Tabs & Supports / CNC Toolpath（`Marking Swath`＋中心線）および SVG エクスポートで、ジグ刻印文字の線幅を固定太さ上限（3.5px）ではなく実際の `cam_tool_dia`（mm）× ズーム倍率・丸先端（`RoundCap` / `RoundJoin`）で正確に描画するよう修正。
+- **ジグ CNC 設定 UI 整理 & CNC プレビュー原点移動線除去**: 「ジグ」タブと「CNC」タブに重複していたジグ切削設定を CNC タブへ一本化し、エクスポート対象チェックリストと重複していた「加工対象パーツ」欄を削除。CNC ツールパスプレビューでも原点 `(0, 0)` から開始パスへ引かれていた不要な G0 点線を除去。
+- **斜めコネクタ・コネクタ・Xブレースの幾何および中央翼ミラーリング統一**: 斜めコネクタ・リアスパ途中打ち切りの主桁接続基準を「主桁外周表面」へ統一し、中央翼で片側配置したコネクタ・斜めコネクタ・Xブレースが 2D 平面形・3D モデル・リブ・ジグすべてで一貫してミラー反映されるよう修正（全翼平面形第5翼端のプランク線不自然折れ曲がりも解消）。
+- **FEA 空力荷重計算・OS互換改善**: FEA 空力圧力の翼型外向き法線方向投影を補正し、ストリンガー段差等での二重計上を解消。また Linux Wayland (Qt6) 起動時の不要な `qt.qpa.wayland.textinput.warning` ログを抑制（`main.py`）。
+
+---
+
 ## Ver.1.2.3 (2026-11-30)
 
 ### 新機能 (New Features)

@@ -1,0 +1,47 @@
+{
+  "dihedral_mode": "continuous",
+  "center": {
+    "kind": "center",
+    "name": "中央翼 (Center, 任意)",
+    "filepath": "27_0.json",
+    "mode": "center",
+    "dihedral_deg": 0.0
+  },
+  "wings": [
+    {
+      "kind": "wing",
+      "name": "第1翼 (Wing 1)",
+      "filepath": "27_1.json",
+      "mode": "both",
+      "dihedral_deg": 1.87
+    },
+    {
+      "kind": "wing",
+      "name": "第2翼 (Wing 2)",
+      "filepath": "27_2.json",
+      "mode": "both",
+      "dihedral_deg": 5.73
+    },
+    {
+      "kind": "wing",
+      "name": "第3翼 (Wing 3)",
+      "filepath": "27_3.json",
+      "mode": "both",
+      "dihedral_deg": 9.54
+    },
+    {
+      "kind": "wing",
+      "name": "第4翼 (Wing 4)",
+      "filepath": "27_4.json",
+      "mode": "both",
+      "dihedral_deg": 11.84
+    },
+    {
+      "kind": "wing",
+      "name": "第5翼 (Wing 5)",
+      "filepath": "27_5.json",
+      "mode": "both",
+      "dihedral_deg": 12.35
+    }
+  ]
+}

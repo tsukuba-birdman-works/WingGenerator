@@ -357,10 +357,79 @@ class RibFEAEngine:
 
         return matched
 
-    def generate_fea_model(self, polygon: Polygon, spar_centers: list, chord: float, material_props: dict, thickness: float, mesh_size=2.0, stringer_pts_list=None, stringer_params=None, plank_poly=None, plank_params=None, spar_hole_polygons=None, chord_ref_pts=None, rib_cap_pts_list=None, rib_cap_params=None):
+    @staticmethod
+    def _upgrade_mesh_to_order2(node_tags, node_coords, tri_nodes, fixed_nodes, outer_nodes):
+        """1次三角形メッシュ各辺の中点を生成して 2次要素 (S6 / CPS6 / B32 / T3D3) 用節点・要素を構築する。"""
+        coord_map = {int(t): np.asarray(c, dtype=float) for t, c in zip(node_tags, node_coords)}
+        max_nid = int(np.max(node_tags)) if len(node_tags) > 0 else 0
+        edge_mid = {}
+        new_nodes = []
+        tri_nodes_o2 = []
+
+        for tri in tri_nodes:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            # CalculiX は (n0, n2, n1) の反時計回り順で書き出すため辺もその順に対応させる
+            n1, n2, n3 = a, c, b
+            mids = []
+            for u, v in ((n1, n2), (n2, n3), (n3, n1)):
+                k = (min(u, v), max(u, v))
+                mid_id = edge_mid.get(k)
+                if mid_id is None:
+                    max_nid += 1
+                    mid_xy = 0.5 * (coord_map[u] + coord_map[v])
+                    mid_id = max_nid
+                    edge_mid[k] = mid_id
+                    coord_map[mid_id] = mid_xy
+                    new_nodes.append((mid_id, mid_xy))
+                mids.append(mid_id)
+            tri_nodes_o2.append((n1, n2, n3, mids[0], mids[1], mids[2]))
+
+        fixed_set = set(int(n) for n in fixed_nodes)
+        outer_set = set(int(n) for n in outer_nodes)
+        for (u, v), mid_id in edge_mid.items():
+            if u in fixed_set and v in fixed_set:
+                fixed_set.add(mid_id)
+            if u in outer_set and v in outer_set:
+                outer_set.add(mid_id)
+
+        if new_nodes:
+            extra_tags = np.array([nid for nid, _ in new_nodes], dtype=node_tags.dtype)
+            extra_coords = np.array([c for _, c in new_nodes], dtype=float)
+            all_tags = np.concatenate([node_tags, extra_tags])
+            all_coords = np.vstack([node_coords, extra_coords])
+        else:
+            all_tags = node_tags
+            all_coords = node_coords
+
+        return all_tags, all_coords, tri_nodes_o2, edge_mid, sorted(fixed_set), outer_set
+
+    def generate_fea_model(
+        self,
+        polygon: Polygon,
+        spar_centers: list,
+        chord: float,
+        material_props: dict,
+        thickness: float,
+        mesh_size=2.0,
+        stringer_pts_list=None,
+        stringer_params=None,
+        plank_poly=None,
+        plank_params=None,
+        spar_hole_polygons=None,
+        chord_ref_pts=None,
+        rib_cap_pts_list=None,
+        rib_cap_params=None,
+        adhesive_params=None,
+        analysis_type: str = 'static',
+        buckle_modes: int = 5,
+        buckle_mode_dim: str = '3d',
+        element_order: int = 1,
+        stringer_brace_z: bool = True,
+    ):
         self._shapely_to_gmsh(polygon, mesh_size, plank_poly)
         self.mesh_data['ribCapTags'] = []
         self.mesh_data['ribCapNodePairs'] = []
+        self.mesh_data['sparAdhesiveSprings'] = {}
 
         inp_path = os.path.join(self.work_dir, "rib_fea.inp")
         
@@ -406,57 +475,100 @@ class RibFEAEngine:
                             fixed_nodes.append(tag)
                         
         fixed_nodes = list(set(fixed_nodes))
-                    
+
+        is_buckle = (str(analysis_type or 'static').lower() == 'buckle')
+        is_shell = bool(is_buckle and str(buckle_mode_dim or '3d').lower() == '3d')
+        use_order2 = bool(int(element_order or 1) == 2)
+
+        write_node_tags = self.mesh_data['nodeTags']
+        write_node_coords = self.mesh_data['nodeCoords']
+        tri_nodes_arr = self.mesh_data['triNodes']
+        edge_mid_map = {}
+
+        if use_order2 and len(tri_nodes_arr) > 0:
+            (
+                write_node_tags,
+                write_node_coords,
+                tri_nodes_write,
+                edge_mid_map,
+                fixed_nodes_inp,
+                _,
+            ) = self._upgrade_mesh_to_order2(
+                write_node_tags,
+                write_node_coords,
+                tri_nodes_arr,
+                fixed_nodes,
+                self.mesh_data['outerNodes'],
+            )
+            used_node_tags = set(int(nid) for tri in tri_nodes_write for nid in tri)
+        else:
+            tri_nodes_write = [(int(n[0]), int(n[2]), int(n[1])) for n in tri_nodes_arr]
+            fixed_nodes_inp = sorted(int(n) for n in fixed_nodes)
+            used_node_tags = set(int(nid) for nid in tri_nodes_arr.flatten()) if len(tri_nodes_arr) > 0 else set()
+
+        elem_type_2d = ("S6" if use_order2 else "S3") if is_shell else ("CPS6" if use_order2 else "CPS3")
+        section_kw_2d = "*SHELL SECTION" if is_shell else "*SOLID SECTION"
+
+        self.mesh_data['analysisType'] = 'buckle' if is_buckle else 'static'
+        self.mesh_data['isShell'] = is_shell
+        self.mesh_data['elementOrder'] = 2 if use_order2 else 1
+
         with open(inp_path, "w") as f:
             f.write("*HEADING\nRib FEA\n")
             f.write("*NODE, NSET=NALL\n")
-            
-            # Filter to only used nodes to avoid singular matrix
-            used_node_tags = set(self.mesh_data['triNodes'].flatten())
-            
-            for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
-                if tag in used_node_tags:
-                    f.write(f"{tag}, {c[0]:.6f}, {c[1]:.6f}, {c[2]:.6f}\n")
-                
-            f.write("*ELEMENT, TYPE=CPS3, ELSET=EALL\n")
-            for tag, nodes in zip(self.mesh_data['triTags'], self.mesh_data['triNodes']):
-                f.write(f"{tag}, {nodes[0]}, {nodes[2]}, {nodes[1]}\n")
-                
-            if fixed_nodes:
-                f.write("*NSET, NSET=FIXED\n")
-                for i in range(0, len(fixed_nodes), 16):
-                    f.write(", ".join(map(str, fixed_nodes[i:i+16])) + "\n")
 
-            f.write(f"*MATERIAL, NAME=MAT_RIB\n")
-            f.write(f"*ELASTIC\n")
+            for tag, c in zip(write_node_tags, write_node_coords):
+                if int(tag) in used_node_tags:
+                    f.write(f"{int(tag)}, {c[0]:.6f}, {c[1]:.6f}, {c[2]:.6f}\n")
+
+            f.write(f"*ELEMENT, TYPE={elem_type_2d}, ELSET=EALL\n")
+            for tag, nodes in zip(self.mesh_data['triTags'], tri_nodes_write):
+                f.write(f"{int(tag)}, " + ", ".join(str(int(n)) for n in nodes) + "\n")
+
+            if fixed_nodes_inp:
+                f.write("*NSET, NSET=FIXED\n")
+                for i in range(0, len(fixed_nodes_inp), 16):
+                    f.write(", ".join(map(str, fixed_nodes_inp[i:i+16])) + "\n")
+
+            f.write("*MATERIAL, NAME=MAT_RIB\n")
+            f.write("*ELASTIC\n")
             f.write(f"{E}, {nu}\n")
-            
+
             if len(self.mesh_data['triTagsPlank']) > 0:
                 E_plank = plank_params.get('E', 15.0) if plank_params else 15.0
-                f.write(f"*MATERIAL, NAME=MAT_PLANK\n")
-                f.write(f"*ELASTIC\n")
-                f.write(f"{E_plank}, {nu}\n")
-            
+                if is_shell and plank_params and plank_params.get('enabled', False):
+                    # シェル曲げ剛性が過大(width^3)になるのを防ぎつつ面内膜剛性 (E * width) を厳密保存
+                    plank_w = float(plank_params.get('width', thickness) or thickness)
+                    E_plank_eff = float(E_plank) * (plank_w / max(float(thickness), 1e-6))
+                    plank_sec_thick = float(thickness)
+                else:
+                    E_plank_eff = float(E_plank)
+                    plank_sec_thick = (
+                        float(plank_params.get('width', 100.0))
+                        if (plank_params and plank_params.get('enabled', False))
+                        else float(thickness)
+                    )
+                f.write("*MATERIAL, NAME=MAT_PLANK\n")
+                f.write("*ELASTIC\n")
+                f.write(f"{E_plank_eff:.6f}, {nu}\n")
+
             if len(self.mesh_data['triTagsRib']) > 0:
-                f.write(f"*ELSET, ELSET=EALL_RIB\n")
+                f.write("*ELSET, ELSET=EALL_RIB\n")
                 for i in range(0, len(self.mesh_data['triTagsRib']), 16):
                     f.write(", ".join(map(str, self.mesh_data['triTagsRib'][i:i+16])) + "\n")
-            
+
             if len(self.mesh_data['triTagsPlank']) > 0:
-                f.write(f"*ELSET, ELSET=EALL_PLANK\n")
+                f.write("*ELSET, ELSET=EALL_PLANK\n")
                 for i in range(0, len(self.mesh_data['triTagsPlank']), 16):
                     f.write(", ".join(map(str, self.mesh_data['triTagsPlank'][i:i+16])) + "\n")
 
             if len(self.mesh_data['triTagsRib']) > 0:
-                f.write("*SOLID SECTION, ELSET=EALL_RIB, MATERIAL=MAT_RIB\n")
+                f.write(f"{section_kw_2d}, ELSET=EALL_RIB, MATERIAL=MAT_RIB\n")
                 f.write(f"{thickness}\n")
-            
+
             if len(self.mesh_data['triTagsPlank']) > 0:
-                f.write("*SOLID SECTION, ELSET=EALL_PLANK, MATERIAL=MAT_PLANK\n")
-                if plank_params and plank_params.get('enabled', False):
-                    f.write(f"{plank_params.get('width', 100.0)}\n")
-                else:
-                    f.write(f"{thickness}\n")
+                f.write(f"{section_kw_2d}, ELSET=EALL_PLANK, MATERIAL=MAT_PLANK\n")
+                f.write(f"{plank_sec_thick}\n")
             
             # Model-level definitions (Elements, Springs, Materials, etc.) must go before *STEP
             max_elem_tag = 0
@@ -490,11 +602,20 @@ class RibFEAEngine:
 
                                     spr_x_elems = []
                                     spr_y_elems = []
+                                    spr_z_elems = []
+                                    kz_node = 0.0
+                                    if is_shell and stringer_brace_z and A > 0.0:
+                                        kz_total = float(E_str) * float(A) * (1.0 / a + 1.0 / b)
+                                        kz_node = kz_total / len(str_nodes)
+
                                     for n_tag in str_nodes:
                                         max_elem_tag += 1
                                         spr_x_elems.append((max_elem_tag, int(n_tag)))
                                         max_elem_tag += 1
                                         spr_y_elems.append((max_elem_tag, int(n_tag)))
+                                        if kz_node > 0.0:
+                                            max_elem_tag += 1
+                                            spr_z_elems.append((max_elem_tag, int(n_tag)))
 
                                     f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=STR_SPR_X_{i}\n")
                                     for eid, nid in spr_x_elems:
@@ -510,26 +631,40 @@ class RibFEAEngine:
                                     f.write("2\n")
                                     f.write(f"{ky_node:.6e}\n")
 
+                                    if spr_z_elems:
+                                        f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=STR_SPR_Z_{i}\n")
+                                        for eid, nid in spr_z_elems:
+                                            f.write(f"{eid}, {nid}\n")
+                                        f.write(f"*SPRING, ELSET=STR_SPR_Z_{i}\n")
+                                        f.write("3\n")
+                                        f.write(f"{kz_node:.6e}\n")
+
             rib_cap_tags_all = []
             rib_cap_pairs_all = []
             if rib_cap_params and rib_cap_params.get('enabled', False) and rib_cap_pts_list:
                 # Normalize 2-tuple (rc1_list, rc2_list) or flat list of cap polygons
                 cap_groups = []
                 if isinstance(rib_cap_pts_list, tuple) and len(rib_cap_pts_list) == 2:
+                    t1 = float(rib_cap_params.get('rc1_thick', rib_cap_params.get('thick', 0.2)))
+                    w1 = float(rib_cap_params.get('rc1_width', rib_cap_params.get('width', 6.0)))
+                    t2 = float(rib_cap_params.get('rc2_thick', rib_cap_params.get('thick', 0.2)))
+                    w2 = float(rib_cap_params.get('rc2_width', rib_cap_params.get('width', 6.0)))
                     cap_groups = [
-                        (rib_cap_pts_list[0], float(rib_cap_params.get('rc1_thick', rib_cap_params.get('thick', 0.2))) * float(rib_cap_params.get('rc1_width', rib_cap_params.get('width', 6.0)))),
-                        (rib_cap_pts_list[1], float(rib_cap_params.get('rc2_thick', rib_cap_params.get('thick', 0.2))) * float(rib_cap_params.get('rc2_width', rib_cap_params.get('width', 6.0)))),
+                        (rib_cap_pts_list[0], t1, w1, t1 * w1),
+                        (rib_cap_pts_list[1], t2, w2, t2 * w2),
                     ]
                 else:
+                    t0 = float(rib_cap_params.get('thick', 0.2))
+                    w0 = float(rib_cap_params.get('width', 6.0))
                     cap_groups = [
-                        (rib_cap_pts_list, float(rib_cap_params.get('thick', 0.2)) * float(rib_cap_params.get('width', 6.0)))
+                        (rib_cap_pts_list, t0, w0, t0 * w0)
                     ]
 
                 E_cap = float(rib_cap_params.get('E', 100000.0))
                 nu_cap = float(rib_cap_params.get('nu', nu))
                 seen_cap_edges = set()
                 rc_el_sections = []
-                for g_idx, (polys_g, area_g) in enumerate(cap_groups):
+                for g_idx, (polys_g, t_g, w_g, area_g) in enumerate(cap_groups):
                     if not polys_g or area_g <= 0.0:
                         continue
                     edges_g = self._match_rib_cap_edges(
@@ -546,22 +681,38 @@ class RibFEAEngine:
                             continue
                         seen_cap_edges.add(key_e)
                         max_elem_tag += 1
-                        el_items.append((max_elem_tag, u, v))
+                        if use_order2:
+                            mid_id = edge_mid_map.get(key_e)
+                            if mid_id is not None:
+                                el_items.append((max_elem_tag, u, mid_id, v))
+                            else:
+                                continue
+                        else:
+                            el_items.append((max_elem_tag, u, v))
                         rib_cap_tags_all.append(max_elem_tag)
                         rib_cap_pairs_all.append((u, v))
                     if el_items:
-                        rc_el_sections.append((g_idx, area_g, el_items))
+                        rc_el_sections.append((g_idx, t_g, w_g, area_g, el_items))
 
                 if rc_el_sections:
                     f.write("*MATERIAL, NAME=MAT_RIBCAP\n*ELASTIC\n")
                     f.write(f"{E_cap}, {nu_cap}\n")
-                    for g_idx, area_g, el_items in rc_el_sections:
+                    if is_shell:
+                        cap_elem_type = "B32" if use_order2 else "B31"
+                    else:
+                        cap_elem_type = "T3D3" if use_order2 else "T3D2"
+                    for g_idx, t_g, w_g, area_g, el_items in rc_el_sections:
                         elset_name = f"EALL_RIBCAP_{g_idx}"
-                        f.write(f"*ELEMENT, TYPE=T3D2, ELSET={elset_name}\n")
-                        for eid, u, v in el_items:
-                            f.write(f"{eid}, {u}, {v}\n")
-                        f.write(f"*SOLID SECTION, ELSET={elset_name}, MATERIAL=MAT_RIBCAP\n")
-                        f.write(f"{area_g:.6f}\n")
+                        f.write(f"*ELEMENT, TYPE={cap_elem_type}, ELSET={elset_name}\n")
+                        for item in el_items:
+                            f.write(", ".join(map(str, item)) + "\n")
+                        if is_shell:
+                            # 1-axis=(0,0,1) が幅 w_g (スパン方向), 2-axis が径方向厚み t_g
+                            f.write(f"*BEAM SECTION, ELSET={elset_name}, MATERIAL=MAT_RIBCAP, SECTION=RECT\n")
+                            f.write(f"{w_g:.6f}, {t_g:.6f}\n0.0, 0.0, 1.0\n")
+                        else:
+                            f.write(f"*SOLID SECTION, ELSET={elset_name}, MATERIAL=MAT_RIBCAP\n")
+                            f.write(f"{area_g:.6f}\n")
                     f.write("*ELSET, ELSET=EALL_RIBCAP\n")
                     for i in range(0, len(rib_cap_tags_all), 16):
                         f.write(", ".join(map(str, rib_cap_tags_all[i:i+16])) + "\n")
@@ -569,15 +720,87 @@ class RibFEAEngine:
             self.mesh_data['ribCapTags'] = rib_cap_tags_all
             self.mesh_data['ribCapNodePairs'] = rib_cap_pairs_all
 
-            f.write("*STEP\n*STATIC\n*BOUNDARY\n")
-            # Fix Z-DOF for all nodes because SPRING1 elements trigger 3D DOFs in CalculiX
-            f.write("NALL, 3, 3, 0.0\n")
-            
-            if fixed_nodes:
-                f.write("FIXED, 1, 2, 0.0\n")
+            # Compliant Spar Adhesive Layer (elastic SPRING1 proportional to tributary arc area)
+            # Replaces rigid Dirichlet clamping (u=v=0) to avoid boundary stress singularities/divergence.
+            adh_cfg = adhesive_params if adhesive_params is not None else {'enabled': True, 'E': 5.0, 'thick': 1.0}
+            adh_enabled = bool(adh_cfg.get('enabled', True))
+            adh_E = float(adh_cfg.get('E', 5.0) or 0.0)
+            adh_thick = float(adh_cfg.get('thick', 1.0) or 0.0)
+            spar_adhesive_springs = {}
+
+            if fixed_nodes and adh_enabled and adh_E > 0.0 and adh_thick > 0.0:
+                from collections import Counter
+                fixed_set = set(int(n) for n in fixed_nodes)
+                tag_to_xy_fix = {
+                    int(t): np.asarray(c[:2], dtype=float)
+                    for t, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords'])
+                    if int(t) in fixed_set
+                }
+                hole_edge_counts = Counter()
+                for tri in self.mesh_data['triNodes']:
+                    a_n, b_n, c_n = int(tri[0]), int(tri[1]), int(tri[2])
+                    for u_e, v_e in ((a_n, b_n), (b_n, c_n), (c_n, a_n)):
+                        hole_edge_counts[(min(u_e, v_e), max(u_e, v_e))] += 1
+
+                trib_arc_len = {nid: 0.0 for nid in fixed_set}
+                for (u_e, v_e), cnt in hole_edge_counts.items():
+                    if cnt == 1 and u_e in fixed_set and v_e in fixed_set:
+                        pu, pv = tag_to_xy_fix.get(u_e), tag_to_xy_fix.get(v_e)
+                        if pu is not None and pv is not None:
+                            arc_l = float(np.hypot(pv[0] - pu[0], pv[1] - pu[1]))
+                            trib_arc_len[u_e] += 0.5 * arc_l
+                            trib_arc_len[v_e] += 0.5 * arc_l
+
+                k_per_area = adh_E / adh_thick  # MPa/mm = N/mm^3
+                adh_x_elems = []
+                adh_y_elems = []
+                for nid in sorted(fixed_set):
+                    eff_arc = trib_arc_len[nid] if trib_arc_len[nid] > 1e-6 else float(mesh_size)
+                    k_node = k_per_area * max(eff_arc, 0.1 * float(mesh_size)) * float(thickness)
+                    max_elem_tag += 1
+                    adh_x_elems.append((max_elem_tag, nid, k_node))
+                    max_elem_tag += 1
+                    adh_y_elems.append((max_elem_tag, nid, k_node))
+                    spar_adhesive_springs[nid] = (k_node, k_node)
+
+                for eid, nid, k_node in adh_x_elems:
+                    f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=ADH_SPR_X_{nid}\n{eid}, {nid}\n")
+                    f.write(f"*SPRING, ELSET=ADH_SPR_X_{nid}\n1\n{k_node:.6e}\n")
+                for eid, nid, k_node in adh_y_elems:
+                    f.write(f"*ELEMENT, TYPE=SPRING1, ELSET=ADH_SPR_Y_{nid}\n{eid}, {nid}\n")
+                    f.write(f"*SPRING, ELSET=ADH_SPR_Y_{nid}\n2\n{k_node:.6e}\n")
+
+            self.mesh_data['sparAdhesiveSprings'] = spar_adhesive_springs
+
+            if is_buckle:
+                n_modes = max(1, int(buckle_modes or 5))
+                f.write(f"*STEP\n*BUCKLE\n{n_modes}\n*BOUNDARY\n")
+            else:
+                f.write("*STEP\n*STATIC\n*BOUNDARY\n")
+
+            if is_shell:
+                # 3Dシェル座屈: スパー穴周縁のみZ変位・面外回転(DOF 3-5)を拘束し、リブ本体は面外(Z)座屈を許容
+                if fixed_nodes_inp:
+                    if spar_adhesive_springs:
+                        f.write("FIXED, 3, 5, 0.0\n")
+                    else:
+                        f.write("FIXED, 1, 5, 0.0\n")
+                else:
+                    f.write("NALL, 3, 5, 0.0\n")
+            else:
+                # 平面応力/面内座屈: SPRING1併用時の特異化防止と面内拘束のため全節点Z=0
+                f.write("NALL, 3, 3, 0.0\n")
+                if fixed_nodes_inp and not spar_adhesive_springs:
+                    f.write("FIXED, 1, 2, 0.0\n")
             
             if self.lift_dist is not None:
-                outer_coords = [c for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']) if tag in self.mesh_data['outerNodes']]
+                from collections import defaultdict
+                outer_nodes_set = set(int(t) for t in self.mesh_data['outerNodes'])
+                tag_to_xy = {
+                    int(tag): np.asarray(c[:2], dtype=float)
+                    for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords'])
+                }
+                outer_coords = [tag_to_xy[tag] for tag in outer_nodes_set if tag in tag_to_xy]
                 if outer_coords:
                     f.write("*CLOAD\n")
                     x_min_idx = np.argmin([c[0] for c in outer_coords])
@@ -585,89 +808,154 @@ class RibFEAEngine:
                     x_le, y_le = outer_coords[x_min_idx][:2]
                     x_te, y_te = outer_coords[x_max_idx][:2]
 
-                    if chord_ref_pts is not None and len(chord_ref_pts) >= 2:
-                        ref_arr = np.asarray(chord_ref_pts, dtype=float)
+                    if chord_ref_pts is not None and len(chord_ref_pts) >= 3:
+                        ref_arr = np.asarray(chord_ref_pts, dtype=float)[:, :2]
                         le_pt = ref_arr[np.argmin(ref_arr[:, 0])][:2]
                         te_pt = ref_arr[np.argmax(ref_arr[:, 0])][:2]
+                        raw_ref = ref_arr
                     else:
                         le_pt = np.array([x_le, y_le], dtype=float)
                         te_pt = np.array([x_te, y_te], dtype=float)
+                        raw_ref = self.mesh_data.get('aeroOuterCoords')
+                        if raw_ref is None or len(raw_ref) < 3:
+                            raw_ref = np.array(polygon.exterior.coords)
+
                     chord_vec = te_pt - le_pt
                     chord_len2 = float(np.dot(chord_vec, chord_vec))
+                    chord_len = float(np.sqrt(chord_len2)) if chord_len2 > 1e-12 else 1.0
+                    chord_unit = chord_vec / chord_len
+                    chord_up = np.array([-chord_unit[1], chord_unit[0]], dtype=float)
 
-                    exterior_coords = self.mesh_data.get('aeroOuterCoords')
-                    if exterior_coords is None or len(exterior_coords) < 2:
-                        exterior_coords = np.array(polygon.exterior.coords)
+                    # Deduplicate zero-length consecutive points and ensure closed airfoil reference loop
+                    cleaned_ref = []
+                    for pt in np.asarray(raw_ref, dtype=float)[:, :2]:
+                        if not cleaned_ref or np.hypot(pt[0] - cleaned_ref[-1][0], pt[1] - cleaned_ref[-1][1]) > 1e-6:
+                            cleaned_ref.append(pt)
+                    if len(cleaned_ref) >= 2 and np.hypot(cleaned_ref[0][0] - cleaned_ref[-1][0], cleaned_ref[0][1] - cleaned_ref[-1][1]) > 1e-6:
+                        cleaned_ref.append(cleaned_ref[0].copy())
+                    ref_coords = np.asarray(cleaned_ref, dtype=float)
+
                     signed_area = 0.5 * np.sum(
-                        exterior_coords[:-1, 0] * exterior_coords[1:, 1]
-                        - exterior_coords[1:, 0] * exterior_coords[:-1, 1]
+                        ref_coords[:-1, 0] * ref_coords[1:, 1]
+                        - ref_coords[1:, 0] * ref_coords[:-1, 1]
                     )
                     orient_sign = 1.0 if signed_area > 0 else -1.0  # CCW: (vy, -vx), CW: (-vy, vx)
 
-                    def get_outward_normal(px, py):
-                        min_dist = float('inf')
-                        best_norm = (0.0, 1.0)
-                        for i in range(len(exterior_coords)-1):
-                            p1 = exterior_coords[i]
-                            p2 = exterior_coords[i+1]
-                            vx, vy = p2[0]-p1[0], p2[1]-p1[1]
-                            wx, wy = px-p1[0], py-p1[1]
-                            c1 = wx*vx + wy*vy
-                            c2 = vx*vx + vy*vy
-                            if c1 <= 0:
-                                dist = np.hypot(px-p1[0], py-p1[1])
-                            elif c2 <= c1:
-                                dist = np.hypot(px-p2[0], py-p2[1])
-                            else:
-                                b = c1 / c2
-                                dist = np.hypot(px - (p1[0] + b*vx), py - (p1[1] + b*vy))
-                            
-                            if dist < min_dist:
-                                min_dist = dist
-                                length = np.hypot(vx, vy)
-                                if length > 1e-6:
-                                    best_norm = (orient_sign * vy / length, -orient_sign * vx / length)
-                        return best_norm
+                    P1 = ref_coords[:-1]
+                    P2 = ref_coords[1:]
+                    V = P2 - P1
+                    seg_len = np.hypot(V[:, 0], V[:, 1])
+                    valid_seg = seg_len > 1e-6
+                    P1, V, seg_len = P1[valid_seg], V[valid_seg], seg_len[valid_seg]
+                    C2 = np.maximum(V[:, 0] ** 2 + V[:, 1] ** 2, 1e-12)
+                    N_seg = np.column_stack((orient_sign * V[:, 1] / seg_len, -orient_sign * V[:, 0] / seg_len))
 
-                    outer_coords_arr = np.array(outer_coords)
-                    for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
-                        if tag in self.mesh_data['outerNodes']:
+                    def get_airfoil_outward_normal(px, py, preferred_dir=None):
+                        if len(P1) == 0:
+                            return (0.0, 1.0)
+                        w_x = px - P1[:, 0]
+                        w_y = py - P1[:, 1]
+                        t_proj = np.clip((w_x * V[:, 0] + w_y * V[:, 1]) / C2, 0.0, 1.0)
+                        dx = px - (P1[:, 0] + t_proj * V[:, 0])
+                        dy = py - (P1[:, 1] + t_proj * V[:, 1])
+                        dists = np.hypot(dx, dy)
+                        if preferred_dir is not None:
+                            dots = N_seg[:, 0] * preferred_dir[0] + N_seg[:, 1] * preferred_dir[1]
+                            mask = dots > 0.1
+                            if np.any(mask):
+                                masked_idx = np.flatnonzero(mask)
+                                best_idx = int(masked_idx[int(np.argmin(dists[mask]))])
+                                return (float(N_seg[best_idx, 0]), float(N_seg[best_idx, 1]))
+                        best_idx = int(np.argmin(dists))
+                        return (float(N_seg[best_idx, 0]), float(N_seg[best_idx, 1]))
+
+                    # Collect exterior boundary edges of (polygon U plank_poly) along with opposite interior vertex
+                    edge_opp = defaultdict(list)
+                    for tri in self.mesh_data['triNodes']:
+                        a, b, c_n = int(tri[0]), int(tri[1]), int(tri[2])
+                        for u, v, opp in ((a, b, c_n), (b, c_n, a), (c_n, a, b)):
+                            edge_opp[(min(u, v), max(u, v))].append(opp)
+
+                    outer_edges = [
+                        (u, v, opps[0]) for (u, v), opps in edge_opp.items()
+                        if len(opps) == 1 and u in outer_nodes_set and v in outer_nodes_set
+                    ]
+
+                    nodal_forces = defaultdict(lambda: [0.0, 0.0])
+                    if outer_edges:
+                        # Edge-wise integration projected onto airfoil-normal direction:
+                        # avoids sideways loads and 2*depth force overcounting on stringer/step sidewalls.
+                        for u, v, opp in outer_edges:
+                            pu = tag_to_xy.get(u)
+                            pv = tag_to_xy.get(v)
+                            po = tag_to_xy.get(opp)
+                            if pu is None or pv is None or po is None:
+                                continue
+                            de = pv - pu
+                            len_e = float(np.hypot(de[0], de[1]))
+                            if len_e <= 1e-6:
+                                continue
+                            n_edge = np.array([-de[1], de[0]], dtype=float) / len_e
+                            if np.dot(n_edge, po - pu) > 0.0:
+                                n_edge = -n_edge
+
+                            pm = 0.5 * (pu + pv)
+                            nx, ny = get_airfoil_outward_normal(pm[0], pm[1], preferred_dir=n_edge)
+                            proj = max(0.0, float(n_edge[0] * nx + n_edge[1] * ny))
+                            eff_len = len_e * proj
+                            if eff_len <= 1e-9:
+                                continue
+
                             if chord_len2 > 1e-6:
-                                x_c = float(np.clip(np.dot(np.array([c[0], c[1]]) - le_pt, chord_vec) / chord_len2, 0.0, 1.0))
+                                x_c = float(np.clip(np.dot(pm - le_pt, chord_vec) / chord_len2, 0.0, 1.0))
                             else:
-                                x_c = float(np.clip(c[0] / max(chord, 1e-6), 0.0, 1.0))
-                            
-                            nx, ny = get_outward_normal(c[0], c[1])
-                            
-                            is_upper = ny >= 0
+                                x_c = float(np.clip(pm[0] / max(chord, 1e-6), 0.0, 1.0))
+
+                            is_upper = (nx * chord_up[0] + ny * chord_up[1]) >= 0.0
                             p_val = self.interpolate_pressure(x_c, is_upper)
+                            force_mag = (p_val if is_upper else -p_val) * eff_len * thickness
+                            fx_half = 0.5 * force_mag * nx
+                            fy_half = 0.5 * force_mag * ny
+                            nodal_forces[u][0] += fx_half
+                            nodal_forces[u][1] += fy_half
+                            nodal_forces[v][0] += fx_half
+                            nodal_forces[v][1] += fy_half
+                    else:
+                        outer_coords_arr = np.array(outer_coords)
+                        for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
+                            t_int = int(tag)
+                            if t_int in outer_nodes_set:
+                                if chord_len2 > 1e-6:
+                                    x_c = float(np.clip(np.dot(np.array([c[0], c[1]]) - le_pt, chord_vec) / chord_len2, 0.0, 1.0))
+                                else:
+                                    x_c = float(np.clip(c[0] / max(chord, 1e-6), 0.0, 1.0))
+                                nx, ny = get_airfoil_outward_normal(c[0], c[1])
+                                is_upper = (nx * chord_up[0] + ny * chord_up[1]) >= 0.0
+                                p_val = self.interpolate_pressure(x_c, is_upper)
+                                dists = np.hypot(outer_coords_arr[:, 0] - c[0], outer_coords_arr[:, 1] - c[1])
+                                sorted_dists = np.sort(dists)
+                                trib_len = 0.5 * (sorted_dists[1] + sorted_dists[2]) if len(sorted_dists) > 2 else mesh_size
+                                force_mag = (p_val if is_upper else -p_val) * trib_len * thickness
+                                nodal_forces[t_int][0] = force_mag * nx
+                                nodal_forces[t_int][1] = force_mag * ny
+
+                    for tag_int in sorted(nodal_forces.keys()):
+                        force_x, force_y = nodal_forces[tag_int]
+                        if abs(force_x) > 1e-6:
+                            f.write(f"{tag_int}, 1, {force_x:.6f}\n")
+                        if abs(force_y) > 1e-6:
+                            f.write(f"{tag_int}, 2, {force_y:.6f}\n")
                             
-                            # Calculate true tributary length
-                            dists = np.hypot(outer_coords_arr[:,0] - c[0], outer_coords_arr[:,1] - c[1])
-                            sorted_dists = np.sort(dists)
-                            trib_len = mesh_size
-                            if len(sorted_dists) > 2:
-                                trib_len = 0.5 * (sorted_dists[1] + sorted_dists[2])
-                            
-                            if is_upper:
-                                force_mag = p_val * trib_len * thickness
-                            else:
-                                force_mag = -p_val * trib_len * thickness
-                                
-                            force_x = force_mag * nx
-                            force_y = force_mag * ny
-                            
-                            if abs(force_x) > 1e-6:
-                                f.write(f"{tag}, 1, {force_x:.6f}\n")
-                            if abs(force_y) > 1e-6:
-                                f.write(f"{tag}, 2, {force_y:.6f}\n")
-                            
-            f.write("*NODE PRINT, NSET=FIXED\nRF\n")
+            if fixed_nodes_inp and not spar_adhesive_springs:
+                f.write("*NODE PRINT, NSET=FIXED\nRF\n")
             f.write("*NODE PRINT, NSET=NALL\nU\n")
-            f.write("*EL PRINT, ELSET=EALL\nS\n")
-            if rib_cap_tags_all:
-                f.write("*EL PRINT, ELSET=EALL_RIBCAP\nS\n")
-            f.write("*NODE FILE\nU\n*EL FILE\nS\n*END STEP\n")
+            if is_buckle:
+                f.write("*NODE FILE\nU\n*END STEP\n")
+            else:
+                f.write("*EL PRINT, ELSET=EALL\nS\n")
+                if rib_cap_tags_all:
+                    f.write("*EL PRINT, ELSET=EALL_RIBCAP\nS\n")
+                f.write("*NODE FILE\nU\n*EL FILE\nS\n*END STEP\n")
             
         return inp_path
     def parse_inp_loads(self, filepath):
@@ -754,5 +1042,124 @@ class RibFEAEngine:
         # Average stress per element
         for k in stress:
             stress[k] = sum(stress[k]) / len(stress[k])
+
+        # Recover adhesive reaction forces from compliant spar springs when not fixed via *BOUNDARY
+        for nid, (kx, ky) in self.mesh_data.get('sparAdhesiveSprings', {}).items():
+            if nid in disp:
+                ux_i, uy_i, _ = disp[nid]
+                rf[nid] = (-float(kx) * float(ux_i), -float(ky) * float(uy_i))
             
         return disp, stress, rf
+
+    def parse_buckle_dat_results(self, filepath):
+        """CalculiX *BUCKLE 出力 (.dat) から座屈固有値 (lambda) と各座屈モード形状を抽出する。"""
+        import re
+
+        pre_disp = {}
+        pre_rf = {}
+        buckling_factors = []  # [(mode_no, factor), ...]
+        modes_disp = {}        # {mode_no: {nid: (dx, dy, dz), ...}}
+
+        section = "pre"
+        sub_mode = None
+        current_mode_no = None
+
+        with open(filepath, "r") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+
+                if "B U C K L I N G" in line and "O U T P U T" in line:
+                    section = "factors"
+                    sub_mode = None
+                    continue
+
+                if "E I G E N V A L U E" in line and "N U M B E R" in line:
+                    m = re.search(r"N\s*U\s*M\s*B\s*E\s*R\s+(\d+)", line)
+                    if m:
+                        current_mode_no = int(m.group(1))
+                        modes_disp.setdefault(current_mode_no, {})
+                        section = "mode"
+                        sub_mode = None
+                    continue
+
+                if line.startswith("displacements"):
+                    sub_mode = "disp"
+                    continue
+                if line.startswith("forces"):
+                    sub_mode = "rf"
+                    continue
+                if line.startswith("stresses"):
+                    sub_mode = None
+                    continue
+
+                parts = line.split()
+                if section == "factors" and len(parts) == 2:
+                    try:
+                        m_no = int(parts[0])
+                        fac = float(parts[1])
+                        buckling_factors.append((m_no, fac))
+                    except ValueError:
+                        pass
+                elif section == "pre":
+                    if sub_mode == "disp" and len(parts) >= 4:
+                        try:
+                            pre_disp[int(parts[0])] = (float(parts[1]), float(parts[2]), float(parts[3]))
+                        except ValueError:
+                            pass
+                    elif sub_mode == "rf" and len(parts) >= 4:
+                        try:
+                            pre_rf[int(parts[0])] = (float(parts[1]), float(parts[2]))
+                        except ValueError:
+                            pass
+                elif section == "mode" and current_mode_no is not None and sub_mode == "disp" and len(parts) >= 4:
+                    try:
+                        modes_disp[current_mode_no][int(parts[0])] = (
+                            float(parts[1]),
+                            float(parts[2]),
+                            float(parts[3]),
+                        )
+                    except ValueError:
+                        pass
+
+        # Step 1 静的予応力変位からスパー接着層の反力を復元
+        for nid, (kx, ky) in self.mesh_data.get("sparAdhesiveSprings", {}).items():
+            if nid in pre_disp:
+                ux_i, uy_i, _ = pre_disp[nid]
+                pre_rf[nid] = (-float(kx) * float(ux_i), -float(ky) * float(uy_i))
+
+        factor_map = {m_no: fac for m_no, fac in buckling_factors}
+        modes = {}
+        for m_no in sorted(set(factor_map.keys()) | set(modes_disp.keys())):
+            dmap = modes_disp.get(m_no, {})
+            max_uxy = 0.0
+            max_uz = 0.0
+            max_tot = 0.0
+            for dx, dy, dz in dmap.values():
+                uxy = float(np.hypot(dx, dy))
+                az = abs(float(dz))
+                tot = float(np.sqrt(dx * dx + dy * dy + dz * dz))
+                if uxy > max_uxy:
+                    max_uxy = uxy
+                if az > max_uz:
+                    max_uz = az
+                if tot > max_tot:
+                    max_tot = tot
+            kind = "out_of_plane" if (max_tot > 0.0 and max_uz >= 0.5 * max_tot) else "in_plane"
+            modes[m_no] = {
+                "mode_no": m_no,
+                "factor": factor_map.get(m_no, 0.0),
+                "disp": dmap,
+                "max_uxy": max_uxy,
+                "max_uz": max_uz,
+                "max_tot": max_tot,
+                "kind": kind,
+            }
+
+        return {
+            "buckling_factors": buckling_factors,
+            "modes": modes,
+            "pre_disp": pre_disp,
+            "pre_rf": pre_rf,
+        }

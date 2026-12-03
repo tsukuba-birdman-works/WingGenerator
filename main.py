@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import logging
+import os
 import sys
 
 
@@ -36,7 +37,17 @@ def main():
     except Exception as exc:
         print(f"[Warning] 依存関係チェック中に例外が発生しました: {exc}")
 
+    # Linux Wayland (Qt6) の IME フォーカス切替時に出る無害な内部警告を抑制
+    if sys.platform.startswith("linux"):
+        prev_rules = os.environ.get("QT_LOGGING_RULES", "").strip()
+        rule = "qt.qpa.wayland.textinput.warning=false"
+        if rule not in prev_rules:
+            os.environ["QT_LOGGING_RULES"] = f"{prev_rules};{rule}" if prev_rules else rule
+
     try:
+        from PySide6.QtCore import QLoggingCategory
+        if sys.platform.startswith("linux"):
+            QLoggingCategory.setFilterRules("qt.qpa.wayland.textinput.warning=false")
         from PySide6.QtGui import QGuiApplication
         QGuiApplication.setDesktopFileName("winggenerator")
     except Exception:

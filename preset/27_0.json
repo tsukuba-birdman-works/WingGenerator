@@ -13,19 +13,20 @@
             "joint_length": "0.0",
             "rib_interval": "200",
             "wing_type": "Center",
+            "center_rib_mode": "なし",
             "base_aoa": "3.4",
-            "airspeed": "8.0"
+            "airspeed": "7.7"
         },
         "翼根": {
             "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/00_v1.dat",
             "chord_root": "1080",
-            "spar_pos_root": "40.2384",
+            "spar_pos_root": "40.47",
             "washout_root": "0.0"
         },
         "翼端": {
             "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/01_v1.dat",
             "chord_tip": "1070",
-            "spar_pos_tip": "40.3038",
+            "spar_pos_tip": "40.48",
             "washout_tip": "0.0"
         },
         "前縁補完": {
@@ -42,21 +43,28 @@
             "spar_hole_dv_tip": "112.692",
             "spar_hole_dia": "113.386",
             "spar_hole_dv": "0.0",
-            "main_spar_inner_dia": "110"
+            "main_spar_inner_dia": "110",
+            "main_spar_weight_g": "2488"
         },
-        "フロントスパ": {
+        "位置合わせスパ 1": {
             "front_spar_dia": "10.0",
             "front_spar_inner_dia": "8.0",
             "front_spar_dx": "-350",
             "front_spar_dy": "-40"
         },
+        "位置合わせスパ 2": {
+            "front_spar2_dia": "",
+            "front_spar2_inner_dia": "",
+            "front_spar2_dx": "",
+            "front_spar2_dy": ""
+        },
         "リアスパ": {
             "rear_spar_dia": "13.4",
             "rear_spar_inner_dia": "10.0",
-            "rear_spar_dx_root": "370",
-            "rear_spar_dy_root": "-20",
-            "rear_spar_dx_tip": "370",
-            "rear_spar_dy_tip": "-20",
+            "rear_spar_dx_root": "363.81",
+            "rear_spar_dy_root": "-29.5",
+            "rear_spar_dx_tip": "363.81",
+            "rear_spar_dy_tip": "-29.5",
             "rear_spar_cutoff_act": false,
             "rear_spar_cutoff_start": "500.0",
             "rear_spar_main_conn": "800.0"
@@ -76,6 +84,13 @@
             "tip_bolt2_dy": "",
             "bolt_spacer_inner_dia": "4.0",
             "bolt_spacer_length": "10.0"
+        },
+        "桁穴バルサ": {
+            "main_spar_balsa_act": false,
+            "main_spar_balsa_od": "130.0",
+            "rear_spar_balsa_act": true,
+            "rear_spar_balsa_od": "22",
+            "spar_balsa_thick": "1.0"
         }
     },
     "Unknown": {
@@ -93,8 +108,8 @@
         },
         "後縁バルサ": {
             "te_balsa_act": true,
-            "te_balsa_end": "70",
-            "te_balsa_start": "-76",
+            "te_balsa_end": "82",
+            "te_balsa_start": "-85",
             "te_balsa_thick": "1.0"
         },
         "後縁キャップ": {
@@ -118,9 +133,9 @@
             "margin_spar": "20",
             "margin_bolt": "20",
             "min_hole_dia": "3",
-            "truss_front_n": "0",
+            "truss_front_n": "3",
             "truss_rear_n": "3",
-            "truss_scale_front": "",
+            "truss_scale_front": "0.6,0.7,0.8",
             "truss_scale_rear": "",
             "truss_fillet": "5",
             "safe_margin_var": true
@@ -158,20 +173,22 @@
         },
         "リブ": {
             "rib_thick": "7",
+            "root_rib_thick": "",
+            "tip_rib_thick": "",
             "rib_extrude_align": "中心に合わせる"
         }
     },
     "Xブレース・コネクタ": {
         "Xブレース": {
-            "xbrace_dia": "30",
+            "xbrace_dia": "10",
             "xbrace_wire_dia": "1",
             "xbrace_offset": "0.0",
-            "xb_start_a": "-1570.5",
+            "xb_start_a": "600.0",
             "xb_start_b": "",
-            "xb_start_c": "524.0",
-            "xb_end_a": "-524.0",
+            "xb_start_c": "",
+            "xb_end_a": "1600.0",
             "xb_end_b": "",
-            "xb_end_c": "1570.5"
+            "xb_end_c": ""
         },
         "接合部1": {
             "js1_act": false,
@@ -193,23 +210,23 @@
         },
         "斜めコネクタ1": {
             "diag1_active": true,
-            "diag1_y_main": "524",
-            "diag1_y_rear": "60.5"
+            "diag1_y_main": "600",
+            "diag1_y_rear": "56"
         },
         "斜めコネクタ2": {
-            "diag2_active": true,
+            "diag2_active": false,
             "diag2_y_main": "-524",
             "diag2_y_rear": "-60.5"
         },
         "コネクタ": {
             "conn1_type": "Y",
-            "conn1_y": "-1570.5",
+            "conn1_y": "1600",
             "conn2_type": "V(root-up)",
-            "conn2_y": "-524",
+            "conn2_y": "600",
             "conn3_type": "V(root-up)",
-            "conn3_y": "524",
+            "conn3_y": "",
             "conn4_type": "Y",
-            "conn4_y": "1570.5"
+            "conn4_y": ""
         }
     },
     "Foam": {
@@ -237,18 +254,21 @@
             "export_connectors": true,
             "export_diag_spars": true,
             "export_film": false,
-            "export_front_spar": true,
+            "export_front_spar": false,
             "export_main_spar": true,
             "export_plank": true,
+            "export_plank_sheet": true,
             "export_rear_spar": true,
             "export_rib_caps": true,
             "export_ribs": true,
             "export_stringers": true,
             "export_te": true,
             "export_te_balsa": true,
+            "export_spar_balsa": true,
             "export_te_caps": true,
             "export_xbrace_wires": true,
-            "export_joint_sleeves": true
+            "export_joint_sleeves": true,
+            "export_custom_parts": true
         },
         "材質": {
             "mat_carbon_ribs": "Carbon (Gloss)",
@@ -261,19 +281,21 @@
             "mat_js_skin": "Carbon (Gloss)",
             "mat_main_spar": "Carbon (Gloss)",
             "mat_plank": "Styrofoam (Blue)",
+            "mat_plank_sheet": "Ethylene Sheet (White)",
             "mat_rear_spar": "Carbon (Gloss)",
             "mat_rib_caps": "Carbon (Gloss)",
             "mat_ribs": "Styrofoam (Blue)",
             "mat_stringers": "Wood (Brown)",
             "mat_te": "Styrofoam (Blue)",
             "mat_te_balsa": "Wood (Brown)",
+            "mat_spar_balsa": "Wood (Brown)",
             "mat_te_caps": "Carbon (Gloss)",
             "mat_xbrace_wires": "Kevlar (Yellow)"
         }
     },
     "ジグ": {
         "ジグ設定": {
-            "jig_y_positions": "50, 200, 400",
+            "jig_y_positions": "400,1400",
             "jig_thickness": "9",
             "jig_extrude_align": "中心に合わせる",
             "jig_base_height": "160",
@@ -281,10 +303,20 @@
             "jig_base_chord_offset": "10",
             "jig_wall_thickness": "10.0",
             "jig_pillar_angle": "70",
+            "jig_main_spar_depth_pct": "60.0",
+            "jig_rear_spar_depth_pct": "100.0",
+            "jig_align_spar_depth_pct": "100.0",
             "jig_te_stopper_height": "10.0",
             "jig_slot_interval": "100.0",
             "jig_slot_width": "3.0",
             "jig_slot_depth": "10.0"
+        },
+        "ジグCNC設定": {
+            "jig_cam_stepdown": "2.0",
+            "jig_cam_marking_act": true,
+            "jig_cam_marking_depth": "0.5",
+            "jig_cam_marking_feed": "1500.0",
+            "jig_cam_target_part": "全パーツ一括 (All Layout)"
         }
     },
     "DXF": {
@@ -295,6 +327,7 @@
             "dxf_layer_plank": true,
             "dxf_layer_te_part": true,
             "dxf_layer_te_balsa": true,
+            "dxf_layer_spar_balsa": true,
             "dxf_layer_jig_outline": true
         },
         "Options": {
@@ -339,24 +372,78 @@
             "str_E_d": "4.0",
             "str_E_use_dxf": false,
             "str_E_dxf": "",
+            "lstr_1_active": false,
+            "lstr_1_plank_int": false,
+            "lstr_1_pos": "20",
+            "lstr_1_w": "5.0",
+            "lstr_1_d": "4.0",
+            "lstr_1_y_start": "0",
+            "lstr_1_y_end": "600",
+            "lstr_1_use_dxf": false,
+            "lstr_1_dxf": "",
+            "lstr_2_active": false,
+            "lstr_2_plank_int": false,
+            "lstr_2_pos": "",
+            "lstr_2_w": "5.0",
+            "lstr_2_d": "4.0",
+            "lstr_2_y_start": "",
+            "lstr_2_y_end": "",
+            "lstr_2_use_dxf": false,
+            "lstr_2_dxf": "",
+            "lstr_3_active": false,
+            "lstr_3_plank_int": false,
+            "lstr_3_pos": "",
+            "lstr_3_w": "5.0",
+            "lstr_3_d": "4.0",
+            "lstr_3_y_start": "",
+            "lstr_3_y_end": "",
+            "lstr_3_use_dxf": false,
+            "lstr_3_dxf": "",
+            "lstr_4_active": false,
+            "lstr_4_plank_int": false,
+            "lstr_4_pos": "",
+            "lstr_4_w": "5.0",
+            "lstr_4_d": "4.0",
+            "lstr_4_y_start": "",
+            "lstr_4_y_end": "",
+            "lstr_4_use_dxf": false,
+            "lstr_4_dxf": "",
+            "lstr_5_active": false,
+            "lstr_5_plank_int": false,
+            "lstr_5_pos": "",
+            "lstr_5_w": "5.0",
+            "lstr_5_d": "4.0",
+            "lstr_5_y_start": "",
+            "lstr_5_y_end": "",
+            "lstr_5_use_dxf": false,
+            "lstr_5_dxf": "",
+            "lstr_6_active": false,
+            "lstr_6_plank_int": false,
+            "lstr_6_pos": "",
+            "lstr_6_w": "5.0",
+            "lstr_6_d": "4.0",
+            "lstr_6_y_start": "",
+            "lstr_6_y_end": "",
+            "lstr_6_use_dxf": false,
+            "lstr_6_dxf": "",
             "plank_stepped_act": true,
             "plank_zone_A_act": true,
             "plank_zone_A_type": "立体切り出し",
             "plank_zone_A_start": "-10",
-            "plank_zone_A_end": "10",
+            "plank_zone_A_end": "11",
             "plank_zone_A_thick": "3.0",
             "plank_zone_A_linear": false,
             "plank_zone_B_act": true,
-            "plank_zone_B_type": "立体切り出し",
+            "plank_zone_B_type": "シート",
             "plank_zone_B_start": "10",
-            "plank_zone_B_end": "11",
-            "plank_zone_B_thick": "3",
-            "plank_zone_B_linear": true,
+            "plank_zone_B_end": "65",
+            "plank_zone_B_thick": "1",
+            "plank_zone_B_linear": false,
             "plank_zone_C_act": true,
             "plank_zone_C_type": "立体切り出し",
-            "plank_zone_C_start": "11",
-            "plank_zone_C_end": "65.0",
-            "plank_zone_C_thick": "1",
+            "plank_zone_C_start": "",
+            "plank_zone_C_end": "",
+            "plank_zone_C_thick": "",
             "plank_zone_C_linear": false,
             "plank_zone_D_act": false,
             "plank_zone_D_type": "立体切り出し",
@@ -389,7 +476,81 @@
             "cam_feed_rate": "2000",
             "cam_spindle_speed": "12000",
             "cam_extra_depth": "0.5",
-            "cam_milling_dir": "Conventional (Outer CW)"
+            "cam_milling_dir": "Conventional (Outer CW)",
+            "custom_dxf_parts": [
+                {
+                    "active": true,
+                    "name": "mountL",
+                    "dxf_path": "/home/akihito-kasai/Desktop/tbw/wing27/mount.dxf",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "rotation": 0.0,
+                    "span_y": -54.2,
+                    "material": "Carbon (Gloss)",
+                    "thickness": 5.0,
+                    "extrude_align": "端に合わせる"
+                },
+                {
+                    "active": true,
+                    "name": "mountR",
+                    "dxf_path": "/home/akihito-kasai/Desktop/tbw/wing27/mount.dxf",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "rotation": 0.0,
+                    "span_y": 54.2,
+                    "material": "Carbon (Gloss)",
+                    "thickness": 5.0,
+                    "extrude_align": "端に合わせる"
+                },
+                {
+                    "active": true,
+                    "name": "honoki",
+                    "dxf_path": "/home/akihito-kasai/Desktop/tbw/wing27/honoki.dxf",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "rotation": 0.0,
+                    "span_y": 0.0,
+                    "material": "Carbon (Gloss)",
+                    "thickness": 98.4,
+                    "extrude_align": "中心に合わせる"
+                },
+                {
+                    "active": true,
+                    "name": "rearsparmountL",
+                    "dxf_path": "/home/akihito-kasai/Desktop/tbw/wing27/rearsparmount.dxf",
+                    "x": 363.81,
+                    "y": -30.39,
+                    "rotation": 0.0,
+                    "span_y": -54.2,
+                    "material": "Carbon (Gloss)",
+                    "thickness": 5.0,
+                    "extrude_align": "端に合わせる"
+                },
+                {
+                    "active": true,
+                    "name": "rearsparmountR",
+                    "dxf_path": "/home/akihito-kasai/Desktop/tbw/wing27/rearsparmount.dxf",
+                    "x": 363.81,
+                    "y": -29.5,
+                    "rotation": 0.0,
+                    "span_y": 54.2,
+                    "material": "Carbon (Gloss)",
+                    "thickness": 5.0,
+                    "extrude_align": "端に合わせる"
+                },
+                {
+                    "active": true,
+                    "name": "reasparhonoki",
+                    "dxf_path": "/home/akihito-kasai/Desktop/tbw/wing27/reasparhonoki.dxf",
+                    "x": 363.81,
+                    "y": -29.5,
+                    "rotation": 0.0,
+                    "span_y": 0.0,
+                    "material": "Carbon (Gloss)",
+                    "thickness": 98.4,
+                    "extrude_align": "中心に合わせる"
+                }
+            ]
         }
     }
 }

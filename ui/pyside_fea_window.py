@@ -16,7 +16,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal, QObject
 from PySide6.QtWidgets import (
     QDialog, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QLineEdit, QCheckBox, QComboBox, QPushButton, QFileDialog,
+    QLabel, QLineEdit, QCheckBox, QComboBox, QSpinBox, QPushButton, QFileDialog,
     QMessageBox, QGroupBox, QFrame, QScrollArea
 )
 from PySide6.QtGui import QFont, QColor
@@ -99,6 +99,8 @@ class AnalysisWorker(QObject):
                 holes.append(self.rib_result.hole_m)
             if getattr(self.rib_result, 'hole_f', None) is not None and len(self.rib_result.hole_f) > 2:
                 holes.append(self.rib_result.hole_f)
+            if getattr(self.rib_result, 'hole_f2', None) is not None and len(self.rib_result.hole_f2) > 2:
+                holes.append(self.rib_result.hole_f2)
             if getattr(self.rib_result, 'hole_r', None) is not None and len(self.rib_result.hole_r) > 2:
                 holes.append(self.rib_result.hole_r)
             if getattr(self.rib_result, 'final_truss_holes', None) is not None:
@@ -161,11 +163,35 @@ class AnalysisWorker(QObject):
             }
             rc_cap_pts_list = getattr(self.rib_result, 'rc_cap_pts_list', None)
 
+            adh_params = {
+                'enabled': self.params.get('adh_enabled', True),
+                'E': self.params.get('adh_E', 5.0),
+                'thick': self.params.get('adh_thick', 1.0),
+            }
+
             chord_ref_pts = getattr(self.rib_result, 'final_rib_orig', None)
+
+            analysis_type = str(self.params.get('analysis_type', 'static'))
+            buckle_modes = int(self.params.get('buckle_modes', 5))
+            buckle_mode_dim = str(self.params.get('buckle_mode_dim', '3d'))
+            element_order = int(self.params.get('element_order', 1))
+            stringer_brace_z = bool(self.params.get('stringer_brace_z', True))
+
+            mesh_size = 2.0
+            req_mesh = self.params.get('buckle_mesh_size', None)
+            if analysis_type == 'buckle':
+                if req_mesh is not None and float(req_mesh) > 0.0:
+                    mesh_size = float(req_mesh)
+                else:
+                    if element_order == 2:
+                        mesh_size = max(3.5, min(9.0, float(chord) / 120.0))
+                    else:
+                        mesh_size = max(2.5, min(6.0, float(chord) / 160.0))
 
             self._safe_emit(self.status, "Generating Mesh & INP...")
             inp_path = self.engine.generate_fea_model(
                 poly, spar_centers, chord, mat_props, thick,
+                mesh_size=mesh_size,
                 stringer_pts_list=stringer_pts_list,
                 stringer_params=stringer_params,
                 plank_poly=plank_poly,
@@ -174,9 +200,18 @@ class AnalysisWorker(QObject):
                 chord_ref_pts=chord_ref_pts,
                 rib_cap_pts_list=rc_cap_pts_list,
                 rib_cap_params=rc_params,
+                adhesive_params=adh_params,
+                analysis_type=analysis_type,
+                buckle_modes=buckle_modes,
+                buckle_mode_dim=buckle_mode_dim,
+                element_order=element_order,
+                stringer_brace_z=stringer_brace_z,
             )
 
-            self._safe_emit(self.status, "Running CalculiX...")
+            self._safe_emit(
+                self.status,
+                "Running CalculiX Buckling (*BUCKLE)..." if analysis_type == 'buckle' else "Running CalculiX..."
+            )
             import subprocess
             from core.solver_locator import find_ccx, get_ccx_guide
             ccx_bin = find_ccx()
@@ -201,7 +236,6 @@ class AnalysisWorker(QObject):
                 raise RuntimeError(f"CalculiX finished but no .dat file was produced.\nLog:\n{res.stdout[-500:]}")
 
             self._safe_emit(self.status, "Parsing results...")
-            disp, stress, rf = self.engine.parse_dat_results(dat_path)
             try:
                 loads = self.engine.parse_inp_loads(inp_path)
             except Exception:
@@ -216,22 +250,44 @@ class AnalysisWorker(QObject):
                 )
             if self.params['str_enabled']:
                 mat_parts.append(f"Str E={self.params['str_E']:g}MPa")
+            if self.params.get('adh_enabled', True):
+                mat_parts.append(f"Adh E={self.params.get('adh_E', 5.0):g}MPa (t={self.params.get('adh_thick', 1.0):g}mm)")
             if aero_out is not None:
                 am = aero_out['meta']
                 mat_parts.append(
                     f"Aero({am['solver']}: V={am['velocity_ms']:g}m/s, AoA={am['aoa_eff_deg']:g}deg, CL={am['cl']:.2f}, {am['load_factor_g']:g}G)"
                 )
 
-            self._safe_emit(self.finished, {
-                'disp': disp,
-                'stress': stress,
-                'rf': rf,
-                'loads': loads,
-                'allow_stress': self.params['allow_stress'],
-                'thick': thick,
-                'mat_summary': ", ".join(mat_parts),
-                'aero_out': aero_out,
-            })
+            if analysis_type == 'buckle':
+                buckle_res = self.engine.parse_buckle_dat_results(dat_path)
+                dim_lbl = "S6" if (buckle_mode_dim == '3d' and element_order == 2) else (
+                    "S3" if buckle_mode_dim == '3d' else ("CPS6" if element_order == 2 else "CPS3")
+                )
+                mat_parts.append(f"Buckle({dim_lbl}, h={mesh_size:.1f}mm)")
+                self._safe_emit(self.finished, {
+                    'analysis_type': 'buckle',
+                    'buckle_res': buckle_res,
+                    'rf': buckle_res.get('pre_rf', {}),
+                    'loads': loads,
+                    'allow_stress': self.params['allow_stress'],
+                    'thick': thick,
+                    'mat_summary': ", ".join(mat_parts),
+                    'aero_out': aero_out,
+                    'load_factor_g': aero_out['meta']['load_factor_g'] if aero_out is not None else None,
+                })
+            else:
+                disp, stress, rf = self.engine.parse_dat_results(dat_path)
+                self._safe_emit(self.finished, {
+                    'analysis_type': 'static',
+                    'disp': disp,
+                    'stress': stress,
+                    'rf': rf,
+                    'loads': loads,
+                    'allow_stress': self.params['allow_stress'],
+                    'thick': thick,
+                    'mat_summary': ", ".join(mat_parts),
+                    'aero_out': aero_out,
+                })
         except Exception as e:
             self._safe_emit(self.error, str(e))
 
@@ -269,6 +325,10 @@ class PySideFEAWindow(QDialog):
         self.last_rf = None
         self.last_loads = None
         self.last_mat_summary = ""
+        self.last_buckle_res = None
+        self.last_buckle_thick = 5.0
+        self.last_buckle_load_factor_g = None
+        self.last_analysis_type = 'static'
 
         apply_app_theme(widget=self)
         self._build_ui()
@@ -646,7 +706,80 @@ class PySideFEAWindow(QDialog):
         lay_rc.addWidget(self.txt_rc_width)
         grid.addWidget(h_rc, 8, 2, 1, 3)
 
-        # Action bar
+        # Spar Adhesive Layer Checkbox & inputs
+        self.chk_adh = QCheckBox("Model Spar Adhesive Layer (Elastic)")
+        self.chk_adh.setChecked(True)
+        self.chk_adh.setToolTip("桁穴を完全剛体固定せず、面積重み付け弾性接着層 (SPRING1: E/Thick) として境界での応力発散を防ぎます")
+        grid.addWidget(self.chk_adh, 9, 0, 1, 2)
+
+        h_adh = QWidget()
+        lay_adh = QHBoxLayout(h_adh)
+        lay_adh.setContentsMargins(0, 0, 0, 0)
+        lay_adh.setSpacing(6)
+        lay_adh.addWidget(QLabel("Adh E (MPa):"))
+        self.txt_adh_E = QLineEdit("5")
+        self.txt_adh_E.setFixedWidth(65)
+        self.txt_adh_E.setToolTip("桁接着層の実効弾性率 (MPa)")
+        lay_adh.addWidget(self.txt_adh_E)
+        lay_adh.addWidget(QLabel("Thick (mm):"))
+        self.txt_adh_thick = QLineEdit("1")
+        self.txt_adh_thick.setFixedWidth(50)
+        self.txt_adh_thick.setToolTip("桁接着層の実効厚み (mm) [ばね剛性/面積 = E / Thick]")
+        lay_adh.addWidget(self.txt_adh_thick)
+        grid.addWidget(h_adh, 9, 2, 1, 3)
+
+        # Analysis Type & Buckling Options (Row 10)
+        grid.addWidget(QLabel("Analysis Type:"), 10, 0, Qt.AlignRight)
+        h_atype = QWidget()
+        lay_atype = QHBoxLayout(h_atype)
+        lay_atype.setContentsMargins(0, 0, 0, 0)
+        lay_atype.setSpacing(8)
+        self.combo_analysis_type = QComboBox()
+        self.combo_analysis_type.addItems([
+            "Static Stress (静的応力・変位)",
+            "Buckling (線形座屈解析 *BUCKLE)",
+        ])
+        self.combo_analysis_type.setToolTip("通常の静的応力解析 または 線形固有値座屈解析 (*BUCKLE) を切り替え")
+        self.combo_analysis_type.currentIndexChanged.connect(self._on_analysis_type_changed)
+        lay_atype.addWidget(self.combo_analysis_type)
+
+        self.buckle_panel = QWidget()
+        lay_bk = QHBoxLayout(self.buckle_panel)
+        lay_bk.setContentsMargins(0, 0, 0, 0)
+        lay_bk.setSpacing(6)
+        lay_bk.addWidget(QLabel("Model:"))
+        self.combo_buckle_model = QComboBox()
+        self.combo_buckle_model.addItem("3D Shell S3 (面外+面内・高速)", ("3d", 1))
+        self.combo_buckle_model.addItem("3D Shell S6 (面外+面内・2次高精度)", ("3d", 2))
+        self.combo_buckle_model.addItem("In-Plane CPS3 (面内座屈のみ)", ("inplane", 1))
+        self.combo_buckle_model.addItem("In-Plane CPS6 (面内・2次高精度)", ("inplane", 2))
+        self.combo_buckle_model.setToolTip("3D Shell は薄肉リブの面外座屈＋面内座屈を両方捉えます。2次要素(S6/CPS6)は高精度ですが計算時間が増えます。")
+        lay_bk.addWidget(self.combo_buckle_model)
+
+        lay_bk.addWidget(QLabel("Modes:"))
+        self.spin_buckle_modes = QSpinBox()
+        self.spin_buckle_modes.setRange(1, 20)
+        self.spin_buckle_modes.setValue(5)
+        self.spin_buckle_modes.setFixedWidth(52)
+        lay_bk.addWidget(self.spin_buckle_modes)
+
+        lay_bk.addWidget(QLabel("Mesh (mm):"))
+        self.txt_buckle_mesh = QLineEdit("Auto")
+        self.txt_buckle_mesh.setFixedWidth(54)
+        self.txt_buckle_mesh.setToolTip("Auto または 任意のメッシュサイズ (mm)。S6で重すぎる場合は 6〜10mm を指定してください。")
+        lay_bk.addWidget(self.txt_buckle_mesh)
+
+        self.chk_buckle_str_z = QCheckBox("Stringers Brace Z")
+        self.chk_buckle_str_z.setChecked(True)
+        self.chk_buckle_str_z.setToolTip("ストリンガーが有効な場合、リブ切欠部でZ方向軸剛性 k_z=EA(1/a+1/b) による面外拘束を付与します")
+        lay_bk.addWidget(self.chk_buckle_str_z)
+        lay_bk.addStretch()
+
+        self.buckle_panel.setVisible(False)
+        lay_atype.addWidget(self.buckle_panel, stretch=1)
+        grid.addWidget(h_atype, 10, 1, 1, 4)
+
+        # Action bar (Row 11)
         h_act = QWidget()
         lay_act = QHBoxLayout(h_act)
         lay_act.setContentsMargins(0, 0, 0, 0)
@@ -676,6 +809,13 @@ class PySideFEAWindow(QDialog):
         self.chk_fix_color.toggled.connect(self._replot)
         lay_act.addWidget(self.chk_fix_color)
 
+        self.chk_buckle_z_proj = QCheckBox("2.5D Z-Proj")
+        self.chk_buckle_z_proj.setChecked(True)
+        self.chk_buckle_z_proj.setVisible(False)
+        self.chk_buckle_z_proj.setToolTip("面外座屈変形 (±Z) を斜め投影で立体表示")
+        self.chk_buckle_z_proj.toggled.connect(self._replot)
+        lay_act.addWidget(self.chk_buckle_z_proj)
+
         from core.solver_locator import find_ccx, get_ccx_guide
         ccx_found = find_ccx()
         if ccx_found:
@@ -697,7 +837,7 @@ class PySideFEAWindow(QDialog):
         btn_fit.clicked.connect(lambda: self.canvas.fit_to_data())
         lay_act.addWidget(btn_fit)
 
-        grid.addWidget(h_act, 9, 0, 1, 5)
+        grid.addWidget(h_act, 11, 0, 1, 5)
         root_lay.addWidget(grp_ctrl)
 
         for w in [self.txt_aero_v, self.txt_aero_aoa, self.txt_aero_nz, self.txt_aero_rho, self.txt_plank_w, self.txt_thick]:
@@ -706,7 +846,7 @@ class PySideFEAWindow(QDialog):
         self.chk_aero_washout.toggled.connect(self._update_aero_hint)
         self._update_aero_hint()
 
-        # 2. 接着接合部せん断応力 & リブキャップ応力パネル
+        # 2. 接着接合部せん断応力 & リブキャップ応力 & 座屈結果パネル
         self.grp_rf = QGroupBox("Adhesive Joint Stress (Spar) && Components")
         lay_rf = QGridLayout(self.grp_rf)
         lay_rf.setContentsMargins(10, 10, 10, 6)
@@ -716,11 +856,35 @@ class PySideFEAWindow(QDialog):
         lay_rf.addWidget(self.lbl_rf_main, 0, 0)
         lay_rf.addWidget(self.lbl_rf_rear, 0, 1)
         lay_rf.addWidget(self.lbl_rc_stress, 0, 2)
+
+        self.buckle_result_bar = QWidget()
+        lay_br = QHBoxLayout(self.buckle_result_bar)
+        lay_br.setContentsMargins(0, 2, 0, 0)
+        lay_br.setSpacing(10)
+        lay_br.addWidget(QLabel("Buckling Mode:"))
+        self.combo_buckle_mode = QComboBox()
+        self.combo_buckle_mode.setMinimumWidth(290)
+        self.combo_buckle_mode.currentIndexChanged.connect(self._on_buckle_mode_changed)
+        lay_br.addWidget(self.combo_buckle_mode)
+
+        self.lbl_buckle_summary = QLabel("Critical Buckling Factor λ: -")
+        self.lbl_buckle_summary.setStyleSheet("font-weight: bold;")
+        lay_br.addWidget(self.lbl_buckle_summary, stretch=1)
+        self.buckle_result_bar.setVisible(False)
+        lay_rf.addWidget(self.buckle_result_bar, 1, 0, 1, 3)
+
         root_lay.addWidget(self.grp_rf)
 
         # 3. PySide6 ネイティブ QPainter FEA ビューポート
         self.canvas = FEACanvasWidget()
         root_lay.addWidget(self.canvas, stretch=1)
+
+    def _on_analysis_type_changed(self, idx: int):
+        is_buckle = (idx == 1)
+        self.buckle_panel.setVisible(is_buckle)
+        self.chk_fix_color.setVisible(not is_buckle)
+        self.chk_buckle_z_proj.setVisible(is_buckle)
+        self.btn_run.setText("Run Buckling Analysis" if is_buckle else "Run Analysis")
 
     def _on_load_mode_changed(self, idx: int):
         is_aero = (idx == 1)
@@ -877,8 +1041,26 @@ class PySideFEAWindow(QDialog):
             QMessageBox.critical(self, "Error", "Please select a valid CSV file.")
             return
 
+        is_buckle = (self.combo_analysis_type.currentIndex() == 1)
+        b_dim, b_order = self.combo_buckle_model.currentData() or ("3d", 1)
+        b_mesh_txt = self.txt_buckle_mesh.text().strip()
+        if is_buckle and b_mesh_txt and b_mesh_txt.lower() != "auto":
+            try:
+                b_mesh_val = self._parse_float_strict(self.txt_buckle_mesh, "Buckle Mesh Size", 0.5)
+            except ValueError as e:
+                QMessageBox.warning(self, "Invalid Parameter", str(e))
+                return
+        else:
+            b_mesh_val = None
+
         try:
             params = {
+                'analysis_type': 'buckle' if is_buckle else 'static',
+                'buckle_mode_dim': b_dim,
+                'element_order': b_order,
+                'buckle_modes': int(self.spin_buckle_modes.value()),
+                'buckle_mesh_size': b_mesh_val,
+                'stringer_brace_z': self.chk_buckle_str_z.isChecked(),
                 'load_mode': 'aero' if is_aero else 'csv',
                 'csv_path': csv_path,
                 'aero_cfg': self._collect_aero_params() if is_aero else None,
@@ -897,6 +1079,9 @@ class PySideFEAWindow(QDialog):
                 'rc_E': self._parse_float_strict(self.txt_rc_E, "Rib Cap E", 1e-6) if self.chk_rc.isChecked() else self._safe_float(self.txt_rc_E, 70000.0),
                 'rc_thick': self._parse_float_strict(self.txt_rc_thick, "Rib Cap Thick", 1e-6) if self.chk_rc.isChecked() else self._safe_float(self.txt_rc_thick, 0.2),
                 'rc_width': self._parse_float_strict(self.txt_rc_width, "Rib Cap Width", 1e-6) if self.chk_rc.isChecked() else self._safe_float(self.txt_rc_width, 6.0),
+                'adh_enabled': self.chk_adh.isChecked(),
+                'adh_E': self._parse_float_strict(self.txt_adh_E, "Adhesive E", 1e-6) if self.chk_adh.isChecked() else self._safe_float(self.txt_adh_E, 5.0),
+                'adh_thick': self._parse_float_strict(self.txt_adh_thick, "Adhesive Thick", 1e-6) if self.chk_adh.isChecked() else self._safe_float(self.txt_adh_thick, 1.0),
             }
         except ValueError as e:
             QMessageBox.warning(self, "Invalid Parameter", str(e))
@@ -924,15 +1109,27 @@ class PySideFEAWindow(QDialog):
         self.btn_run.setEnabled(True)
         self.lbl_status.setText("Plotting results...")
         self.last_mat_summary = data.get('mat_summary', '')
+        self.last_analysis_type = data.get('analysis_type', 'static')
         aero_out = data.get('aero_out')
         if aero_out is not None:
             self.last_aero_result = aero_out
             self._format_aero_summary(aero_out)
-        self._plot_results(
-            data['disp'], data['stress'], data['rf'], data['loads'],
-            allow_stress=data['allow_stress'], thick=data['thick']
-        )
-        self.lbl_status.setText("Analysis Complete.")
+
+        if self.last_analysis_type == 'buckle':
+            self._plot_buckling_results(
+                data['buckle_res'],
+                loads=data.get('loads'),
+                thick=data['thick'],
+                load_factor_g=data.get('load_factor_g'),
+            )
+            self.lbl_status.setText("Buckling Analysis Complete.")
+        else:
+            self.buckle_result_bar.setVisible(False)
+            self._plot_results(
+                data['disp'], data['stress'], data['rf'], data['loads'],
+                allow_stress=data['allow_stress'], thick=data['thick']
+            )
+            self.lbl_status.setText("Analysis Complete.")
 
     def get_preset_data(self) -> dict:
         """機体諸元に関係ないFEA解析・物性値・空力条件パラメータを辞書形式で取得"""
@@ -946,6 +1143,9 @@ class PySideFEAWindow(QDialog):
             'plank_E': self._safe_float(self.txt_plank_E, 15.0),
             'rc_enabled': self.chk_rc.isChecked(),
             'rc_E': self._safe_float(self.txt_rc_E, 100000.0),
+            'adh_enabled': self.chk_adh.isChecked(),
+            'adh_E': self._safe_float(self.txt_adh_E, 5.0),
+            'adh_thick': self._safe_float(self.txt_adh_thick, 1.0),
             'load_mode': self.combo_load_mode.currentIndex(),
             'airspeed': self._safe_float(self.txt_aero_v, 8.0),
             'aoa': self._safe_float(self.txt_aero_aoa, 3.0),
@@ -957,6 +1157,12 @@ class PySideFEAWindow(QDialog):
             'show_rf': self.chk_rf.isChecked(),
             'disp_scale': self.combo_scale.currentIndex(),
             'fix_color': self.chk_fix_color.isChecked(),
+            'analysis_type': self.combo_analysis_type.currentIndex(),
+            'buckle_model': self.combo_buckle_model.currentIndex(),
+            'buckle_modes': int(self.spin_buckle_modes.value()),
+            'buckle_mesh': self.txt_buckle_mesh.text().strip() or "Auto",
+            'buckle_str_brace_z': self.chk_buckle_str_z.isChecked(),
+            'buckle_z_proj': self.chk_buckle_z_proj.isChecked(),
         }
 
     def apply_preset_data(self, data: dict):
@@ -981,6 +1187,12 @@ class PySideFEAWindow(QDialog):
             self.chk_rc.setChecked(bool(data['rc_enabled']))
         if 'rc_E' in data:
             self.txt_rc_E.setText(f"{float(data['rc_E']):g}")
+        if 'adh_enabled' in data:
+            self.chk_adh.setChecked(bool(data['adh_enabled']))
+        if 'adh_E' in data:
+            self.txt_adh_E.setText(f"{float(data['adh_E']):g}")
+        if 'adh_thick' in data:
+            self.txt_adh_thick.setText(f"{float(data['adh_thick']):g}")
         if 'load_mode' in data:
             idx = int(data['load_mode'])
             if 0 <= idx < self.combo_load_mode.count():
@@ -1009,6 +1221,22 @@ class PySideFEAWindow(QDialog):
                 self.combo_scale.setCurrentIndex(idx)
         if 'fix_color' in data:
             self.chk_fix_color.setChecked(bool(data['fix_color']))
+        if 'analysis_type' in data:
+            idx = int(data['analysis_type'])
+            if 0 <= idx < self.combo_analysis_type.count():
+                self.combo_analysis_type.setCurrentIndex(idx)
+        if 'buckle_model' in data:
+            idx = int(data['buckle_model'])
+            if 0 <= idx < self.combo_buckle_model.count():
+                self.combo_buckle_model.setCurrentIndex(idx)
+        if 'buckle_modes' in data:
+            self.spin_buckle_modes.setValue(int(data['buckle_modes']))
+        if 'buckle_mesh' in data:
+            self.txt_buckle_mesh.setText(str(data['buckle_mesh']))
+        if 'buckle_str_brace_z' in data:
+            self.chk_buckle_str_z.setChecked(bool(data['buckle_str_brace_z']))
+        if 'buckle_z_proj' in data:
+            self.chk_buckle_z_proj.setChecked(bool(data['buckle_z_proj']))
         self._update_aero_hint()
 
     def save_preset(self):
@@ -1059,36 +1287,20 @@ class PySideFEAWindow(QDialog):
                 disp_scale_mode=self.combo_scale.currentText(),
                 fix_color=self.chk_fix_color.isChecked(),
                 show_rf_arrows=self.chk_rf.isChecked(),
-                allow_stress=allow_s
+                allow_stress=allow_s,
+                buckle_z_proj=self.chk_buckle_z_proj.isChecked(),
             )
 
-    def _plot_results(self, disp, stress, rf, loads=None, allow_stress=0.3, thick=5.0):
-        self.last_disp = disp
-        self.last_stress = stress
-        self.last_rf = rf
-        self.last_loads = loads or {}
-
+    def _build_mesh_arrays(self):
         coords = self.engine.mesh_data['nodeCoords']
         tri_nodes = self.engine.mesh_data['triNodes']
         tags = self.engine.mesh_data['nodeTags']
-
-        ux = np.zeros(len(coords))
-        uy = np.zeros(len(coords))
         tag_to_idx = {int(tag): i for i, tag in enumerate(tags)}
-
-        for tag, (dx, dy, dz) in disp.items():
-            idx = tag_to_idx.get(int(tag))
-            if idx is not None:
-                ux[idx] = dx
-                uy[idx] = dy
-
         chord = (
             float(np.max(coords[:, 0]) - np.min(coords[:, 0]))
             if len(coords) > 0
             else (self.rib_params.get('chord', 100.0) if isinstance(self.rib_params, dict) else getattr(self.rib_params, 'chord', 100.0))
         )
-
-        # tag -> 0-based index への高速マッピング
         max_tag = int(np.max(tags)) if len(tags) > 0 else 0
         if len(tri_nodes) > 0 and max_tag >= int(np.max(tri_nodes)) and int(np.min(tri_nodes)) >= 0:
             lut = np.zeros(max_tag + 1, dtype=np.int32)
@@ -1100,6 +1312,140 @@ class PySideFEAWindow(QDialog):
             for i, row in enumerate(tri_nodes):
                 for j, t in enumerate(row):
                     tri_idx[i, j] = tag_to_idx.get(int(t), 0)
+        return coords, tri_idx, tags, tag_to_idx, chord
+
+    def _plot_buckling_results(self, buckle_res, loads=None, thick=5.0, load_factor_g=None):
+        self.last_buckle_res = buckle_res
+        self.last_loads = loads or {}
+        self.last_rf = buckle_res.get('pre_rf', {})
+        self.last_buckle_thick = float(thick)
+        self.last_buckle_load_factor_g = load_factor_g
+
+        modes = buckle_res.get('modes', {})
+        self.combo_buckle_mode.blockSignals(True)
+        self.combo_buckle_mode.clear()
+
+        pos_factors = [m['factor'] for m in modes.values() if m.get('factor', 0.0) > 0.0]
+        crit_pos = min(pos_factors) if pos_factors else None
+        first_pos_idx = None
+
+        for idx_i, m_no in enumerate(sorted(modes.keys())):
+            m = modes[m_no]
+            fac = float(m.get('factor', 0.0))
+            kind_jp = "面外" if m.get('kind') == 'out_of_plane' else "面内"
+            warn = " ⚠座屈危険" if (0.0 < fac < 1.0) else (" (逆荷重)" if fac < 0.0 else "")
+            self.combo_buckle_mode.addItem(f"Mode {m_no}: λ = {fac:.3f} [{kind_jp}]{warn}", m_no)
+            if first_pos_idx is None and fac > 0.0:
+                first_pos_idx = idx_i
+
+        if first_pos_idx is not None:
+            self.combo_buckle_mode.setCurrentIndex(first_pos_idx)
+        self.combo_buckle_mode.blockSignals(False)
+
+        if crit_pos is not None:
+            g_note = f" → 座屈限界荷重 ≈ {crit_pos * float(load_factor_g):.2f} G (負荷 {float(load_factor_g):g} G 時)" if load_factor_g else ""
+            status_jp = "安全 (λ >= 1.0)" if crit_pos >= 1.0 else "座屈発生危険 (λ < 1.0)"
+            self.lbl_buckle_summary.setText(f"最小正座屈係数 λ_cr = {crit_pos:.3f} [{status_jp}]{g_note}")
+        elif modes:
+            first_m = modes[sorted(modes.keys())[0]]
+            self.lbl_buckle_summary.setText(f"最小固有値 λ = {first_m.get('factor', 0.0):.3f} (逆荷重方向のみ)")
+        else:
+            self.lbl_buckle_summary.setText("座屈モードが検出されませんでした。")
+
+        self.buckle_result_bar.setVisible(True)
+        self.lbl_rc_stress.setText("Rib Cap Max Axial Stress: (Buckling Mode)")
+        self._update_rf_labels(self.last_rf, thick)
+        if self.combo_buckle_mode.count() > 0:
+            self._display_buckle_mode(self.combo_buckle_mode.currentData(), reset_view=True)
+
+    def _on_buckle_mode_changed(self, idx: int):
+        if idx < 0 or not self.last_buckle_res:
+            return
+        m_no = self.combo_buckle_mode.itemData(idx)
+        if m_no is not None:
+            self._display_buckle_mode(m_no, reset_view=False)
+
+    def _display_buckle_mode(self, mode_no: int, reset_view: bool = False):
+        modes = (self.last_buckle_res or {}).get('modes', {})
+        m = modes.get(int(mode_no))
+        if m is None:
+            return
+        dmap = m.get('disp', {})
+        self.last_disp = dmap
+
+        coords, tri_idx, tags, tag_to_idx, chord = self._build_mesh_arrays()
+        ux = np.zeros(len(coords), dtype=float)
+        uy = np.zeros(len(coords), dtype=float)
+        uz = np.zeros(len(coords), dtype=float)
+        for tag, (dx, dy, dz) in dmap.items():
+            idx = tag_to_idx.get(int(tag))
+            if idx is not None:
+                ux[idx] = dx
+                uy[idx] = dy
+                uz[idx] = dz
+
+        u_tot = np.sqrt(ux**2 + uy**2 + uz**2)
+        max_tot = float(np.max(u_tot)) if len(u_tot) > 0 else 0.0
+        if max_tot > 1e-12:
+            ux /= max_tot
+            uy /= max_tot
+            uz /= max_tot
+            node_amp = u_tot / max_tot
+        else:
+            node_amp = np.zeros_like(u_tot)
+
+        if len(tri_idx) > 0:
+            elem_amp = np.mean(node_amp[tri_idx], axis=1)
+        else:
+            elem_amp = np.zeros(0, dtype=float)
+
+        rib_cap_pairs = self.engine.mesh_data.get('ribCapNodePairs', [])
+        self.canvas.set_results(
+            coords=coords,
+            tri_idx=tri_idx,
+            element_stress=elem_amp,
+            ux=ux,
+            uy=uy,
+            loads=self.last_loads,
+            rf=self.last_rf,
+            node_tags=tags,
+            node_stress=node_amp,
+            c_m=getattr(self.rib_result, 'c_m', None),
+            c_r=getattr(self.rib_result, 'c_r', None),
+            chord=chord,
+            allow_stress=1.0,
+            disp_scale_mode=self.combo_scale.currentText() if hasattr(self, 'combo_scale') else "Auto (15%)",
+            fix_color=False,
+            show_rf_arrows=self.chk_rf.isChecked() if hasattr(self, 'chk_rf') else True,
+            mat_summary=getattr(self, 'last_mat_summary', ''),
+            rib_cap_pairs=rib_cap_pairs,
+            reset_view=reset_view,
+            analysis_mode='buckle',
+            uz=uz,
+            buckle_meta={
+                'mode_no': m.get('mode_no', mode_no),
+                'factor': m.get('factor', 0.0),
+                'kind': m.get('kind', 'out_of_plane'),
+                'load_factor_g': self.last_buckle_load_factor_g,
+            },
+            buckle_z_proj=self.chk_buckle_z_proj.isChecked(),
+        )
+
+    def _plot_results(self, disp, stress, rf, loads=None, allow_stress=0.3, thick=5.0):
+        self.last_disp = disp
+        self.last_stress = stress
+        self.last_rf = rf
+        self.last_loads = loads or {}
+
+        coords, tri_idx, tags, tag_to_idx, chord = self._build_mesh_arrays()
+
+        ux = np.zeros(len(coords))
+        uy = np.zeros(len(coords))
+        for tag, (dx, dy, dz) in disp.items():
+            idx = tag_to_idx.get(int(tag))
+            if idx is not None:
+                ux[idx] = dx
+                uy[idx] = dy
 
         tri_tags = self.engine.mesh_data['triTags']
         element_stress = np.array([stress.get(int(t), 0.0) for t in tri_tags], dtype=float)

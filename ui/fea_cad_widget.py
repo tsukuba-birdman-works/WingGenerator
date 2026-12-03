@@ -94,11 +94,13 @@ class FEACanvasWidget(QWidget):
 
         # データ状態
         self.has_data = False
+        self.analysis_mode = 'static'  # 'static' | 'buckle'
         self.coords = None
         self.tri_idx = None
         self.element_stress = None
         self.ux = None
         self.uy = None
+        self.uz = None
         self.loads = {}
         self.rf = {}
         self.node_tags = None
@@ -110,6 +112,14 @@ class FEACanvasWidget(QWidget):
         self.max_d = 0.0
         self.max_s = 0.0
         self.min_sf = float('inf')
+
+        # 座屈表示用メタ
+        self.buckle_mode_no = 1
+        self.buckle_factor = 1.0
+        self.buckle_kind = 'out_of_plane'
+        self.buckle_z_proj = True
+        self.buckle_load_factor_g = None
+        self.buckle_z_ratio = 0.0
 
         # 表示オプション
         self.disp_scale_mode = "Auto (15%)"
@@ -178,13 +188,17 @@ class FEACanvasWidget(QWidget):
                     node_tags, node_stress, c_m, c_r, chord,
                     allow_stress=10.0, disp_scale_mode="Auto (15%)",
                     fix_color=False, show_rf_arrows=True, mat_summary="",
-                    rib_cap_pairs=None, reset_view=True):
-        """解析結果をセットし、描画用 QPainterPath キャッシュを構築"""
+                    rib_cap_pairs=None, reset_view=True,
+                    analysis_mode='static', uz=None, buckle_meta=None,
+                    buckle_z_proj=True):
+        """解析結果（静的応力 または 座屈モード）をセットし、描画用 QPainterPath キャッシュを構築"""
+        self.analysis_mode = str(analysis_mode or 'static')
         self.coords = np.asarray(coords, dtype=float)
         self.tri_idx = np.asarray(tri_idx, dtype=np.int32)
         self.element_stress = np.asarray(element_stress, dtype=float)
         self.ux = np.asarray(ux, dtype=float)
         self.uy = np.asarray(uy, dtype=float)
+        self.uz = np.asarray(uz, dtype=float) if uz is not None else np.zeros_like(self.ux)
         self.loads = loads or {}
         self.rf = rf or {}
         self.rib_cap_pairs = list(rib_cap_pairs) if rib_cap_pairs else []
@@ -199,11 +213,23 @@ class FEACanvasWidget(QWidget):
         self.fix_color = bool(fix_color)
         self.show_rf_arrows = bool(show_rf_arrows)
         self.mat_summary = mat_summary or ""
+        self.buckle_z_proj = bool(buckle_z_proj)
         self.has_data = len(self.coords) > 0 and len(self.tri_idx) > 0
 
-        self.max_d = float(np.max(np.hypot(self.ux, self.uy))) if len(self.ux) > 0 else 0.0
-        self.max_s = float(np.max(self.element_stress)) if len(self.element_stress) > 0 else 0.0
-        self.min_sf = self.allow_stress / self.max_s if self.max_s > 0 else float('inf')
+        if self.analysis_mode == 'buckle':
+            bm = buckle_meta or {}
+            self.buckle_mode_no = int(bm.get('mode_no', 1))
+            self.buckle_factor = float(bm.get('factor', 0.0))
+            self.buckle_kind = str(bm.get('kind', 'out_of_plane'))
+            self.buckle_load_factor_g = bm.get('load_factor_g', None)
+            self.buckle_z_ratio = float(bm.get('z_ratio', 0.0))
+            self.max_d = float(np.max(np.sqrt(self.ux**2 + self.uy**2 + self.uz**2))) if len(self.ux) > 0 else 1.0
+            self.max_s = float(np.max(self.element_stress)) if len(self.element_stress) > 0 else 1.0
+            self.min_sf = self.buckle_factor
+        else:
+            self.max_d = float(np.max(np.hypot(self.ux, self.uy))) if len(self.ux) > 0 else 0.0
+            self.max_s = float(np.max(self.element_stress)) if len(self.element_stress) > 0 else 0.0
+            self.min_sf = self.allow_stress / self.max_s if self.max_s > 0 else float('inf')
 
         # 元メッシュワイヤーフレームの QPainterPath を構築 (ユニークエッジ重複排除)
         self._build_orig_mesh_path()
@@ -218,7 +244,8 @@ class FEACanvasWidget(QWidget):
             self.update()
 
     def update_display_options(self, disp_scale_mode: str, fix_color: bool,
-                               show_rf_arrows: bool, allow_stress: float):
+                               show_rf_arrows: bool, allow_stress: float,
+                               buckle_z_proj: bool = None):
         """CalculiX の再計算なしで倍率・カラー・矢印表示を即座に切り替え"""
         if not self.has_data:
             return
@@ -226,7 +253,10 @@ class FEACanvasWidget(QWidget):
         self.fix_color = bool(fix_color)
         self.show_rf_arrows = bool(show_rf_arrows)
         self.allow_stress = float(allow_stress)
-        self.min_sf = self.allow_stress / self.max_s if self.max_s > 0 else float('inf')
+        if buckle_z_proj is not None:
+            self.buckle_z_proj = bool(buckle_z_proj)
+        if self.analysis_mode == 'static':
+            self.min_sf = self.allow_stress / self.max_s if self.max_s > 0 else float('inf')
         self._rebuild_visual_caches()
         self.update()
 
@@ -257,20 +287,28 @@ class FEACanvasWidget(QWidget):
 
     def _resolve_disp_scale(self) -> float:
         mode = self.disp_scale_mode
+        mult = None
         if "1x" in mode:
-            return 1.0
+            mult = 1.0
         elif "2x" in mode:
-            return 2.0
+            mult = 2.0
         elif "5x" in mode:
-            return 5.0
+            mult = 5.0
         elif "10x" in mode:
-            return 10.0
+            mult = 10.0
         elif "20x" in mode:
-            return 20.0
+            mult = 20.0
         elif "50x" in mode:
-            return 50.0
-        else:
+            mult = 50.0
+
+        if self.analysis_mode == 'buckle':
+            if mult is not None:
+                return (self.chord * 0.02 * mult) / max(self.max_d, 1e-6)
             return (self.chord * 0.15) / self.max_d if self.max_d > 1e-6 else 1.0
+
+        if mult is not None:
+            return mult
+        return (self.chord * 0.15) / self.max_d if self.max_d > 1e-6 else 1.0
 
     def _rebuild_visual_caches(self):
         """現在の倍率・カラー設定に合わせてコンター・ベクトルキャッシュを再構築"""
@@ -278,17 +316,28 @@ class FEACanvasWidget(QWidget):
             return
 
         self.disp_scale_val = self._resolve_disp_scale()
-        if self.fix_color:
+        if self.analysis_mode == 'buckle':
+            self.vmax_s = 1.0
+        elif self.fix_color:
             self.vmax_s = max(self.allow_stress, 1e-3)
         else:
             p98 = float(np.percentile(self.element_stress, 98)) if len(self.element_stress) > 0 else 0.0
             self.vmax_s = max(p98, self.allow_stress * 0.1, 1e-6)
 
-        new_ckey = (round(self.disp_scale_val, 6), round(self.vmax_s, 6))
+        new_ckey = (
+            self.analysis_mode,
+            bool(self.buckle_z_proj),
+            round(self.disp_scale_val, 6),
+            round(self.vmax_s, 6),
+        )
         if self._contour_cache_key != new_ckey or self._def_coords is None:
             def_c = self.coords[:, :2].copy()
             def_c[:, 0] += self.ux * self.disp_scale_val
             def_c[:, 1] += self.uy * self.disp_scale_val
+            if self.analysis_mode == 'buckle' and self.buckle_z_proj and self.uz is not None:
+                # 2.5D 斜め投影: 面外座屈モード(±Z)を斜め上・右にオフセットして立体的に可視化
+                def_c[:, 0] += 0.35 * self.uz * self.disp_scale_val
+                def_c[:, 1] += 0.68 * self.uz * self.disp_scale_val
             self._def_coords = def_c
 
             # コンター色を量子化して QPainterPath を構築
@@ -422,13 +471,18 @@ class FEACanvasWidget(QWidget):
                     self._rf_scatter.append((sx, sy, mag))
                     self.rf_vmax = max(self.rf_vmax, mag)
 
-        # 許容応力超過節点
-        exceed_idx = np.where(self.node_stress >= self.allow_stress)[0]
-        if len(exceed_idx) > 0:
-            self._exceed_pts = def_c[exceed_idx]
-            self.blink_visible = True
-            if not self._blink_timer.isActive():
-                self._blink_timer.start(500)
+        # 許容応力超過節点 (静的解析時のみ)
+        if self.analysis_mode == 'static':
+            exceed_idx = np.where(self.node_stress >= self.allow_stress)[0]
+            if len(exceed_idx) > 0:
+                self._exceed_pts = def_c[exceed_idx]
+                self.blink_visible = True
+                if not self._blink_timer.isActive():
+                    self._blink_timer.start(500)
+            else:
+                self._exceed_pts = None
+                if self._blink_timer.isActive():
+                    self._blink_timer.stop()
         else:
             self._exceed_pts = None
             if self._blink_timer.isActive():
@@ -535,9 +589,15 @@ class FEACanvasWidget(QWidget):
                 nearest = int(np.argmin(d2))
                 thresh = max(12.0 / self.scale, 8.0)
                 if d2[nearest] <= thresh ** 2:
-                    u_mag = float(math.hypot(self.ux[nearest], self.uy[nearest]))
-                    sig = float(self.node_stress[nearest])
-                    self.hover_info = f" | Node Disp: {u_mag:.3f} mm | Von Mises: {sig:.3f} MPa"
+                    if self.analysis_mode == 'buckle':
+                        uz_v = float(self.uz[nearest]) if self.uz is not None else 0.0
+                        uxy_v = float(math.hypot(self.ux[nearest], self.uy[nearest]))
+                        amp_v = float(self.node_stress[nearest])
+                        self.hover_info = f" | Mode |φ|={amp_v:.3f} (XY={uxy_v:.3f}, Z={uz_v:+.3f})"
+                    else:
+                        u_mag = float(math.hypot(self.ux[nearest], self.uy[nearest]))
+                        sig = float(self.node_stress[nearest])
+                        self.hover_info = f" | Node Disp: {u_mag:.3f} mm | Von Mises: {sig:.3f} MPa"
             self.update()
 
     def mouseReleaseEvent(self, event):
@@ -739,12 +799,37 @@ class FEACanvasWidget(QWidget):
     def _draw_static_hud(self, painter: QPainter, w: int, h: int):
         # 1. 上部中央〜左の統計タイトル
         mat_txt = f" | {self.mat_summary}" if self.mat_summary else ""
-        sf_str = f"{self.min_sf:.2f}" if math.isfinite(self.min_sf) else "inf"
-        line1 = f"Max Disp: {self.max_d:.3f} mm (Scale: {self.disp_scale_val:.2f}x) | Max Stress: {self.max_s:.3f} MPa"
-        line2 = f"Allowable: {self.allow_stress:.1f} MPa (Min SF: {sf_str}){mat_txt}"
+        if self.analysis_mode == 'buckle':
+            kind_lbl = "Out-of-Plane 面外" if self.buckle_kind == "out_of_plane" else "In-Plane 面内"
+            fac = self.buckle_factor
+            g_str = ""
+            if self.buckle_load_factor_g is not None and fac > 0.0:
+                g_cr = float(self.buckle_load_factor_g) * fac
+                g_str = f" (Cr. Load ≈ {g_cr:.2f} G under {float(self.buckle_load_factor_g):g} G)"
+            elif fac < 0.0:
+                g_str = " (Reverse Load Mode / 逆荷重側)"
+            if fac >= 1.0:
+                status_str = f"OK (Buckling SF = {fac:.3f} >= 1.0)"
+                line1_col = self.text_color
+            elif fac > 0.0:
+                status_str = f"CRITICAL (Buckling SF = {fac:.3f} < 1.0 - 座屈発生領域!)"
+                line1_col = QColor(248, 113, 113)
+            else:
+                status_str = f"Reverse Mode (λ = {fac:.3f})"
+                line1_col = self.text_color
+            line1 = f"Buckling Mode #{self.buckle_mode_no} [{kind_lbl}] | λ = {fac:.3f}{g_str}"
+            proj_lbl = "2.5D Z-Proj" if self.buckle_z_proj else "XY Planform"
+            line2 = f"{status_str} | View: {proj_lbl}{mat_txt}"
+            cbar_title = "Mode Amplitude |φ|"
+        else:
+            sf_str = f"{self.min_sf:.2f}" if math.isfinite(self.min_sf) else "inf"
+            line1 = f"Max Disp: {self.max_d:.3f} mm (Scale: {self.disp_scale_val:.2f}x) | Max Stress: {self.max_s:.3f} MPa"
+            line2 = f"Allowable: {self.allow_stress:.1f} MPa (Min SF: {sf_str}){mat_txt}"
+            line1_col = self.text_color
+            cbar_title = "Von Mises Stress (MPa)"
 
         painter.setFont(QFont("Sans-serif", 10, QFont.Bold))
-        painter.setPen(self.text_color)
+        painter.setPen(line1_col)
         painter.drawText(14, 24, line1)
         painter.setFont(QFont("Sans-serif", 9))
         painter.setPen(self.subtext_color)
@@ -782,7 +867,7 @@ class FEACanvasWidget(QWidget):
         painter.rotate(-90)
         painter.setFont(QFont("Sans-serif", 8, QFont.Bold))
         painter.setPen(self.subtext_color)
-        painter.drawText(QRectF(-80, -10, 160, 16), Qt.AlignCenter, "Von Mises Stress (MPa)")
+        painter.drawText(QRectF(-80, -10, 160, 16), Qt.AlignCenter, cbar_title)
         painter.restore()
 
         # 3. 左下凡例

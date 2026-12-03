@@ -13,6 +13,7 @@ DEFAULT_MATERIAL_PROPS = {
     # フォーム材
     'foam_volume_density':    0.030,  # g/cm³  (スタイロフォーム)
     'foam_skin_area_density': 50.0,   # g/m²   (溶融スキン)
+    'sheet_plank_volume_density': 0.050,  # g/cm³ (エスレンシート等)
 
     # 主桁（どちらかのモードで使用）
     'main_spar_mode':         '固定重量',   # 'weight' or 'linear_density'
@@ -51,8 +52,10 @@ PART_CATEGORY = {
     'Ribs':           'ribs',
     'TE_Skin':        'te_skin',
     'Plank_Skin':     'plank_skin',
+    'Plank_Sheet':    'plank_sheet',
     'Main_Spar':      'main_spar',
     'Front_Spar':     'front_spar',
+    'Front_Spar_2':   'front_spar',
     'Rear_Spar':      'rear_spar',
     'Stringer_':      'stringer',
     'Connector_':     'connector',
@@ -63,10 +66,12 @@ PART_CATEGORY = {
     'TE_Cap_':        'te_cap',
     'Rib_Cap':        'rib_cap',
     'TE_Balsa':       'te_balsa',
+    'Spar_Balsa':     'spar_balsa',
     'Film_Skin':      'film',
     'JointSleeve_':   'joint_sleeve',
     'Bolt1_Spacer_':  'spacer',
     'Bolt2_Spacer_':  'spacer',
+    'CustomPart_':    'custom_part',
 }
 
 
@@ -164,6 +169,8 @@ class WeightCalculator:
 
         rho_foam = mat_props.get('foam_volume_density', 0.030)
         sigma_skin = mat_props.get('foam_skin_area_density', 50.0)
+        rho_sheet = mat_props.get('sheet_plank_volume_density', 0.050)
+        rho_balsa = mat_props.get('te_balsa_volume_density', 0.15)
         rho_ct = mat_props.get('carbon_tube_volume_density', 1.6)
         rho_str = mat_props.get('stringer_volume_density', 0.5)
         lam_xb = mat_props.get('xbrace_linear_density', 1.5)
@@ -177,9 +184,13 @@ class WeightCalculator:
         if 'ribs' in category_data:
             d = category_data['ribs']
             w = d['volume_cm3'] * rho_foam + d['area_m2'] * sigma_skin
+            note_ribs = 'V×ρ + A×σ_skin'
+            if extra_analytics and 'rib_truss_avg_reduction_pct' in extra_analytics:
+                avg_red = float(extra_analytics['rib_truss_avg_reduction_pct'])
+                note_ribs += f" (トラス面積削減 平均 {avg_red:.1f}%)"
             results.append(_row('Ribs', 'ribs', 'リブ (Foam + Skin)',
                                 f"V={d['volume_cm3']:.2f}cm³, A={d['area_m2']*1e4:.1f}cm²",
-                                w, 'V×ρ + A×σ_skin'))
+                                w, note_ribs))
 
         # TE_Skin: 体積×体積密度 + 表面積×溶融スキン面密度
         if 'te_skin' in category_data:
@@ -197,12 +208,50 @@ class WeightCalculator:
                                 f"V={d['volume_cm3']:.2f}cm³, A={d['area_m2']*1e4:.1f}cm²",
                                 w, 'V×ρ + A×σ_skin'))
 
+        # Plank_Sheet: シートプランク (材質に応じた体積密度)
+        if 'plank_sheet' in category_data:
+            d = category_data['plank_sheet']
+            mat_sheet = str(wing_params.get('mat_plank_sheet', 'Ethylene Sheet (White)') or 'Ethylene Sheet (White)')
+            if mat_sheet == 'Styrofoam (Blue)':
+                w = d['volume_cm3'] * rho_foam + d['area_m2'] * sigma_skin
+                note_sheet = 'V×ρ_foam + A×σ_skin (Styrofoam)'
+            elif mat_sheet == 'Wood (Brown)':
+                w = d['volume_cm3'] * rho_balsa
+                note_sheet = f"V×ρ_balsa ({rho_balsa:.3f}g/cm³)"
+            else:
+                w = d['volume_cm3'] * rho_sheet
+                note_sheet = f"V×ρ_sheet ({mat_sheet})"
+            results.append(_row('Plank_Sheet', 'plank_sheet', 'シートプランク (Sheet Plank)',
+                                f"V={d['volume_cm3']:.2f}cm³, A={d['area_m2']*1e4:.1f}cm²",
+                                w, note_sheet))
+
         # Main Spar: 解析的計算
         main_spar_mode = mat_props.get('main_spar_mode', 'weight')
         if True:
             if main_spar_mode in ['weight', '固定重量']:
-                w = mat_props.get('main_spar_weight_g', 0.0)
-                results.append(_row('Main_Spar', 'main_spar', '主桁 (Main Spar)', f"{w:.2f} g", w, '固定重量'))
+                wing_spar_w = 0.0
+                try:
+                    raw_w = wing_params.get('main_spar_weight_g', 0.0)
+                    if raw_w not in (None, ''):
+                        wing_spar_w = float(raw_w)
+                except (ValueError, TypeError):
+                    wing_spar_w = 0.0
+
+                if mat_props.get('use_wing_spar_weight', False):
+                    w = wing_spar_w
+                    note_ms = '各翼設定 (固定重量)'
+                else:
+                    prop_w = float(mat_props.get('main_spar_weight_g', 0.0) or 0.0)
+                    if prop_w > 0.0:
+                        w = prop_w
+                        note_ms = '固定重量 (翼設定反映)' if (wing_spar_w > 0.0 and abs(prop_w - wing_spar_w) < 1e-3) else '固定重量'
+                    elif wing_spar_w > 0.0:
+                        w = wing_spar_w
+                        note_ms = '翼設定 (固定重量)'
+                    else:
+                        w = 0.0
+                        note_ms = '固定重量'
+                results.append(_row('Main_Spar', 'main_spar', '主桁 (Main Spar)', f"{w:.2f} g", w, note_ms))
             else:
                 rho_lin = mat_props.get('main_spar_linear_density', 100.0)
                 span_m = extra_analytics.get('main_spar_span_mm', 0.0)/1000.0 if extra_analytics else 0.0
@@ -226,8 +275,8 @@ class WeightCalculator:
                     
                 results.append(_row('Main_Spar', 'main_spar', '主桁 (Main Spar)', label_txt, w, '線密度 × L'))
 
-        # Front Spar: 0g
-        results.append(_row('Front_Spar', 'front_spar', '前桁 (Front Spar)',
+        # Align Spar (位置合わせスパ): 0g
+        results.append(_row('Front_Spar', 'front_spar', '位置合わせスパ (Align Spar)',
                             '0g（計算対象外）', 0.0, '固定0g'))
 
         # Rear Spar: 体積×密度 (または解析的計算)
@@ -370,6 +419,20 @@ class WeightCalculator:
             results.append(_row('TE_Balsa', 'te_balsa', '後縁バルサ',
                                 f"V={d['volume_cm3']:.2f}cm³",
                                 w, 'V×ρ_balsa'))
+        if 'spar_balsa' in category_data:
+            d = category_data['spar_balsa']
+            w = d['volume_cm3'] * rho_balsa
+            results.append(_row('Spar_Balsa', 'spar_balsa', '桁穴バルサ',
+                                f"V={d['volume_cm3']:.2f}cm³",
+                                w, 'V×ρ_balsa'))
+        if 'custom_part' in category_data:
+            d = category_data['custom_part']
+            # 材質別密度の簡易推定 (デフォルトは CFRP 密度)
+            rho_cp = mat_props.get('cfrp_volume_density', 1.55)
+            w = d['volume_cm3'] * rho_cp
+            results.append(_row('CustomParts', 'custom_part', '外部DXFパーツ',
+                                f"V={d['volume_cm3']:.2f}cm³",
+                                w, 'V×ρ'))
 
         # --- 解析的計算（3Dなし）---
         # 両面テープ: (Σリブ周長 + 後縁長×3) × 線密度

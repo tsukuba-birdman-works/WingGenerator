@@ -7,9 +7,12 @@ import os
 import sys
 from typing import Dict
 
-from PySide6.QtCore import QObject, Signal, Qt
+from PySide6.QtCore import QObject, Signal, Qt, QLoggingCategory
 from PySide6.QtGui import QColor, QPalette, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+
+if sys.platform.startswith("linux"):
+    QLoggingCategory.setFilterRules("qt.qpa.wayland.textinput.warning=false")
 
 _PREF_PATH = os.path.expanduser("~/.config/ribgenerator_ui_theme.json")
 

@@ -34,7 +34,7 @@ class PySideLauncherWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WingGenerator - Ver.1.2.3 (Mode Select)")
+        self.setWindowTitle("WingGenerator - Ver.1.3.4 (Mode Select)")
         self.setWindowIcon(get_app_icon())
         self.resize(1020, 270)
         self.setMinimumSize(940, 230)
@@ -116,14 +116,14 @@ class PySideLauncherWindow(QMainWindow):
         )
         btn_layout.addWidget(btn_fin)
 
-        # 4. Weight Calculator
-        btn_weight = make_btn(
-            "Weight Calculator\n(主翼重量・剛性計算)",
+        # 4. Full Wing Assembly Mode
+        btn_full_wing = make_btn(
+            "Full Wing Gen\n(全翼統合・上反角)",
             ("#3a260a", "#4d330e", "#f59e0b", "#f8fafc"),
             ("#fff3cd", "#ffeeba", "#fbbf24", "#0f172a"),
-            self.launch_weight_calc
+            self.launch_full_wing
         )
-        btn_layout.addWidget(btn_weight)
+        btn_layout.addWidget(btn_full_wing)
 
         layout.addLayout(btn_layout)
         layout.addStretch()
@@ -173,10 +173,10 @@ class PySideLauncherWindow(QMainWindow):
         win.show()
         self._active_windows.append(win)
 
-    def launch_weight_calc(self):
-        """Weight Calculator (PySide6) を起動"""
-        from ui.pyside_weight_window import PySideWeightWindow
-        win = PySideWeightWindow()
+    def launch_full_wing(self):
+        """Full Wing Assembly Mode (PySide6) を起動"""
+        from ui.pyside_full_wing_mode import PySideFullWingWindow
+        win = PySideFullWingWindow()
         win.show()
         self._active_windows.append(win)
 

@@ -24,6 +24,7 @@ class WingDXFExporter:
             'dxf_layer_plank': self.p.get('dxf_layer_plank', True),
             'dxf_layer_te_part': self.p.get('dxf_layer_te_part', True),
             'dxf_layer_te_balsa': self.p.get('dxf_layer_te_balsa', True),
+            'dxf_layer_spar_balsa': self.p.get('dxf_layer_spar_balsa', True),
             'dxf_layer_jig_outline': self.p.get('dxf_layer_jig_outline', True)
         }
         selections = self.p.get('dxf_selections', {})
@@ -33,7 +34,8 @@ class WingDXFExporter:
         export_ribs = output_target in ('すべて', 'All', 'リブ', 'リブのみ', 'Ribs', 'Ribs only', 'リブ全種')
         export_carbon = output_target in ('すべて', 'All', 'リブ全種', 'カーボン', 'カーボンのみ', 'Carbon', 'Carbon only')
         export_jigs = output_target in ('すべて', 'All', 'ジグ', 'ジグのみ', 'Jigs', 'Jigs only')
-        export_te_balsa = output_target in ('すべて', 'All', 'バルサ', 'バルサのみ', '後縁バルサ', 'TE Balsa')
+        export_te_balsa = output_target in ('すべて', 'All', 'バルサ', 'バルサのみ', '後縁バルサ', '後縁バルサのみ', 'TE Balsa')
+        export_spar_balsa = output_target in ('すべて', 'All', 'バルサ', 'バルサのみ', '桁穴バルサ', '桁穴バルサのみ', 'Spar Balsa')
         
         # 見積もり総数
         total_items = 0
@@ -46,6 +48,8 @@ class WingDXFExporter:
             if jig_str:
                 total_items += len([v for v in str(jig_str).split(',') if v.strip()])
         if export_te_balsa and self.p.get('te_balsa_act', False):
+            total_items += len(self.p.get('y_positions', []))
+        if export_spar_balsa and (self.p.get('main_spar_balsa_act', False) or self.p.get('rear_spar_balsa_act', False)):
             total_items += len(self.p.get('y_positions', []))
         total_items = max(1, total_items)
 
@@ -68,6 +72,7 @@ class WingDXFExporter:
         effective_joint = 0.0
 
         # 1. 通常リブのエクスポート
+        total_ribs = len(self.p['y_positions'])
         if export_ribs:
             for i, y_local in enumerate(self.p['y_positions']):
                 key = f"rib___{i}"
@@ -76,7 +81,8 @@ class WingDXFExporter:
                 if progress_callback:
                     progress_callback(exported_count + 1, total_items, f"DXF リブ {i+1} 出力中...")
                     
-                res = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
+                t_this = self.engine.get_rib_thickness_at_index(self.p, i, total_ribs, y_local)
+                res = self._generate_rib_at_y(y_local, i, t_this)
                 y_global = y_local
                 filename = f"{prefix}No.{i}_Y{y_global:.1f}mm.dxf"
                 filepath = os.path.join(dir_path, filename)
@@ -114,7 +120,18 @@ class WingDXFExporter:
                     progress_callback(exported_count + 1, total_items, f"DXF カーボンリブ 出力中...")
                     
                 te_cut_override = self.p['te_cut'] if cconf.get('te', False) else 0.0
-                res = self._generate_rib_at_y(y_local, idx, self.p['cr_thick'], is_carbon=True, te_cut_override=te_cut_override)
+                t_end_rib = self.engine.get_rib_thickness_at_index(self.p, idx, total_ribs, y_local)
+                extrude_rng = self.engine.get_carbon_rib_extrude_range(
+                    y_local, idx, total_ribs,
+                    t_end_rib, self.p['cr_thick'],
+                    self.p.get('rib_extrude_align', '中心に合わせる'),
+                    self.p.get('wing_type', 'Right'),
+                    loc=cconf.get('loc', 'root'), pos=cconf.get('pos', 'inner'),
+                )
+                res = self._generate_rib_at_y(
+                    y_local, idx, self.p['cr_thick'], is_carbon=True,
+                    te_cut_override=te_cut_override, extrude_range_override=extrude_rng,
+                )
                 
                 y_global = y_local
                 filename = f"{prefix}CarbonRib_{cconf['loc'].capitalize()}_{cconf['pos'].capitalize()}_Y{y_global:.1f}mm.dxf"
@@ -251,20 +268,19 @@ class WingDXFExporter:
         if self.p.get('te_balsa_act', False) and export_te_balsa:
             root_cr = any(c.get('loc') == 'root' and c.get('act') for c in self.p.get('carbon_rib_configs', []))
             tip_cr = any(c.get('loc') == 'tip' and c.get('act') for c in self.p.get('carbon_rib_configs', []))
-            center_idx = int(np.argmin([abs(y) for y in self.p['y_positions']])) if is_center else 0
 
             for i, y_local in enumerate(self.p['y_positions']):
                 key = f"te_balsa_{i}"
                 if has_selections and not selections.get(key, False):
                     continue
-                is_root = (i == center_idx) if is_center else (i == 0)
+                is_root = (abs(y_local) < 1e-3) if is_center else (i == 0)
                 is_tip = (i == 0 or i == len(self.p['y_positions']) - 1) if is_center else (i == len(self.p['y_positions']) - 1)
                 if (is_root and root_cr) or (is_tip and tip_cr):
                     continue
                 if progress_callback:
                     progress_callback(exported_count + 1, total_items, f"DXF 後縁バルサ {i+1} 出力中...")
 
-                res = self._generate_rib_at_y(y_local, i, self.p['rib_thick'])
+                res = self._generate_rib_at_y(y_local, i, self.engine.get_rib_thickness_at_index(self.p, i, total_ribs, y_local))
                 te_balsa_pts = getattr(res, 'te_balsa_pts', None)
                 if te_balsa_pts is None or len(te_balsa_pts) < 3:
                     continue
@@ -292,22 +308,72 @@ class WingDXFExporter:
                 self._export_te_balsa_dxf(filepath, te_balsa_pts, te_balsa_holes, origin=origin_pt, doc=doc, msp=msp, offset=offset)
                 exported_count += 1
 
+        # 5. 桁穴バルサのエクスポート (Spar Hole Balsa)
+        if (self.p.get('main_spar_balsa_act', False) or self.p.get('rear_spar_balsa_act', False)) and export_spar_balsa:
+            root_cr = any(c.get('loc') == 'root' and c.get('act') for c in self.p.get('carbon_rib_configs', []))
+            tip_cr = any(c.get('loc') == 'tip' and c.get('act') for c in self.p.get('carbon_rib_configs', []))
+
+            for i, y_local in enumerate(self.p['y_positions']):
+                key = f"spar_balsa_{i}"
+                if has_selections and not selections.get(key, False):
+                    continue
+                is_root = (abs(y_local) < 1e-3) if is_center else (i == 0)
+                is_tip = (i == 0 or i == len(self.p['y_positions']) - 1) if is_center else (i == len(self.p['y_positions']) - 1)
+                if (is_root and root_cr) or (is_tip and tip_cr):
+                    continue
+                if progress_callback:
+                    progress_callback(exported_count + 1, total_items, f"DXF 桁穴バルサ {i+1} 出力中...")
+
+                res = self._generate_rib_at_y(y_local, i, self.engine.get_rib_thickness_at_index(self.p, i, total_ribs, y_local))
+                sb_parts = getattr(res, 'spar_balsa_parts', None) or []
+                if not sb_parts:
+                    continue
+
+                y_global = y_local
+                filename = f"{prefix}Spar_Balsa_No.{i}_Y{y_global:.1f}mm.dxf"
+                filepath = os.path.join(dir_path, filename)
+                origin_pt = res[1] if hasattr(res, '__getitem__') else (0.0, 0.0)
+
+                if all_in_one:
+                    all_ys = [pt[1] for sb in sb_parts for pt in sb['exterior']]
+                    local_min_y = min(all_ys)
+                    local_max_y = max(all_ys)
+                    if is_first:
+                        offset_y = 0.0
+                        is_first = False
+                    else:
+                        offset_y = current_y - gap_y - local_max_y + origin_pt[1]
+                    offset = (0, offset_y)
+                    current_y = local_min_y - origin_pt[1] + offset_y
+                else:
+                    offset = (0, 0)
+
+                self._export_spar_balsa_dxf(filepath, sb_parts, origin=origin_pt, doc=doc, msp=msp, offset=offset)
+                exported_count += 1
+
         if all_in_one and exported_count > 0:
             all_filepath = os.path.join(dir_path, f"{prefix}All_in_One.dxf")
             doc.saveas(all_filepath)
             
         return exported_count
 
-    def _generate_rib_at_y(self, y_local, rib_index, thickness, is_carbon=False, te_cut_override=None):
+    def _generate_rib_at_y(self, y_local, rib_index, thickness, is_carbon=False, te_cut_override=None, extrude_range_override=None):
         p_copy = self.p.copy()
         p_copy['tabs_active'] = False
-        return self.engine.generate_rib_at_y(p_copy, y_local, rib_index, thickness, is_carbon, te_cut_override)
+        return self.engine.generate_rib_at_y(
+            p_copy, y_local, rib_index, thickness, is_carbon, te_cut_override,
+            extrude_range_override=extrude_range_override,
+        )
 
     def _export_single_dxf(self, filepath, res, jig_pts=None, doc=None, msp=None, offset=(0,0), layer_flags=None):
         te_balsa_pts = getattr(res, 'te_balsa_pts', None)
         te_balsa_holes = getattr(res, 'te_balsa_holes', None)
+        spar_balsa_parts = getattr(res, 'spar_balsa_parts', None)
         d_m = getattr(res, 'spar_hole_dia', self.p.get('spar_hole_dia', 0.0)) if len(res[2]) > 0 else -1.0
         d_f = self.p['front_spar_dia'] if len(res[6]) > 0 else -1.0
+        hole_f2 = getattr(res, 'hole_f2', None)
+        c_f2 = getattr(res, 'c_f2', None)
+        d_f2 = float(self.p.get('front_spar2_dia', -1.0) or -1.0) if (hole_f2 is not None and len(hole_f2) > 0) else -1.0
         d_r = self.p['rear_spar_dia'] if len(res[4]) > 0 else -1.0
         d_b1 = self.p['root_bolt1'][2] if len(res[16]) > 0 else -1.0
         d_b2 = self.p['root_bolt2'][2] if len(res[18]) > 0 else -1.0
@@ -318,7 +384,8 @@ class WingDXFExporter:
                                res[17], d_b2, res[18], res[19], res[22], res[23], 
                                jig_pts=jig_pts, doc=doc, msp=msp, offset=offset, layer_flags=layer_flags,
                                te_balsa_pts=te_balsa_pts, te_balsa_holes=te_balsa_holes,
-                               hole_m=res[2])
+                               hole_m=res[2], spar_balsa_parts=spar_balsa_parts,
+                               c_f2=c_f2, d_f2=d_f2, hole_r=res[4])
 
     def _export_te_balsa_dxf(self, filepath, te_balsa_pts, te_balsa_holes, origin=(0,0), doc=None, msp=None, offset=(0,0)):
         import ezdxf
@@ -347,6 +414,38 @@ class WingDXFExporter:
             for bh in te_balsa_holes:
                 if len(bh) > 0:
                     msp.add_lwpolyline(shift_poly(bh), close=True, dxfattribs={'layer': 'TE_BALSA'})
+
+        if save_required:
+            doc.saveas(filepath)
+
+    def _export_spar_balsa_dxf(self, filepath, spar_balsa_parts, origin=(0,0), doc=None, msp=None, offset=(0,0)):
+        import ezdxf
+        save_required = False
+        if doc is None or msp is None:
+            doc = ezdxf.new('R2010')
+            msp = doc.modelspace()
+            save_required = True
+
+        if 'SPAR_BALSA' not in doc.layers:
+            try:
+                doc.layers.new(name='SPAR_BALSA', dxfattribs={'color': 3})
+            except Exception:
+                try:
+                    doc.layers.add(name='SPAR_BALSA', color=3)
+                except Exception:
+                    pass
+
+        origin_pt = (float(origin[0]), float(origin[1]))
+        def shift_poly(poly):
+            return [(float(pt[0] - origin_pt[0] + offset[0]), float(pt[1] - origin_pt[1] + offset[1])) for pt in poly]
+
+        for sb in spar_balsa_parts:
+            ext = sb.get('exterior')
+            if ext is not None and len(ext) >= 3:
+                msp.add_lwpolyline(shift_poly(ext), close=True, dxfattribs={'layer': 'SPAR_BALSA'})
+            for bh in sb.get('holes', []):
+                if bh is not None and len(bh) >= 3:
+                    msp.add_lwpolyline(shift_poly(bh), close=True, dxfattribs={'layer': 'SPAR_BALSA'})
 
         if save_required:
             doc.saveas(filepath)

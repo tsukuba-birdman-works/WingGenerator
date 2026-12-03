@@ -26,7 +26,7 @@
   rulecolor=\color{gray!45}
 }
 
-\title{\textbf{WingGenerator ユーザーマニュアル (Ver.1.2.3)}\\ \large PySide6 CAD/CAM・重量積算・FEA構造解析 統合ガイド}
+\title{\textbf{WingGenerator ユーザーマニュアル (Ver.1.3.4)}\\ \large PySide6 CAD/CAM・全翼統合・重量積算・FEA構造解析 統合ガイド}
 \author{WingGenerator Project}
 \date{\today}
 
@@ -43,15 +43,16 @@
 \subsection{モジュール構成}
 \begin{table}[htbp]
   \centering
-  \begin{tabular}{@{}p{36mm}p{78mm}p{42mm}@{}}
+  \begin{tabular}{@{}p{40mm}p{74mm}p{42mm}@{}}
     \toprule
     モジュール名 & 主な用途 & 単体ランチャー \\
     \midrule
     \textbf{Batch Wing Mode} & 主翼リブ・桁・各種補強・治具の設計、DXF/3D/CNC一括出力 & \texttt{run\_batch\_pyside.py} \\
     \textbf{4-Axis Foam CAM} & プランク材・後縁材の4軸（および2軸簡略）熱線Gコード生成 & \texttt{run\_foam\_pyside.py} \\
     \textbf{Wingtip Fin Gen} & 翼端フィン／ウイングレット設計、STL/OBJ/GLB・flow5出力 & \texttt{run\_fin\_pyside.py} \\
-    \textbf{Weight Calculator} & 3D形状および3次元長に基づく部品別重量集計・CSV出力 & \texttt{run\_weight\_pyside.py} \\
-    \textbf{FEA Analysis} & CalculiXを用いたリブ単体の静的応力・変形・接着反力解析 & (Batchプレビューから起動) \\
+    \textbf{Full Wing Assembly} & 中央翼〜第$N$翼の上反角連結、全翼2D/3D構築、全翼重量集計 & (統合ランチャーから起動) \\
+    \textbf{Weight Calculator} & 3D形状および3次元長に基づく単翼／全翼の部品別重量集計・CSV出力 & \texttt{run\_weight\_pyside.py} \\
+    \textbf{FEA Analysis} & CalculiXを用いたリブ単体の静的応力・座屈・接着反力解析 & (Batchプレビューから起動) \\
     \bottomrule
   \end{tabular}
   \caption{WingGenerator 構成モジュール一覧}
@@ -65,10 +66,11 @@
   \item \textbf{Python 3.10 以降} および GUI フレームワーク \texttt{PySide6}
   \item \textbf{数値計算・形状処理・I/O ライブラリ}:
         \texttt{numpy}, \texttt{scipy}, \texttt{shapely}, \texttt{ezdxf}, \texttt{trimesh}
+  \item \textbf{CAD ソリッド出力 (任意 for STEP/IGES/BREP)}: \texttt{cadquery} または \texttt{OCP}（\texttt{.step}/\texttt{.stp} の B-Rep ソリッド書き出し時に利用）
   \item \textbf{FEA メッシュ生成}: \texttt{gmsh}（\texttt{pip install gmsh}）
-  \item \textbf{構造解析ソルバー (必須 for FEA)}: \textbf{CalculiX (\texttt{ccx})} が PATH 上で実行可能であること。
+  \item \textbf{構造解析ソルバー (必須 for FEA)}: \textbf{CalculiX (\texttt{ccx})} が PATH 上またはプロジェクト直下の \texttt{tools/} フォルダで実行可能であること。
         Ubuntu系OSでは \texttt{sudo apt install calculix-ccx} で導入できます。
-  \item \textbf{空力ソルバー (任意 for FEA 空力自動生成)}: \textbf{XFOIL (\texttt{xfoil})} が PATH 上にあり、X11 \texttt{DISPLAY} が利用可能な場合は粘性境界層解析を優先実行します。未導入または実行不可環境では、内蔵の純 NumPy 2D Hess-Smith パネル法に自動フォールバックします。
+  \item \textbf{空力ソルバー (任意 for FEA 空力自動生成)}: \textbf{XFOIL (\texttt{xfoil})} が PATH 上または \texttt{tools/} に配置されている場合は粘性境界層解析を優先実行します。未導入または実行不可環境では、内蔵の純 NumPy 2D Hess-Smith パネル法に自動フォールバックします。
   \item \textbf{精密3Dブーリアン演算 (任意)}: \textbf{Blender (\texttt{blender})} が PATH 上にある場合、コネクタ／斜めコネクタ等の差集合演算に利用されます。
 \end{itemize}
 
@@ -104,50 +106,53 @@ Batch Wing Mode、4-Axis Foam CAM、Wingtip Fin Gen、FEA の各プレビュー�
 画面上部ボタンから \textbf{Load Config} / \textbf{Save Config}（階層構造JSON）、\textbf{← Launcher}（ランチャーへ戻る）、テーマ切替を利用できます。左パネルの11タブで設計パラメータを入力し、右パネルでリアルタイムに形状を確認・エクスポートします。
 
 \subsection{パラメータタブ一覧}
+左パネルは12タブ構成です。設定の読込・保存・初期値復帰に対応します。
 \begin{longtable}{@{}p{28mm}p{36mm}p{82mm}@{}}
 \toprule
 タブ名 & 主なグループ & 設定内容の概要 \\
 \midrule
 \endhead
-\textbf{翼全体} & レイアウト / 翼根 / 翼端 / 前縁補完 &
-  翼名、翼長（半スパン）、接合部長、リブ区間長、右左翼（\texttt{Right}/\texttt{Left}）、取り付け迎角（Base AoA）、翼根・翼端の翼型 \texttt{.dat} と弦長・主桁位置(\%)・ねじり下げ角、前縁円弧補完（範囲・分割数）、\textbf{Generate Positions} によるY座標配列再計算。\\
-\textbf{桁} & 主桁 / フロントスパ / リアスパ / ボルト穴 &
-  主桁の翼根・翼端テーパー外径（\texttt{dh\_root}, \texttt{dh\_tip}, \texttt{dv\_root}, \texttt{dv\_tip}、接合部線形補外）と内径、前桁の外径/内径/dX/dY、リアスパの外径/内径/翼根・翼端側 dX・dY および途中打ち切り（開始Y・主桁接続Y）、翼根1・2および翼端1・2のボルト穴（径・X・Y）とスペーサー寸法。\\
-\textbf{プランク・後縁} & プランク / 後縁 / 後縁バルサ / 後縁キャップ / ストリンガー &
-  プランク貼付範囲(\%)・切り出し範囲(\%)・厚み、後縁カット長・オーバーラップ長・後縁カーボンキャップ厚み、後縁バルサ（Active・範囲・厚み）、4箇所の後縁キャップ（上前/下前/上後/下後ろ）、ストリンガーA〜E（位置\%・幅・深さ・プランク一体化・外部DXF断面指定）。\\
+\textbf{翼全体} & レイアウト / 座標基準 / 翼根 / 翼端 / 前縁補完 &
+  翼名、翼長（半スパン）、接合部長、リブ区間長、右左翼（\texttt{Right}/\texttt{Left}/\texttt{Center}、中央翼センターリブ \texttt{通常}/\texttt{なし}）、桁座標基準切替（翼弦基準/機体グリッド基準）、取り付け迎角（Base AoA）、機速（Airspeed）、翼根・翼端の翼型 \texttt{.dat} と弦長・主桁位置(\%)・ねじり下げ角、前縁円弧補完、\textbf{Generate Positions}。\\
+\textbf{桁} & 主桁 / 位置合わせスパ 1・2 / リアスパ / ボルト穴 / 桁穴バルサ &
+  主桁の翼根・翼端テーパー外径（\texttt{dh}/\texttt{dv}）・内径・\textbf{主桁重量 (\texttt{main\_spar\_weight\_g}, g)}、位置合わせスパ 1・2（外径/内径/dX/dY）、リアスパ（外径/内径/翼根・翼端側 dX・dY・途中打ち切り・主桁表面基準接続位置）、ボルト穴＋スペーサー、桁穴バルサ（主桁・リアスパの有効化・外径・厚み）。\\
+\textbf{プランク・後縁} & 段付きプランク / 後縁 / 後縁バルサ / 後縁キャップ / ストリンガー &
+  コード方向段付きプランク設定（区間 A〜E の有効化・開始/終了\%・厚み・線形遷移・属性 \texttt{立体切り出し}/\texttt{シート}）、後縁カット・オーバーラップ・カーボンキャップ、後縁バルサ、後縁キャップ4箇所、ストリンガー（A〜E、プランク一体化／外部DXF断面指定対応）。\\
 \textbf{リブ} & Truss \& Margins / カーボンリブ / リブキャップ / リブ &
-  基本トラス角度、トラス梁厚み（通常・端リブ）、各種マージン（外形・単リブ外形・桁穴・ボルト穴）、Safe Margin、最小穴径、前縁・後縁トラス数およびカンマ区切りの個別縮小率（例: \texttt{0.7, 0.5}）、フィレット半径、翼根/翼端カーボンリブ（Inner/Outer・範囲指定\%・トラス穴包含・外側後縁カット）・厚み、リブキャップ1・2（Active・範囲・厚み・幅）、通常リブ厚。\\
+  基本トラス角度、トラス梁厚み（通常・端リブ）、各種マージン、Safe Margin、最小穴径、前縁・後縁トラス数および個別縮小率、フィレット半径、翼根/翼端カーボンリブ（Inner/Outer・範囲指定\%・トラス穴包含・外側後縁カット）、リブキャップ 1・2（リセス削り込み対応）、通常リブ厚。\\
 \textbf{Xブレース・コネクタ} & Xブレース / 接合部1・2 / 斜めコネクタ1・2 / コネクタ &
-  Xブレース穴径・ワイヤー径・主桁オフセット・区間 A/B/C（\textbf{自動設定}ボタン付き）、接合部スリーブ1・2（\texttt{Foam+Cap} / \texttt{Carbon Cylinder}・開始/終了Y・外径・板厚）、斜めコネクタ1・2（主桁Y〜リアスパY）、コネクタ1〜4（Y位置と V-Shape / Y-Shape 形状）。\\
-\textbf{ジグ} & ジグ設定 &
-  ジグ配置Y位置（カンマ区切り）、ベース高さ（桁穴基準）・ベース厚み・箱厚み・ピラー角度・後縁ストッパー高さ・スロット間隔/幅/深さ。\\
+  Xブレース穴径・ワイヤー径・主桁オフセット・区間 A/B/C（\textbf{自動設定}・中央翼ミラー統一）、接合部スリーブ1・2（\texttt{Foam+Cap} / \texttt{Carbon Cylinder}）、斜めコネクタ1・2（主桁外周表面基準接続〜リアスパY）、コネクタ1〜4（V/Y形状・中央翼ミラー統一）。\\
+\textbf{ジグ} & ジグ設定 / ベース・ジグ足諸元（初期値保護） &
+  分割ジグ配置Y位置（カンマ区切り）、ベース高さ・厚み・コードオフセット、箱厚み、ピラー角度、\textbf{桁別支持深さ(\%)}（主桁60\%・リアスパ100\%・位置合わせスパ100\%既定）、後縁ストッパー、スロット寸法、ベースプレート/ジグ足共通寸法の誤編集ロック保護＆初期値ファイル専用保存。\\
 \textbf{Tabs \& Supports} & Tab / Bridge Supports &
-  スピンドル切削用固定タブの有効化（\texttt{Tabs Active}）、内側/外側タブベース幅・外側タブ間隔・タブ厚Z・Z立ち上がり角・ストリンガー/LE・TE除外範囲、\texttt{Main Spar E-Support}（Leg Width / Lift Height / Snap Thick Z）、\texttt{F/R Spar Tabs}（Bridge Padding / Snap Thick Z）。\\
-\textbf{CNC} & 3-Axis CNC CAM Settings &
-  工具径、材料厚、退避高さ（Safe Z）、切削送り速度、スピンドル回転数（RPM）、切り込み余剰深さ（Extra Cut Depth）、切削方向（\texttt{Conventional (Outer CW)} / \texttt{Climb (Outer CCW)}）、Tool Config の保存/読込、切削対象選択、\textbf{Export G-Code}。\\
+  スピンドル切削用固定タブ（Inner/Outer幅・間隔・タブ厚Z・Z立ち上がり角・除外範囲）、\texttt{Main Spar E-Support}、\texttt{F/R Spar Tabs}（位置合わせスパ1・2およびリアスパがリブ外にある場合の自動タブ付け）。\\
+\textbf{CNC} & 3-Axis CNC / Jig CNC / Export Selection &
+  工具径、材料厚、退避高さ（Safe Z）、送り速度、回転数、余剰深さ、切削方向（\texttt{Conventional}/\texttt{Climb}）、Tool Config 読込/保存、ジグ切削設定（Stepdown・マーキング彫刻 ON/OFF・深さ/速度）、対象選択リスト、\textbf{Export G-Code}（\texttt{G2}/\texttt{G3} 円弧補間・同一直線統合・原点非経由開始/終了）。\\
 \textbf{Foam} & フォームカッター / 切り出し範囲 &
-  熱線カーフ幅、ワイヤー長、Offset X/Y、Entry X/Y、送り速度、開始位置移動（\texttt{G0}/\texttt{G1}）・移動送り速度、熱線出力 S値（初期値1000）、対象（\texttt{Plank} / \texttt{TE Part}）、カスタムプランクパス、TE簡略化、開始・終了リブ指定、\textbf{Foam CAMを開く}。\\
+  熱線カーフ幅、ワイヤー長、Offset、Entry、送り速度、開始移動（\texttt{G0}/\texttt{G1}）、出力 S値、対象（\texttt{Plank}/\texttt{TE Part}）、プランク切り出し範囲、開始・終了リブ指定、\textbf{Foam CAMを開く}。\\
 \textbf{DXF} & レイヤー / Options / Selection &
-  出力レイヤー（リブ外形・丸穴・トラス\&Xブレース・プランク・後縁材・後縁バルサ・ジグ on Rib）、\textbf{All in one DXF}（1枚のDXFに縦並び配置）、個別リブ/カーボンリブ/ジグ選択チェック、\textbf{Export DXF}。\\
+  出力レイヤー（リブ外形・丸穴・トラス\&Xブレース・プランク・後縁材・後縁バルサ・桁穴バルサ・ジグ on Rib）、\textbf{All in one DXF}、対象選択チェック、\textbf{Export DXF}。\\
 \textbf{Export3D} & 出力部品 / 材質 &
-  各構造部品（主桁・前後桁・プランク・後縁・コネクタ・ストリンガー・Xブレース・斜めコネクタ・カーボンリブ・TEキャップ・リブキャップ・後縁バルサ・フィルム・接合部）のON/OFF、PBR材質指定、\textbf{Export 3D Models (GLB)}（\texttt{.glb}/\texttt{.obj}対応）、\textbf{Export Weight Report}。\\
+  全構造部品（シートプランク・桁穴バルサ・外部DXFパーツ含む）のON/OFF、PBR材質指定、\textbf{Export 3D Models}（\texttt{.step}/\texttt{.stp}/\texttt{.3mf}/\texttt{.stl}/\texttt{.obj}/\texttt{.glb}/\texttt{.igs}）、\textbf{Export Weight Report}。\\
+\textbf{外部DXFパーツ} & 任意断面パーツ配置 &
+  任意DXFファイル（マウント板等）の座標・角度・スパンY・厚み・押し出し基準・材質を指定し、リブと平行に配置して2D/3D/重量計算へ統合。\\
 \bottomrule
-\caption{Batch Wing Mode 全11タブのパラメータ概要}
+\caption{Batch Wing Mode 全12タブのパラメータ概要}
 \end{longtable}
 
 \subsection{プレビュー操作と個別トラス角調整}
 \begin{itemize}
-  \item \textbf{Mode 切替}: \texttt{2D Preview}（選択リブの断面）、\texttt{3D Single Model}（単一リブ立体確認）、\texttt{3D Full Wing}（翼全体の立体組み立て確認・\texttt{Update} ボタンで再構築）。
-  \item \textbf{2D Style}: \texttt{Auto (Tab)} では現在の左タブに応じて表示スタイルが切り替わります（CNC/Tabs系タブではタブと切削パスを表示）。強制的に確認したい場合は \texttt{Standard}, \texttt{Tabs \& Supports}, \texttt{CNC Toolpath} を選択してください。
-  \item \textbf{局所トラス角上書き}: プレビューバーの \texttt{Angle:} に角度を入力し \textbf{Set} を押すと、現在選択中のリブ（\texttt{Rib:}）にのみ固有トラス角度が記録され、DXF/3D/CNC/Weight の全てに反映されます。
+  \item \textbf{Mode 切替}: \texttt{2D Preview}（選択リブ・ジグ断面）、\texttt{2D Planform (平面形)}（上からの平面図と \texttt{Export Planform} による DXF/SVG/PNG 出力）、\texttt{3D Single Model}、\texttt{3D Full Wing}（ソフトウェア Z バッファによる高速ソリッド描画対応）。
+  \item \textbf{2D Style}: \texttt{Auto (Tab)} では現在の左タブに応じて表示スタイルが切り替わります。\texttt{Standard}・\texttt{Tabs \& Supports}・\texttt{CNC Toolpath} の各スタイルで、ジグの刻印単線ストローク文字（および CNC \texttt{Marking Swath}）は設定したエンドミル径（\texttt{cam\_tool\_dia} mm）の実幅・丸先端で描画されます。
+  \item \textbf{局所トラス角上書き}: プレビューバーの \texttt{Angle:} に角度を入力し \textbf{Set} を押すと、選択中のリブ（\texttt{Rib:}）にのみ固有トラス角度が記録され、DXF/3D/CNC/Weight の全てに反映されます。
   \item \textbf{干渉警告}: 主桁・リアスパ・ボルト穴・Xブレース穴がリブ外周に接触またははみ出す場合、ビュー上に赤色警告が表示されます。
 \end{itemize}
 
 \subsection{DXF / 3D / CNC エクスポート}
 \begin{itemize}
-  \item \textbf{Export DXF}: 個別モードでは各リブ（\texttt{[翼名\_]No.\{i\}\_Y\{y\}mm.dxf}）、カーボンリブ（\texttt{CarbonRib\_...dxf}）、ジグ（\texttt{Jig\_No.\{j\}\_Y\{y\}mm.dxf}）が出力されます。\texttt{All in one DXF} を有効にすると、選択部品をまとめた \texttt{[翼名\_]All\_in\_One.dxf} も同時生成されます（DXF出力時はCNC固定タブは無効化された純断面になります）。
-  \item \textbf{Export 3D Models (GLB)}: 選択された拡張子に応じて \texttt{.glb}（glTF 2.0 PBRマテリアル付き）または \texttt{.obj} を出力します。
-  \item \textbf{Export G-Code (3軸スピンドルCNC)}: 選択したリブ・カーボンリブ・ジグ・後縁バルサに対してパス生成を行い、フォルダ内に各 \texttt{.gcode} ファイルを出力します。
+  \item \textbf{Export DXF}: 個別モードでは各リブ、カーボンリブ、分割ジグ、後縁バルサ、桁穴バルサの各 DXF が出力されます。\texttt{All in one DXF} 有効時は統合 DXF も同時生成されます。
+  \item \textbf{Export 3D Models}: B-Rep CAD ソリッド（\texttt{.step}/\texttt{.stp}, \texttt{.igs}/\texttt{.iges}）およびメッシュ形式（\texttt{.3mf}, \texttt{.stl}, \texttt{.obj}, \texttt{.glb}, \texttt{.ply}）に対応します。
+  \item \textbf{Export G-Code (3軸スピンドルCNC)}: 通常リブ・カーボンリブ・分割ジグ（全板取りまたは支持部 F/M/R/TE・ベースプレート・ジグ足別）・後縁バルサ・桁穴バルサに対応します。全生成器で \texttt{G17} XY 円弧補間（\texttt{G2}/\texttt{G3}）および不動点同一直線マージを適用し、マシン現在位置から退避高さ（\texttt{safe\_z}）へ上げて最初の切削パス直上へ直接移動し、最後のパス終了点直上でスピンドル停止（原点 \texttt{X0 Y0} を経由・復帰しない安全動作）を行います。
 \end{itemize}
 
 % ============================================================
@@ -191,22 +196,39 @@ Batch Mode の \texttt{Foam} タブから「\textbf{Foam CAMを開く}」を実�
 \end{itemize}
 
 % ============================================================
+\section{Full Wing Assembly Mode（全翼統合生成・上反角・全翼重量計算）}
+% ============================================================
+統合ランチャーの「\textbf{Full Wing Gen (全翼統合・上反角)}」から起動します。中央翼（任意）と第1翼〜第$N$翼までの単翼設定 JSON を連結し、左右対称の全翼形状および総重量を一貫して生成・検証できます（構成プリセット例：\texttt{preset/full\_wing\_config.json}）。
+
+\begin{itemize}
+  \item \textbf{上反角モード（3種）}:
+    \begin{enumerate}
+      \item \texttt{無効 (0° フラット)}: 全セクションを水平（上反角 0°）で連結配置。
+      \item \texttt{不連続 (折れ角)}: 各セクションをそれぞれの設定絶対上反角で直線配置し、接合部で折り曲げる標準的な分割主翼配置。
+      \item \texttt{連続 (滑らか曲線)}: 接合部での接線角が設定上反角に一致するよう、リブ区間程度で桁・プランク・ストリンガー・フィルム等の位置と姿勢を滑らかに曲げて統合構築。
+    \end{enumerate}
+  \item \textbf{マルチビュー \& 座標サマリー}: 右側ビューポートで「前から (Front Y-Z)」「上から (Top Y-X)」「3D 全翼モデル」を切り替えられ、左側テーブルに各セクションの絶対上反角および根元・翼端 $(Y, Z)$ 座標・投影全幅・最大翼端高さが表示されます。
+  \item \textbf{全翼重量計算 (\texttt{重量計算...})}: Batch Mode と完全共通の物性値設定およびプリセットファイル（\texttt{preset/weight.json}）を使用し、各翼JSONの \texttt{main\_spar\_weight\_g}（主桁重量）を含めた翼別重量・カテゴリ別合計・全パーツ詳細を一括算出して CSV 出力できます。
+  \item \textbf{エクスポート}: 「\textbf{平面形書き出し...}」で全翼平面図を \texttt{DXF / PNG / SVG} 出力（レイヤー表示状態反映）でき、「\textbf{3D書き出し...}」で統合全翼モデルを \texttt{GLB / 3MF / STL / OBJ} 形式で出力できます。
+\end{itemize}
+
+% ============================================================
 \section{Weight Calculator（主翼重量集計）}
 % ============================================================
-Batch Mode の「Export3D」タブの「\textbf{Export Weight Report}」またはランチャーから起動します。重量計算時には主要な出力フラグ（リブ・後縁・フィルム・ストリンガー・TEキャップ・コネクタ・斜めコネクタ・Xブレース・接合部スリーブ・後縁バルサ）を一時的に有効化して全構造を3Dビルドし、メッシュ体積・表面積および3D対角長から高精度に積算します。
+Batch Mode の「Export3D」タブの「\textbf{Export Weight Report}」、Full Wing Mode の「\textbf{重量計算...}」、またはランチャーから起動します。重量計算時には主要な出力フラグ（リブ・プランク・シートプランク・後縁・フィルム・ストリンガー・TEキャップ・コネクタ・斜めコネクタ・Xブレース・接合部スリーブ・後縁バルサ・桁穴バルサ・外部DXFパーツ）を考慮して3Dビルドを行い、メッシュ体積・表面積および3D対角長から高精度に積算します。
 
 \subsection{主な計算ルールと設定項目}
 \begin{itemize}
-  \item \textbf{フォーム材}: $\text{体積}(\text{cm}^3)\times\rho_{\text{foam}} + \text{表面積}(\text{m}^2)\times\sigma_{\text{skin}}$（熱線溶融硬化スキン重量を加味）。
-  \item \textbf{主桁 (\texttt{main\_spar\_mode})}: \textbf{固定重量}（\texttt{weight}：実測重量指定）または \textbf{計算}（\texttt{linear\_density}：有効スパン長 $\times$ 線密度）を選択可能。
+  \item \textbf{フォーム材・シートプランク}: フォームは $\text{体積}(\text{cm}^3)\times\rho_{\text{foam}} + \text{表面積}(\text{m}^2)\times\sigma_{\text{skin}}$（熱線溶融硬化スキン重量を加味）、シートプランクは体積密度設定（既定 $0.050\text{ g/cm}^3$）で積算。
+  \item \textbf{主桁 (\texttt{main\_spar\_mode} / \texttt{main\_spar\_weight\_g})}: \textbf{固定重量}（\texttt{weight}：各翼設定の \texttt{main\_spar\_weight\_g} 優先または手動実測重量指定）または \textbf{計算}（\texttt{linear\_density}：有効スパン長 $\times$ 線密度）を選択可能。
   \item \textbf{解析的3D長ベース部品}: ストリンガー（3次元テーパー・後退を考慮した実長 $\times$ 断面積 $\times$ 密度）、Xブレースワイヤー（3D対角線長 $\times$ 線密度）、両面テープ（全リブ周長合計 $+$ TE部延長 $\times$ 線密度）。
-  \item \textbf{プリセットとCSV出力}: \textbf{プリセット読込／保存}（\texttt{preset/weight.json} 等と互換）、部品名フィルター、部品別詳細・カテゴリ別集計タブ、\textbf{CSVエクスポート} 機能を備えます。
+  \item \textbf{プリセットとCSV出力}: \textbf{プリセット読込／保存}（\texttt{preset/weight.json} 等と互換、Batch Mode / Full Wing Mode 共通）、部品名フィルター、（全翼時の）翼別サマリータブ、部品別詳細・カテゴリ別集計タブ、\textbf{CSVエクスポート} 機能を備えます。
 \end{itemize}
 
 % ============================================================
 \section{FEA 強度解析（有限要素解析）}
 % ============================================================
-Batch Wing Mode プレビュー右上の「\textbf{Run FEA}」を押すと、現在選択中のリブ形状と材料設定・スパン位置・リブ間隔を引き継いで解析ウィンドウが開きます。
+Batch Wing Mode プレビュー右上の「\textbf{Run FEA}」を押すと、現在選択中のリブ形状と材料設定・スパン位置・リブ間隔を引き継いで解析ウィンドウが開きます。メッシュ生成時は自動的に2次要素（平面応力 \texttt{CPS6} / 3D シェル \texttt{S6}）へアップグレードし、高い解析精度を確保します。
 
 \subsection{荷重入力ソース（2モード）}
 \subsubsection{モード1: Lift Dist CSV}
@@ -220,7 +242,7 @@ x_c,p_upper,p_lower
 \end{lstlisting}
 \begin{itemize}
   \item \texttt{x\_c}: 前縁 \texttt{0.0} 〜 後縁 \texttt{1.0} の無次元翼弦位置。
-  \item \texttt{p\_upper}, \texttt{p\_lower}: 上面・下面圧力値 [MPa相当]。FEAエンジンでは上面外向き法線に対して $+p_{\text{upper}}\cdot d s \cdot t_{\text{rib}}$、下面外向き法線に対して $-p_{\text{lower}}\cdot d s \cdot t_{\text{rib}}$ として節点荷重 \texttt{*CLOAD} を付与します（したがって負圧吸引の上向き揚力成分を表す場合、上面・下面とも正の値を与えます）。
+  \item \texttt{p\_upper}, \texttt{p\_lower}: 上面・下面圧力値 [MPa相当]。FEAエンジンでは参照翼型輪郭の外向き法線方向へ投影して節点荷重 \texttt{*CLOAD} を付与するため、プランク段差やストリンガー側壁での誤った横方向荷重や二重計上が生じません（負圧吸引の上向き揚力成分を表す場合は上面・下面とも正の値を与えます）。
 \end{itemize}
 
 \subsubsection{モード2: Experimental: Airfoil + Airspeed (Cp Auto-Gen)}
@@ -236,18 +258,20 @@ x_c,p_upper,p_lower
   \item \textbf{Preview Cp / Export CSV}: 解析実行前に \textbf{Preview Cp} で翼型上の $C_p(x/c)$ 分布グラフと $C_L, C_D$, 1G/$n_z$G 時リブ負担揚力 [N] を視覚確認でき、\textbf{Export CSV} から同形式の CSV として書き出せます。
 \end{itemize}
 
-\subsection{材料定数および構造寄与チェック項目}
+\subsection{材料定数・接着境界・解析タイプ}
 \begin{itemize}
   \item \textbf{基本物性}: ヤング率 \texttt{E (MPa)}・ポアソン比 \texttt{nu}・リブ厚 \texttt{Rib Thickness (mm)}（Batch側の選択材質・厚みから自動初期設定）、許容応力 \texttt{Allowable Stress (MPa)}。
+  \item \textbf{弾性スパー接着層 (\texttt{Compliant Spar Adhesive Layer})}: 主桁・後桁周縁に弧長比例の弾性接着ばね要素（\texttt{SPRING1}, $k = E_{\text{adh}}/t_{\text{adh}}$）を付与し、剛体固定による境界特異応力を防ぎつつ接着せん断応力を安定評価します。
+  \item \textbf{解析タイプ (\texttt{Analysis Type})}: \textbf{静的構造解析 (\texttt{*STATIC})} に加え、\textbf{線形座屈解析 (\texttt{*BUCKLE})}（面内座屈・3D シェル座屈）を選択でき、座屈荷重倍率（固有値）の算出およびモード別 2.5D 表示が可能です。
   \item \textbf{Model Stringers as Elastic Springs}: リブのストリンガー切り欠き部の内面に等価ばね要素（\texttt{SPRING1}）を付与し、主翼スパン \texttt{Span L}・リブ位置 \texttt{Pos a}・\texttt{Stringer E} から算出した梁たわみ剛性をモデル化します。
   \item \textbf{Include Planking (D-Tube Skin)}: プランク材領域に \texttt{Plank E} と \texttt{Rib Spacing} による平面応力要素を連結し、前縁Dチューブ剛性を再現します。
-  \item \textbf{Include Rib Caps (Strip Skin)}: リブキャップ（RC1/RC2）が有効なリブにおいて、外周境界に沿って 1D 軸力棒要素（\texttt{T3D2}, 断面積 $A = \text{Thick} \times \text{Width}$）を追加し、曲げ・軸剛性への寄与とリブキャップ自身の最大軸応力（引張／圧縮 [MPa]）を算出します。
+  \item \textbf{Include Rib Caps (Strip Skin)}: リブキャップ（RC1/RC2）が有効なリブにおいて、外周境界に沿って 1D 軸力棒要素（\texttt{T3D2}, 断面積 $A = \text{Thick} \times \text{Width}$）を追加し、面内膜剛性への寄与とリブキャップ自身の最大軸応力（引張／圧縮 [MPa]）を算出します。
 \end{itemize}
 
 \subsection{結果表示と評価}
-計算完了後、PySide6 CAD ビューポートにミーゼス応力コンターと変形形状が表示されます。
+計算完了後、PySide6 CAD ビューポートにミーゼス応力コンターと変形形状（または座屈モード形状・固有値）が表示されます。
 \begin{itemize}
-  \item \textbf{Disp Scale}: \texttt{Auto (15\%)}（視認用自動正規化）または \texttt{1x (True)} 〜 \texttt{50x} 固定倍率で剛性差を比較できます。
+  \item \textbf{Disp Scale / 座屈モード切替}: \texttt{Auto (15\%)}（視認用自動正規化）または \texttt{1x (True)} 〜 \texttt{50x} 固定倍率で剛性差を比較でき、座屈解析時はモード選択ドロップダウンで各固有モードを確認できます。
   \item \textbf{Fix Color to Allowable}: 有効にするとカラーバーの上限が許容応力値に固定され、安全率の比較が容易になります。
   \item \textbf{接着部・キャップ応力パネル}: 主桁・後桁固定境界の合計反力 [N] と平均接着せん断応力 [MPa]（チェックボックス \texttt{Show RF Arrows} でベクトル表示切替可）、および有効時の \texttt{Rib Cap Max Axial Stress} が表示されます。
 \end{itemize}
