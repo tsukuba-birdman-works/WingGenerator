@@ -283,6 +283,37 @@ class PySideFullWingWindow(QMainWindow):
         dih_bar.addWidget(self.combo_dihedral_mode, stretch=1)
         sec_vlay.addLayout(dih_bar)
 
+        # 接合ボルト締結バー（ボルト → ばね座金 → 平座金 → エンドリブ×2 → 平座金 → ロックナット）
+        bolt_bar = QHBoxLayout()
+        bolt_bar.setSpacing(6)
+        self.chk_joint_bolts = QCheckBox("接合ボルト")
+        self.chk_joint_bolts.setChecked(True)
+        self.chk_joint_bolts.setToolTip(
+            "接合部のエンドリブ間ボルト穴にISO規格ボルトを配置\n"
+            "構成: ボルト → ばね座金 → 平座金 → エンドリブ×2 → 平座金 → ロックナット"
+        )
+        self.chk_joint_bolts.toggled.connect(self._on_bolt_options_changed)
+        bolt_bar.addWidget(self.chk_joint_bolts)
+
+        bolt_bar.addWidget(QLabel("種類:"))
+        self.combo_bolt_type = QComboBox()
+        self.combo_bolt_type.addItem("六角ボルト", "hex")
+        self.combo_bolt_type.addItem("六角穴付き", "socket")
+        self.combo_bolt_type.setCurrentIndex(0)
+        self.combo_bolt_type.setToolTip("ボルトの頭部形状（六角ボルト / 六角穴付きキャップボルト）")
+        self.combo_bolt_type.currentIndexChanged.connect(self._on_bolt_options_changed)
+        bolt_bar.addWidget(self.combo_bolt_type)
+
+        bolt_bar.addWidget(QLabel("頭側:"))
+        self.combo_bolt_head = QComboBox()
+        self.combo_bolt_head.addItem("翼根側 (Root→Tip)", "root")
+        self.combo_bolt_head.addItem("翼端側 (Tip→Root)", "tip")
+        self.combo_bolt_head.setCurrentIndex(0)
+        self.combo_bolt_head.setToolTip("ボルトを通す向き（ボルト頭を翼根側にするか翼端側にするか）")
+        self.combo_bolt_head.currentIndexChanged.connect(self._on_bolt_options_changed)
+        bolt_bar.addWidget(self.combo_bolt_head, stretch=1)
+        sec_vlay.addLayout(bolt_bar)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -334,6 +365,11 @@ class PySideFullWingWindow(QMainWindow):
         self.lbl_wing_totals = QLabel("投影全幅: - mm | 最大翼端高さ Z: - mm")
         set_widget_role(self.lbl_wing_totals, "muted")
         sum_lay.addWidget(self.lbl_wing_totals)
+
+        self.lbl_bolt_warnings = QLabel("")
+        self.lbl_bolt_warnings.setWordWrap(True)
+        self.lbl_bolt_warnings.setVisible(False)
+        sum_lay.addWidget(self.lbl_bolt_warnings)
         left_lay.addWidget(grp_sum, stretch=1)
 
         # 実行ボタン・プログレス
@@ -561,6 +597,50 @@ class PySideFullWingWindow(QMainWindow):
     def _on_sections_changed(self):
         self.rebuild_views(force_3d=False)
 
+    def _on_bolt_options_changed(self):
+        en = self.chk_joint_bolts.isChecked()
+        self.combo_bolt_head.setEnabled(en)
+        self.combo_bolt_type.setEnabled(en)
+        sections = self._collect_sections()
+        if not sections:
+            return
+        if self.combo_view_mode.currentIndex() == 2 and self._local_3d_cache:
+            self._apply_assembled_3d(sections)
+        else:
+            self.rebuild_views(force_3d=False)
+
+    def _get_bolt_head_side(self) -> str:
+        val = self.combo_bolt_head.currentData() if hasattr(self, "combo_bolt_head") else "root"
+        return str(val or "root")
+
+    def _get_bolt_head_type(self) -> str:
+        val = self.combo_bolt_type.currentData() if hasattr(self, "combo_bolt_type") else "hex"
+        return str(val or "hex")
+
+    def _update_bolt_warning_ui(self, bolt_info: Dict[str, Any]):
+        warns = (bolt_info or {}).get("warnings") or []
+        bolts = (bolt_info or {}).get("bolts") or []
+        if warns:
+            lines = ["⚠ ボルト穴ずれ警告:"] + [f"・{w}" for w in warns]
+            self.lbl_bolt_warnings.setText("\n".join(lines))
+            self.lbl_bolt_warnings.setStyleSheet(
+                "QLabel { background: rgba(239, 68, 68, 0.16); color: #ef4444; "
+                "border: 1px solid #ef4444; border-radius: 4px; padding: 6px; font-weight: bold; }"
+            )
+            self.lbl_bolt_warnings.setVisible(True)
+        elif bolts:
+            sizes = sorted({b["spec"]["name"] for b in bolts})
+            self.lbl_bolt_warnings.setText(
+                f"✓ 接合ボルト穴 OK ({len(bolts)}本 / {', '.join(sizes)})"
+            )
+            self.lbl_bolt_warnings.setStyleSheet(
+                "QLabel { background: rgba(34, 197, 94, 0.12); color: #16a34a; "
+                "border: 1px solid #22c55e; border-radius: 4px; padding: 4px 6px; }"
+            )
+            self.lbl_bolt_warnings.setVisible(True)
+        else:
+            self.lbl_bolt_warnings.setVisible(False)
+
     def _on_view_mode_changed(self, idx: int):
         is_3d = (idx == 2)
         self.w_2d_ctrl.setVisible(not is_3d)
@@ -597,6 +677,7 @@ class PySideFullWingWindow(QMainWindow):
             self.cad_2d_view.update()
             self.tbl_joints.setRowCount(0)
             self.lbl_wing_totals.setText("投影全幅: - mm | 最大翼端高さ Z: - mm")
+            self.lbl_bolt_warnings.setVisible(False)
             self.lbl_status.setText("有効な翼セクションがありません。")
             return
 
@@ -605,6 +686,7 @@ class PySideFullWingWindow(QMainWindow):
         data_2d = self.assembly_engine.assemble_2d_views(sections, self._local_2d_cache, dihedral_mode=d_mode)
         joints_info = data_2d["joints_info"]
         self._update_joints_table(joints_info, dihedral_mode=d_mode)
+        self._update_bolt_warning_ui(data_2d.get("bolt_analysis", {}))
 
         mode_idx = self.combo_view_mode.currentIndex()
         if mode_idx in (0, 1):
@@ -728,9 +810,15 @@ class PySideFullWingWindow(QMainWindow):
 
     def _apply_assembled_3d(self, sections: List[Dict[str, Any]]):
         d_mode = self._get_dihedral_mode()
+        show_bolts = bool(self.chk_joint_bolts.isChecked()) if hasattr(self, "chk_joint_bolts") else True
+        head_side = self._get_bolt_head_side()
+        head_type = self._get_bolt_head_type()
         combined, aux_raw = self.assembly_engine.assemble_3d_scene(
-            sections, self._local_3d_cache, dihedral_mode=d_mode
+            sections, self._local_3d_cache, dihedral_mode=d_mode,
+            show_joint_bolts=show_bolts, bolt_head_side=head_side, bolt_head_type=head_type,
         )
+        bolt_info = self.assembly_engine.analyze_joint_bolts(sections, dihedral_mode=d_mode)
+        self._update_bolt_warning_ui(bolt_info)
         aux = [
             (pts, col, w, Qt.DashDotLine if st == "dashdot" else (Qt.DashLine if st == "dash" else Qt.SolidLine))
             for pts, col, w, st in aux_raw
@@ -752,6 +840,9 @@ class PySideFullWingWindow(QMainWindow):
             path += ".json"
         data = {
             "dihedral_mode": self._get_dihedral_mode(),
+            "show_joint_bolts": bool(self.chk_joint_bolts.isChecked()),
+            "bolt_head_side": self._get_bolt_head_side(),
+            "bolt_head_type": self._get_bolt_head_type(),
             "center": self.center_row.to_dict(),
             "wings": [r.to_dict() for r in self._wing_rows],
         }
@@ -787,6 +878,26 @@ class PySideFullWingWindow(QMainWindow):
                 self.combo_dihedral_mode.blockSignals(True)
                 self.combo_dihedral_mode.setCurrentIndex(idx_dm)
                 self.combo_dihedral_mode.blockSignals(False)
+
+            if "show_joint_bolts" in data:
+                self.chk_joint_bolts.blockSignals(True)
+                self.chk_joint_bolts.setChecked(bool(data.get("show_joint_bolts", True)))
+                self.chk_joint_bolts.blockSignals(False)
+            if "bolt_head_side" in data:
+                idx_bh = self.combo_bolt_head.findData(str(data.get("bolt_head_side", "root")))
+                if idx_bh >= 0:
+                    self.combo_bolt_head.blockSignals(True)
+                    self.combo_bolt_head.setCurrentIndex(idx_bh)
+                    self.combo_bolt_head.blockSignals(False)
+            if "bolt_head_type" in data:
+                idx_bt = self.combo_bolt_type.findData(str(data.get("bolt_head_type", "hex")))
+                if idx_bt >= 0:
+                    self.combo_bolt_type.blockSignals(True)
+                    self.combo_bolt_type.setCurrentIndex(idx_bt)
+                    self.combo_bolt_type.blockSignals(False)
+            en_b = self.chk_joint_bolts.isChecked()
+            self.combo_bolt_head.setEnabled(en_b)
+            self.combo_bolt_type.setEnabled(en_b)
 
             c_cfg = data.get("center", {})
             self.center_row.blockSignals(True)

@@ -1,5 +1,31 @@
 # WingGenerator リリースノート (Release Notes)
 
+## Ver.1.3.5 (2026-12-07)
+
+### 新機能 (New Features)
+- **Full Wing Mode 接合ボルト自動締結 & ボルト穴ずれ警告 (`core/full_wing_engine.py`, `ui/pyside_full_wing_mode.py`, `ui/rib_cad_3d_widget.py`)**:
+  - 隣接する翼セクションの接合部エンドリブ（発泡リブ＋内外カーボンリブ）のボルト穴を自動照合し、スペーサー内径（未設定時はボルト穴径）に最も近い ISO/JIS メートルねじ規格（`M2, M2.5, M3, M4, M5, M6, M8, M10, M12`）を自動選定して 3D 締結アセンブリを配置。
+  - 締結スタックアップ順は **`ボルト → ばね座金（スプリット入り） → 平座金 → エンドリブ → エンドリブ → 平座金 → ロックナット`** を厳密に再現し、3D プレビュー（カテゴリ色分け対応）および 3D 書き出し（`GLB / 3MF / STL / OBJ`）へ統合。
+  - **頭部形状 & 通し向きの切替**: **六角ボルト (ISO 4017)** / **六角穴付きキャップボルト (ISO 4762)** の切替、およびボルト頭側（**翼根側 `Root→Tip`** / **翼端側 `Tip→Root`**）の切替に対応（全翼構成 JSON の保存・読込にも対応）。
+  - **ボルト穴ずれ自動検査 & 警告表示**: `base_aoa`・上反角・鏡映を考慮したワールド 3D 座標で隣接エンドリブのボルト穴を照合し、位置ずれ（`> 0.5 mm`、ΔX/ΔZ 表示）・軸傾き（`> 1.5°`）・穴数不一致・スペーサー内径不一致を左パネルに警告表示（2D 正面図・平面図にも赤色警告／緑色正常マーカーを表示）。
+- **ストリンガー上カーボンキャップ機能（厚み `CapT` & 独立中心合わせ幅 `CapW`） (`core/engine.py`, `core/export_3d.py`, `core/full_wing_engine.py`, `core/weight_engine.py`, `ui/pyside_batch_mode.py`, `ui/pyside_weight_window.py`)**:
+  - 全スパンストリンガー（`A〜E`）および局所ストリンガー（`L1〜L6`）それぞれにカーボンキャップ厚み **`CapT (mm)`** と独立幅 **`CapW (mm)`**（空欄または `0` でストリンガー幅 `W` と同幅、ストリンガーと中心合わせ）を設定可能に。
+  - ストリンガー上にキャップを貼った状態でリブ表面（プランク面）と完全にツライチになるよう、最大彫り込み深さを `D + CapT` とし、`CapW > W` 時はキャップ幅の段差（T 字溝）まで正確にリブから彫り込み。2D プレビュー（`Stringer Cap`）、3D ロフト（`Stringer_Cap_*`）、Full Wing Mode、重量計算（`ストリンガーキャップ`）すべてに対応。
+
+### 改善・不具合修正 (Improvements & Bug Fixes)
+- **Xブレース改善（コネクタ外側配置・コネクタ付け根巻き付け・上面通し） (`ui/pyside_batch_mode.py`, `core/export_3d.py`, `core/engine.py`)**:
+  - `auto_set_xbrace_zones`（自動設定）をコネクタ中心ではなく、コネクタ太さと形状（`Y` 型: `r_conn + wire_r`、`V` 型 2 本並び: `2*r_conn + wire_r`）を考慮した **区間外側の座標** を算出する仕様へ変更。
+  - 3D Xブレースのリアスパ側巻き付けをコネクタ付け根（`XBraceWire_WrapC`: V 型スタジアムリング / Y 型リング）とし、対角線ワイヤーをコネクタ外側から **主桁上面〜コネクタ上面** を通って張る構造へ改善。リブの X ブレース通過穴中心も上面ラインに同期。
+- **ジグ分割 Gコード書き出し & 番号表記の修正 (`core/cam_engine.py`, `ui/pyside_batch_mode.py`, `core/export_dxf.py`, `ui/station_specs_dialog.py`)**:
+  - 後縁と R スパが一体化した分割ジグ（`Support_R+TE`, `Support_R'+TE` 等）で Gコード書き出し時にエラーが発生する不具合を修正（トークン一致判定＋重複出力防止）。
+  - ジグのファイル名・パーツ名・UI 表示を刻印テキストと同じ **1-based 連番（`Jig No.1` / `Jig_No.1_...`）** へ統一し、プレビュー描画で最寄りリブ番号を参照していたズレを修正。
+- **Windows 環境固有バグの修正（Issue #2 / Issue #3） (`core/engine.py`, `core/export_3d.py`)**:
+  - **Issue #2**: リブカーボンキャップを上面下面 `-100%〜100%`（`recess=True`）にした際に自己交差でリブ全体が黒塗り描画になる不具合を修正（広範囲キャップを前縁 `s=0` で上下面に分割し順次減算）。
+  - **Issue #3**: Windows 環境（GEOS / Blender 差異）で後縁（`te_part_coords` / `TE_Skin`）が消失し得る問題を修正。後縁ポリゴンへのカッター減算を 1 つずつ順次実行（`GeometryCollection` 対応・面積崩壊ガード付き）し、Blender ブーリアンで `EXACT` ソルバーが空メッシュを返した場合の `FAST`/`FLOAT` 自動リトライ・`base_mesh` フォールバック・UTF-8 エンコーディング/`CREATE_NO_WINDOW` 対応を追加。
+  - `tip_bolt*_dia` のみ入力され `dx`/`dy` が空欄のときに主桁中心 `(0, 0)` へ不要なボルトスペーサーが生成される不具合を修正（`core/export_3d.py`）。
+
+---
+
 ## Ver.1.3.4 (2026-12-03)
 
 ### 新機能 (New Features)

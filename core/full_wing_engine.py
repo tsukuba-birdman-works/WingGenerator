@@ -17,6 +17,225 @@ from core.export_3d import Wing3DBuilder
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# ISO / JIS メートルねじ締結部品規格テーブル (単位: mm)
+# (name, d_nom, hex_s, head_k, sw_od, sw_t, fw_od, fw_t, nut_s, nut_h)
+ISO_METRIC_BOLT_SPECS: List[Dict[str, Any]] = [
+    {"name": "M2",   "d_nom": 2.0,  "hex_s": 4.0,  "head_k": 1.4, "shcs_od": 3.8,  "shcs_h": 2.0,  "shcs_s": 1.5,  "shcs_t": 1.0, "sw_od": 4.4,  "sw_t": 0.5, "fw_od": 5.0,  "fw_t": 0.3, "nut_s": 4.0,  "nut_h": 2.8},
+    {"name": "M2.5", "d_nom": 2.5,  "hex_s": 5.0,  "head_k": 1.7, "shcs_od": 4.5,  "shcs_h": 2.5,  "shcs_s": 2.0,  "shcs_t": 1.1, "sw_od": 5.1,  "sw_t": 0.6, "fw_od": 6.0,  "fw_t": 0.5, "nut_s": 5.0,  "nut_h": 3.5},
+    {"name": "M3",   "d_nom": 3.0,  "hex_s": 5.5,  "head_k": 2.0, "shcs_od": 5.5,  "shcs_h": 3.0,  "shcs_s": 2.5,  "shcs_t": 1.3, "sw_od": 6.2,  "sw_t": 0.7, "fw_od": 7.0,  "fw_t": 0.5, "nut_s": 5.5,  "nut_h": 4.0},
+    {"name": "M4",   "d_nom": 4.0,  "hex_s": 7.0,  "head_k": 2.8, "shcs_od": 7.0,  "shcs_h": 4.0,  "shcs_s": 3.0,  "shcs_t": 2.0, "sw_od": 7.6,  "sw_t": 1.0, "fw_od": 9.0,  "fw_t": 0.8, "nut_s": 7.0,  "nut_h": 5.0},
+    {"name": "M5",   "d_nom": 5.0,  "hex_s": 8.0,  "head_k": 3.5, "shcs_od": 8.5,  "shcs_h": 5.0,  "shcs_s": 4.0,  "shcs_t": 2.5, "sw_od": 9.2,  "sw_t": 1.3, "fw_od": 10.0, "fw_t": 1.0, "nut_s": 8.0,  "nut_h": 5.0},
+    {"name": "M6",   "d_nom": 6.0,  "hex_s": 10.0, "head_k": 4.0, "shcs_od": 10.0, "shcs_h": 6.0,  "shcs_s": 5.0,  "shcs_t": 3.0, "sw_od": 12.2, "sw_t": 1.5, "fw_od": 12.5, "fw_t": 1.6, "nut_s": 10.0, "nut_h": 6.0},
+    {"name": "M8",   "d_nom": 8.0,  "hex_s": 13.0, "head_k": 5.3, "shcs_od": 13.0, "shcs_h": 8.0,  "shcs_s": 6.0,  "shcs_t": 4.0, "sw_od": 15.4, "sw_t": 2.0, "fw_od": 17.0, "fw_t": 1.6, "nut_s": 13.0, "nut_h": 8.0},
+    {"name": "M10",  "d_nom": 10.0, "hex_s": 17.0, "head_k": 6.4, "shcs_od": 16.0, "shcs_h": 10.0, "shcs_s": 8.0,  "shcs_t": 5.0, "sw_od": 18.4, "sw_t": 2.5, "fw_od": 21.0, "fw_t": 2.0, "nut_s": 17.0, "nut_h": 10.0},
+    {"name": "M12",  "d_nom": 12.0, "hex_s": 19.0, "head_k": 7.5, "shcs_od": 18.0, "shcs_h": 12.0, "shcs_s": 10.0, "shcs_t": 6.0, "sw_od": 21.5, "sw_t": 3.0, "fw_od": 24.0, "fw_t": 2.5, "nut_s": 19.0, "nut_h": 12.0},
+]
+
+
+def select_iso_bolt_spec(target_dia_mm: float) -> Dict[str, Any]:
+    """スペーサー内径（target_dia_mm）に最も近い ISO メートルねじ規格を返す（同距離なら小さい側を優先）。"""
+    d = max(1.0, float(target_dia_mm or 3.0))
+    return min(ISO_METRIC_BOLT_SPECS, key=lambda s: (abs(s["d_nom"] - d), s["d_nom"]))
+
+
+def _axis_frame_4x4(origin: np.ndarray, axis_z: np.ndarray) -> np.ndarray:
+    """ローカル +Z 軸を world の axis_z 方向に向け、原点を origin に置く 4x4 変換行列を返す。"""
+    z = np.asarray(axis_z, dtype=float)
+    n = float(np.linalg.norm(z))
+    z = (z / n) if n > 1e-12 else np.array([0.0, 1.0, 0.0], dtype=float)
+    ref = np.array([0.0, 0.0, 1.0], dtype=float) if abs(z[2]) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=float)
+    x = np.cross(ref, z)
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    mat = np.eye(4, dtype=float)
+    mat[:3, 0] = x
+    mat[:3, 1] = y
+    mat[:3, 2] = z
+    mat[:3, 3] = np.asarray(origin, dtype=float)
+    return mat
+
+
+def _make_annulus_mesh(r_in: float, r_out: float, height: float, sections: int = 24, split_gap_deg: float = 0.0):
+    """Z ∈ [0, height] のリング（平座金）または切り欠き付き C リング（ばね座金）を生成する。"""
+    import trimesh
+    from shapely.geometry import Polygon as ShPolygon
+
+    r_in = max(0.2, float(r_in))
+    r_out = max(r_in + 0.3, float(r_out))
+    height = max(0.1, float(height))
+
+    if split_gap_deg > 1e-3:
+        gap_rad = np.radians(split_gap_deg)
+        ang = np.linspace(gap_rad * 0.5, 2.0 * np.pi - gap_rad * 0.5, max(12, sections))
+        outer_pts = np.column_stack([r_out * np.cos(ang), r_out * np.sin(ang)])
+        inner_pts = np.column_stack([r_in * np.cos(ang[::-1]), r_in * np.sin(ang[::-1])])
+        poly = ShPolygon(np.vstack([outer_pts, inner_pts])).buffer(0)
+    else:
+        ang = np.linspace(0.0, 2.0 * np.pi, max(12, sections), endpoint=False)
+        outer_pts = np.column_stack([r_out * np.cos(ang), r_out * np.sin(ang)])
+        inner_pts = np.column_stack([r_in * np.cos(ang[::-1]), r_in * np.sin(ang[::-1])])
+        poly = ShPolygon(outer_pts, [inner_pts]).buffer(0)
+
+    return trimesh.creation.extrude_polygon(poly, height=height)
+
+
+def _apply_mesh_rgba(mesh, rgba: List[int], metallic: float = 0.8, roughness: float = 0.3):
+    """trimesh.Trimesh に PBR マテリアルと face_colors を設定する。"""
+    import trimesh
+    arr = np.asarray(rgba, dtype=np.uint8)
+    try:
+        mesh.visual = trimesh.visual.ColorVisuals(mesh=mesh, face_colors=np.tile(arr, (len(mesh.faces), 1)))
+    except Exception:
+        pass
+    try:
+        mesh.visual.material = trimesh.visual.material.PBRMaterial(
+            baseColorFactor=[c / 255.0 for c in rgba],
+            metallicFactor=metallic,
+            roughnessFactor=roughness,
+        )
+    except Exception:
+        pass
+    return mesh
+
+
+def _make_socket_head_mesh(outer_r: float, head_h: float, hex_s: float, socket_depth: float, sections: int = 24):
+    """Z ∈ [0, head_h] の六角穴付きボルト頭部（円筒ベース + 上面六角穴くり抜きリング）を生成する。"""
+    import trimesh
+    from shapely.geometry import Polygon as ShPolygon
+
+    outer_r = max(0.8, float(outer_r))
+    head_h = max(0.5, float(head_h))
+    socket_depth = min(max(0.2, float(socket_depth)), head_h * 0.75)
+    base_h = max(0.2, head_h - socket_depth)
+    hex_r = min(float(hex_s) / np.sqrt(3.0), outer_r * 0.85)
+
+    # 下部ソリッド円筒
+    base_cyl = trimesh.creation.cylinder(radius=outer_r, height=base_h, sections=sections)
+    base_cyl.apply_translation([0.0, 0.0, base_h * 0.5])
+
+    # 上部六角穴付きリング
+    ang_o = np.linspace(0.0, 2.0 * np.pi, max(16, sections), endpoint=False)
+    outer_pts = np.column_stack([outer_r * np.cos(ang_o), outer_r * np.sin(ang_o)])
+    ang_h = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False) + np.pi / 6.0
+    inner_hex = np.column_stack([hex_r * np.cos(ang_h[::-1]), hex_r * np.sin(ang_h[::-1])])
+    ring_poly = ShPolygon(outer_pts, [inner_hex]).buffer(0)
+    top_ring = trimesh.creation.extrude_polygon(ring_poly, height=socket_depth)
+    top_ring.apply_translation([0.0, 0.0, base_h])
+
+    return trimesh.util.concatenate([base_cyl, top_ring])
+
+
+def build_joint_bolt_assembly_meshes(
+    p_root_face: np.ndarray,
+    p_tip_face: np.ndarray,
+    u_axis: np.ndarray,
+    spec: Dict[str, Any],
+    bolt_head_side: str = "root",
+    bolt_head_type: str = "hex",
+    protrusion_mm: float = 2.0,
+) -> Dict[str, Any]:
+    """
+    指定した接合部ボルト1本分の 3D メッシュ辞書を生成する。
+    スタックアップ順:
+      ボルト頭 → ばね座金 → 平座金 → [エンドリブ + エンドリブ] → 平座金 → ロックナット
+    bolt_head_side:
+      - 'root': 翼根側がボルト頭、翼端側がロックナット
+      - 'tip' : 翼端側がボルト頭、翼根側がロックナット
+    bolt_head_type:
+      - 'hex'   : 六角ボルト (ISO 4017)
+      - 'socket': 六角穴付きボルト / キャップボルト (ISO 4762)
+    """
+    import trimesh
+
+    u = np.asarray(u_axis, dtype=float)
+    un = float(np.linalg.norm(u))
+    u = (u / un) if un > 1e-12 else np.array([0.0, 1.0, 0.0], dtype=float)
+
+    d_nom = float(spec["d_nom"])
+    hex_r = float(spec["hex_s"]) / np.sqrt(3.0)
+    head_k = float(spec["head_k"])
+    sw_od = float(spec["sw_od"])
+    sw_t = float(spec["sw_t"])
+    fw_od = float(spec["fw_od"])
+    fw_t = float(spec["fw_t"])
+    nut_r = float(spec["nut_s"]) / np.sqrt(3.0)
+    nut_h = float(spec["nut_h"])
+    hole_r = d_nom * 0.5 + 0.15
+
+    if str(bolt_head_side or "root").lower() == "tip":
+        head_face = np.asarray(p_tip_face, dtype=float)
+        nut_face = np.asarray(p_root_face, dtype=float)
+        n_head = u
+        n_nut = -u
+    else:
+        head_face = np.asarray(p_root_face, dtype=float)
+        nut_face = np.asarray(p_tip_face, dtype=float)
+        n_head = -u
+        n_nut = u
+
+    # 1. 平座金 (ボルト頭側 + ナット側)
+    fw_head = _make_annulus_mesh(hole_r, fw_od * 0.5, fw_t, sections=24, split_gap_deg=0.0)
+    fw_head.apply_transform(_axis_frame_4x4(head_face, n_head))
+
+    fw_nut = _make_annulus_mesh(hole_r, fw_od * 0.5, fw_t, sections=24, split_gap_deg=0.0)
+    fw_nut.apply_transform(_axis_frame_4x4(nut_face, n_nut))
+    flat_washers = trimesh.util.concatenate([fw_head, fw_nut])
+    _apply_mesh_rgba(flat_washers, [215, 222, 232, 255], metallic=0.85, roughness=0.25)
+
+    # 2. ばね座金 (ボルト頭側・平座金の外側、22° スプリット入り)
+    sw_origin = head_face + fw_t * n_head
+    spring_washer = _make_annulus_mesh(hole_r, sw_od * 0.5, sw_t, sections=24, split_gap_deg=22.0)
+    spring_washer.apply_transform(_axis_frame_4x4(sw_origin, n_head))
+    _apply_mesh_rgba(spring_washer, [160, 168, 180, 255], metallic=0.8, roughness=0.35)
+
+    # 3. ボルト (六角ボルト または 六角穴付きボルト + シャンク軸)
+    head_origin = head_face + (fw_t + sw_t) * n_head
+    if str(bolt_head_type or "hex").lower() in ("socket", "cap", "shcs"):
+        shcs_od = float(spec.get("shcs_od", d_nom * 1.75))
+        shcs_h = float(spec.get("shcs_h", d_nom))
+        shcs_s = float(spec.get("shcs_s", d_nom * 0.75))
+        shcs_t = float(spec.get("shcs_t", d_nom * 0.5))
+        bolt_head = _make_socket_head_mesh(shcs_od * 0.5, shcs_h, shcs_s, shcs_t, sections=24)
+        bolt_head.apply_transform(_axis_frame_4x4(head_origin, n_head))
+    else:
+        bolt_head = trimesh.creation.cylinder(radius=hex_r, height=head_k, sections=6)
+        bolt_head.apply_translation([0.0, 0.0, head_k * 0.5])
+        bolt_head.apply_transform(_axis_frame_4x4(head_origin, n_head))
+
+    shank_start = head_origin
+    shank_end = nut_face + (fw_t + nut_h + max(0.5, float(protrusion_mm))) * n_nut
+    shank_vec = shank_end - shank_start
+    shank_len = float(np.linalg.norm(shank_vec))
+    shank = trimesh.creation.cylinder(radius=d_nom * 0.5, height=max(1.0, shank_len), sections=18)
+    shank.apply_translation([0.0, 0.0, max(1.0, shank_len) * 0.5])
+    shank.apply_transform(_axis_frame_4x4(shank_start, shank_vec))
+
+    bolt_mesh = trimesh.util.concatenate([bolt_head, shank])
+    _apply_mesh_rgba(bolt_mesh, [200, 208, 218, 255], metallic=0.9, roughness=0.2)
+
+    # 4. ロックナット (六角部 + ナイロンインサートカラー部)
+    nut_origin = nut_face + fw_t * n_nut
+    hex_h = nut_h * 0.68
+    collar_h = nut_h - hex_h
+    nut_hex = trimesh.creation.cylinder(radius=nut_r, height=hex_h, sections=6)
+    nut_hex.apply_translation([0.0, 0.0, hex_h * 0.5])
+    nut_hex.apply_transform(_axis_frame_4x4(nut_origin, n_nut))
+
+    nut_collar = trimesh.creation.cylinder(radius=float(spec["nut_s"]) * 0.47, height=collar_h, sections=18)
+    nut_collar.apply_translation([0.0, 0.0, hex_h + collar_h * 0.5])
+    nut_collar.apply_transform(_axis_frame_4x4(nut_origin, n_nut))
+
+    locknut_mesh = trimesh.util.concatenate([nut_hex, nut_collar])
+    _apply_mesh_rgba(locknut_mesh, [175, 192, 215, 255], metallic=0.85, roughness=0.28)
+
+    return {
+        "Bolt": bolt_mesh,
+        "SpringWasher": spring_washer,
+        "FlatWasher": flat_washers,
+        "LockNut": locknut_mesh,
+    }
+
+
 def _is_center_wing(wing_type: Any) -> bool:
     return str(wing_type or "").strip() in ("Center", "中央", "center", "Center (中央)")
 
@@ -362,6 +581,8 @@ def load_wing_config_as_builder_params(filepath: str) -> Dict[str, Any]:
                 "pos": float(pos_str),
                 "w": safe_f(flat_data.get(f"str_{name}_w"), 5.0) or 5.0,
                 "d": safe_f(flat_data.get(f"str_{name}_d"), 4.0) or 4.0,
+                "cap_t": max(0.0, safe_f(flat_data.get(f"str_{name}_cap_t"), 0.0) or 0.0),
+                "cap_w": max(0.0, safe_f(flat_data.get(f"str_{name}_cap_w"), 0.0) or 0.0),
                 "y_start": None,
                 "y_end": None,
                 "plank_int": safe_b(flat_data.get(f"str_{name}_plank_int", False)),
@@ -383,6 +604,8 @@ def load_wing_config_as_builder_params(filepath: str) -> Dict[str, Any]:
                 "pos": float(pos_str),
                 "w": safe_f(flat_data.get(f"lstr_{idx}_w"), 5.0) or 5.0,
                 "d": safe_f(flat_data.get(f"lstr_{idx}_d"), 4.0) or 4.0,
+                "cap_t": max(0.0, safe_f(flat_data.get(f"lstr_{idx}_cap_t"), 0.0) or 0.0),
+                "cap_w": max(0.0, safe_f(flat_data.get(f"lstr_{idx}_cap_w"), 0.0) or 0.0),
                 "y_start": float(ys_raw) if ys_raw else None,
                 "y_end": float(ye_raw) if ye_raw else None,
                 "plank_int": safe_b(flat_data.get(f"lstr_{idx}_plank_int", False)),
@@ -1645,10 +1868,301 @@ class FullWingAssemblyEngine:
                     "span_mm": d2["span"],
                 })
 
+        bolt_info = self.analyze_joint_bolts(sections, dihedral_mode=dihedral_mode)
+        for bm in bolt_info.get("bolts", []):
+            pm = bm["center_world"]
+            is_mis = bm.get("misaligned", False)
+            col = "#ef4444" if is_mis else "#22c55e"
+            shp = "x" if is_mis else "o"
+            lbl = "Joint Bolt Warning (ボルト穴ずれ)" if is_mis else "Joint Bolt (接合ボルト)"
+            front_markers.append({"y": float(pm[1]), "z": float(pm[2]), "color": col, "shape": shp, "label": lbl})
+            top_markers.append({"y": float(pm[1]), "x": float(pm[0]), "color": col, "shape": shp, "label": lbl})
+
         return {
             "front": {"polys": front_polys, "lines": front_lines, "markers": front_markers},
             "top": {"polys": top_polys, "lines": top_lines, "markers": top_markers},
             "joints_info": joints_info,
+            "bolt_analysis": bolt_info,
+        }
+
+    def _extract_panel_end_bolts(
+        self,
+        pl: Dict[str, Any],
+        end_kind: str,
+    ) -> List[Dict[str, Any]]:
+        """
+        指定パネルの端面 (end_kind: 'root' | 'tip' | 'right_tip' | 'left_tip') にある
+        ボルト穴のワールド3D中心座標・エンドリブ外面座標・軸方向・径情報を返す。
+        """
+        p = pl["params"]
+        y_positions = p.get("y_positions") or []
+        total_ribs = len(y_positions)
+        if total_ribs == 0:
+            return []
+
+        wing_type = p.get("wing_type", "Right")
+        is_c = _is_center_wing(wing_type)
+        src_is_left = _is_left_wing(wing_type)
+        align_mode = p.get("rib_extrude_align", "中心に合わせる")
+        cr_thick = float(p.get("cr_thick", 0.3) or 0.3)
+        span = float(pl["span"])
+
+        if end_kind == "root":
+            rib_idx = 0
+            y_local = float(y_positions[0])
+            loc = "root"
+            bolt_defs = [
+                ("Bolt1", p.get("root_bolt1", (None, None, -1.0))),
+                ("Bolt2", p.get("root_bolt2", (None, None, -1.0))),
+            ]
+            cr_in_act = bool(p.get("cr_root_in_act", False))
+            cr_out_act = bool(p.get("cr_root_out_act", False))
+        elif end_kind in ("tip", "right_tip", "left_tip"):
+            if is_c and end_kind == "left_tip":
+                rib_idx = 0
+                y_local = float(y_positions[0])
+            else:
+                rib_idx = total_ribs - 1
+                y_local = float(y_positions[-1])
+            loc = "tip"
+            bolt_defs = [
+                ("Bolt1", p.get("tip_bolt1", (None, None, -1.0))),
+                ("Bolt2", p.get("tip_bolt2", (None, None, -1.0))),
+            ]
+            cr_in_act = bool(p.get("cr_tip_in_act", False))
+            cr_out_act = bool(p.get("cr_tip_out_act", False))
+        else:
+            return []
+
+        thick = self.engine.get_rib_thickness_at_index(p, rib_idx, total_ribs, y_local)
+        y_s, y_e = self.engine.get_rib_extrude_range(y_local, rib_idx, total_ribs, thick, align_mode, wing_type)
+        y_min_all = min(y_s, y_e)
+        y_max_all = max(y_s, y_e)
+
+        if bool(p.get("export_carbon_ribs", True)) and cr_thick > 0:
+            if cr_in_act:
+                cs, ce = self.engine.get_carbon_rib_extrude_range(
+                    y_local, rib_idx, total_ribs, thick, cr_thick, align_mode, wing_type, loc=loc, pos="inner"
+                )
+                y_min_all = min(y_min_all, cs, ce)
+                y_max_all = max(y_max_all, cs, ce)
+            if cr_out_act:
+                cs, ce = self.engine.get_carbon_rib_extrude_range(
+                    y_local, rib_idx, total_ribs, thick, cr_thick, align_mode, wing_type, loc=loc, pos="outer"
+                )
+                y_min_all = min(y_min_all, cs, ce)
+                y_max_all = max(y_max_all, cs, ce)
+
+        y_mid = 0.5 * (y_min_all + y_max_all)
+        # core/engine.py と同一: スパー・ボルト穴は取り付け迎角 (base_aoa) のみで回転し、washout では回転しない
+        spar_rot_deg = float(p.get("base_aoa", 0.0) or 0.0)
+        s_theta = np.radians(-spar_rot_deg)
+        R_spar = np.array([[np.cos(s_theta), -np.sin(s_theta)], [np.sin(s_theta), np.cos(s_theta)]], dtype=float)
+        y_sgn = -1.0 if src_is_left else 1.0
+        spacer_inner_dia = float(p.get("bolt_spacer_inner_dia", 0.0) or 0.0)
+
+        # この端面の「外側（翼端方向）」のワールドY符号
+        if pl["side"] == 0:
+            out_y_sign = 1.0 if end_kind == "right_tip" else -1.0
+        else:
+            out_y_sign = float(pl["side"])
+
+        mirror_y = pl["mirror_y"]
+        side = pl["side"]
+        th0_deg = pl["dihedral_start_deg"]
+        th1_deg = pl["dihedral_deg"]
+        sym_center = (pl["dihedral_mode"] == "continuous")
+        att = pl["attach_xyz"]
+
+        holes: List[Dict[str, Any]] = []
+        for slot_name, b_tuple in bolt_defs:
+            if not b_tuple or len(b_tuple) < 3:
+                continue
+            dx, dy, dia = b_tuple[0], b_tuple[1], b_tuple[2]
+            if dx is None or dy is None or dia is None:
+                continue
+            try:
+                dx_f, dy_f, dia_f = float(dx), float(dy), float(dia)
+            except Exception:
+                continue
+            if dia_f <= 0.0:
+                continue
+
+            rot_xz = np.array([dx_f, dy_f], dtype=float).dot(R_spar.T)
+            bx, bz = float(rot_xz[0]), float(rot_xz[1])
+
+            pts_local = np.array([
+                [bx, y_sgn * y_mid, bz],
+                [bx, y_sgn * y_min_all, bz],
+                [bx, y_sgn * y_max_all, bz],
+            ], dtype=float)
+            pts_w = curve_transform_points_3d(
+                pts_local,
+                mirror_y=mirror_y,
+                side=side,
+                span=span,
+                th0_deg=th0_deg,
+                th1_deg=th1_deg,
+                attach_xyz=att,
+                symmetric_center=sym_center,
+            )
+            c_w, f_lo_w, f_hi_w = pts_w[0], pts_w[1], pts_w[2]
+            # 翼根側外面(inboard) と 翼端側外面(outboard) をワールドY方向で判別
+            if (f_hi_w[1] - f_lo_w[1]) * out_y_sign >= 0.0:
+                inboard_w, outboard_w = f_lo_w, f_hi_w
+            else:
+                inboard_w, outboard_w = f_hi_w, f_lo_w
+
+            ax = outboard_w - inboard_w
+            ax_n = float(np.linalg.norm(ax))
+            axis_out = (ax / ax_n) if ax_n > 1e-9 else np.array([0.0, out_y_sign, 0.0], dtype=float)
+
+            holes.append({
+                "slot": slot_name,
+                "dia": dia_f,
+                "spacer_inner_dia": spacer_inner_dia,
+                "center_world": c_w,
+                "inboard_face_world": inboard_w,
+                "outboard_face_world": outboard_w,
+                "axis_out": axis_out,
+                "panel_label": pl["label"],
+                "panel_id": pl["panel_id"],
+            })
+        return holes
+
+    def analyze_joint_bolts(
+        self,
+        sections: List[Dict[str, Any]],
+        dihedral_mode: str = "discontinuous",
+        pos_tol_mm: float = 0.5,
+        angle_tol_deg: float = 1.5,
+    ) -> Dict[str, Any]:
+        """
+        隣接する翼セクション接合部ごとにボルト穴の整合性を検査し、
+        締結ボルト仕様リスト (bolts) と警告メッセージリスト (warnings) を返す。
+        """
+        placements = self._resolve_placements(sections, dihedral_mode=dihedral_mode)
+        joint_pairs: List[Tuple[Dict[str, Any], str, Dict[str, Any], str, int]] = []
+
+        prev_right: Optional[Tuple[Dict[str, Any], str]] = None
+        prev_left: Optional[Tuple[Dict[str, Any], str]] = None
+
+        for pl in placements:
+            side = pl["side"]
+            if side == 0:
+                prev_right = (pl, "right_tip")
+                prev_left = (pl, "left_tip")
+            elif side == 1:
+                if prev_right is not None:
+                    joint_pairs.append((prev_right[0], prev_right[1], pl, "root", 1))
+                prev_right = (pl, "tip")
+            elif side == -1:
+                if prev_left is not None:
+                    joint_pairs.append((prev_left[0], prev_left[1], pl, "root", -1))
+                prev_left = (pl, "tip")
+
+        bolts: List[Dict[str, Any]] = []
+        warnings: List[str] = []
+
+        for j_idx, (in_pl, in_end, out_pl, out_end, side) in enumerate(joint_pairs):
+            in_holes = self._extract_panel_end_bolts(in_pl, in_end)
+            out_holes = self._extract_panel_end_bolts(out_pl, out_end)
+            if not in_holes and not out_holes:
+                continue
+
+            j_label = f"{in_pl['label']} ↔ {out_pl['label']}"
+            j_id = f"{in_pl['panel_id']}_{out_pl['panel_id']}"
+
+            if len(in_holes) != len(out_holes):
+                warnings.append(
+                    f"{j_label}: ボルト穴の数が一致しません（翼根側 {len(in_holes)}個 / 翼端側 {len(out_holes)}個）"
+                )
+
+            # 最近傍ペアリング（1〜2穴想定）
+            used_out = set()
+            matched_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            candidates = []
+            for ii, ih in enumerate(in_holes):
+                for oi, oh in enumerate(out_holes):
+                    dist = float(np.linalg.norm(oh["center_world"] - ih["center_world"]))
+                    candidates.append((dist, ii, oi))
+            candidates.sort(key=lambda t: t[0])
+            used_in = set()
+            for _, ii, oi in candidates:
+                if ii in used_in or oi in used_out:
+                    continue
+                used_in.add(ii)
+                used_out.add(oi)
+                matched_pairs.append((in_holes[ii], out_holes[oi]))
+
+            for p_idx, (ih, oh) in enumerate(matched_pairs):
+                u_avg = ih["axis_out"] + oh["axis_out"]
+                u_n = float(np.linalg.norm(u_avg))
+                u_axis = (u_avg / u_n) if u_n > 1e-9 else ih["axis_out"]
+
+                dv = oh["center_world"] - ih["center_world"]
+                axial_sep = float(np.dot(dv, u_axis))
+                radial_vec = dv - axial_sep * u_axis
+                radial_err = float(np.linalg.norm(radial_vec))
+
+                cos_a = float(np.clip(np.dot(ih["axis_out"], oh["axis_out"]), -1.0, 1.0))
+                angle_err_deg = float(np.degrees(np.arccos(cos_a)))
+
+                misaligned = False
+                if radial_err > pos_tol_mm:
+                    misaligned = True
+                    warnings.append(
+                        f"{j_label} [{ih['slot']}]: ボルト穴が {radial_err:.2f} mm ずれています"
+                        f" (ΔX={radial_vec[0]:+.2f}, ΔZ={radial_vec[2]:+.2f} mm)"
+                    )
+                if angle_err_deg > angle_tol_deg:
+                    misaligned = True
+                    warnings.append(
+                        f"{j_label} [{ih['slot']}]: ボルト穴軸が {angle_err_deg:.1f}° 傾いています"
+                    )
+
+                sp_in = float(ih.get("spacer_inner_dia", 0.0) or 0.0)
+                sp_out = float(oh.get("spacer_inner_dia", 0.0) or 0.0)
+                if sp_in > 0 and sp_out > 0 and abs(sp_in - sp_out) > 0.25:
+                    warnings.append(
+                        f"{j_label} [{ih['slot']}]: スペーサー内径が不一致（翼根側 Ø{sp_in:.1f} / 翼端側 Ø{sp_out:.1f} mm）"
+                    )
+
+                pos_sp = [v for v in (sp_in, sp_out) if v > 0.0]
+                target_d = min(pos_sp) if pos_sp else min(ih["dia"], oh["dia"])
+                spec = select_iso_bolt_spec(target_d)
+
+                p_mid = 0.5 * (ih["center_world"] + oh["center_world"])
+                s_root = min(
+                    float(np.dot(ih["inboard_face_world"] - p_mid, u_axis)),
+                    float(np.dot(oh["inboard_face_world"] - p_mid, u_axis)),
+                )
+                s_tip = max(
+                    float(np.dot(ih["outboard_face_world"] - p_mid, u_axis)),
+                    float(np.dot(oh["outboard_face_world"] - p_mid, u_axis)),
+                )
+                p_root_face = p_mid + s_root * u_axis
+                p_tip_face = p_mid + s_tip * u_axis
+
+                bolts.append({
+                    "joint_id": j_id,
+                    "joint_label": j_label,
+                    "slot": ih["slot"],
+                    "spec": spec,
+                    "target_dia": target_d,
+                    "center_world": p_mid,
+                    "p_root_face": p_root_face,
+                    "p_tip_face": p_tip_face,
+                    "u_axis": u_axis,
+                    "grip_mm": float(s_tip - s_root),
+                    "radial_err_mm": radial_err,
+                    "angle_err_deg": angle_err_deg,
+                    "misaligned": misaligned,
+                })
+
+        return {
+            "bolts": bolts,
+            "warnings": warnings,
         }
 
     def assemble_3d_scene(
@@ -1656,6 +2170,9 @@ class FullWingAssemblyEngine:
         sections: List[Dict[str, Any]],
         local_3d_cache: Dict[str, Dict[str, Any]],
         dihedral_mode: str = "discontinuous",
+        show_joint_bolts: bool = True,
+        bolt_head_side: str = "root",
+        bolt_head_type: str = "hex",
     ) -> Tuple[Dict[str, Any], List[Tuple[np.ndarray, str, float, str]]]:
         """
         キャッシュされた各パネルのローカル 3D メッシュを配置ルールと上反角モードで変換し、
@@ -1720,6 +2237,26 @@ class FullWingAssemblyEngine:
                 symmetric_center=sym_center,
             )
             aux_lines.append((pts_world, "#f59e0b", 1.5, "dashdot"))
+
+        # 接合ボルト締結アセンブリ (ボルト → ばね座金 → 平座金 → エンドリブ×2 → 平座金 → ロックナット)
+        if show_joint_bolts:
+            bolt_info = self.analyze_joint_bolts(sections, dihedral_mode=dihedral_mode)
+            for bm in bolt_info.get("bolts", []):
+                try:
+                    parts = build_joint_bolt_assembly_meshes(
+                        p_root_face=bm["p_root_face"],
+                        p_tip_face=bm["p_tip_face"],
+                        u_axis=bm["u_axis"],
+                        spec=bm["spec"],
+                        bolt_head_side=bolt_head_side,
+                        bolt_head_type=bolt_head_type,
+                    )
+                    tag = f"{bm['joint_id']}_{bm['slot']}_{bm['spec']['name']}"
+                    for p_key, p_mesh in parts.items():
+                        if p_mesh is not None and len(p_mesh.faces) > 0:
+                            combined_geoms[f"Joint{p_key}__{tag}"] = p_mesh
+                except Exception as e:
+                    print(f"Joint bolt mesh error ({bm.get('joint_id')} {bm.get('slot')}): {e}")
 
         return combined_geoms, aux_lines
 

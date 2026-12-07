@@ -1479,6 +1479,91 @@ class SpindleCAMEngine:
 
         return "\n".join(gcode), warnings
 
+    @staticmethod
+    def _support_tokens(poly_name: str) -> List[str]:
+        """Split a support polygon name like `Support_R'+TE` into uppercase tokens `[\"R'\", \"TE\"]`."""
+        s = str(poly_name or '').strip()
+        if not s.lower().startswith('support_'):
+            return []
+        body = s[8:]
+        sep = '+' if '+' in body else '_'
+        return [tok.strip().upper() for tok in body.split(sep) if tok.strip()]
+
+    @staticmethod
+    def _match_split_jig_target_polys(raw_polys: List[Dict[str, Any]], target_part: str) -> Tuple[List[Dict[str, Any]], str]:
+        """Filter split-jig layout polygons for `target_part`, supporting merged `+` support names."""
+        def _has_family(poly_name: str, fam: str) -> bool:
+            tokens = SpindleCAMEngine._support_tokens(poly_name)
+            if fam == 'F':
+                return any(t.startswith('F') for t in tokens)
+            if fam == 'M':
+                return any(t == 'M' for t in tokens)
+            if fam == 'R':
+                return any(t.startswith('R') for t in tokens)
+            if fam == 'TE':
+                return any(t == 'TE' for t in tokens)
+            return False
+
+        def _fmt_display(polys: List[Dict[str, Any]], default_name: str) -> str:
+            if not polys:
+                return default_name
+            if len(polys) == 1:
+                return str(polys[0].get('name', default_name)).replace('_', ' ')
+            return " / ".join(str(p.get('name', '')).replace('_', ' ') for p in polys)
+
+        tp_norm = str(target_part or '').strip().lower()
+        if (
+            tp_norm in ['all', 'all layout', '全パーツ一括', '全パーツ一括 (all layout)', '']
+            or 'all layout' in tp_norm
+            or '全パーツ' in tp_norm
+        ):
+            return list(raw_polys), "All Layout"
+
+        exact = [p for p in raw_polys if str(p.get('name', '')).strip().lower() == tp_norm]
+        if exact:
+            return exact, _fmt_display(exact, str(target_part))
+
+        if 'r+te' in tp_norm or 'r_te' in tp_norm or "r'+te" in tp_norm:
+            selected_polys = [
+                p for p in raw_polys
+                if _has_family(p.get('name', ''), 'R') and _has_family(p.get('name', ''), 'TE')
+            ]
+            if not selected_polys:
+                selected_polys = [
+                    p for p in raw_polys
+                    if _has_family(p.get('name', ''), 'R') or _has_family(p.get('name', ''), 'TE')
+                ]
+            return selected_polys, _fmt_display(selected_polys, "Support R+TE")
+
+        if 'support_f' in tp_norm or '支持部 f' in tp_norm or '前縁' in tp_norm or tp_norm == 'f':
+            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'F')]
+            return selected_polys, _fmt_display(selected_polys, "Support F")
+
+        if 'support_m' in tp_norm or '支持部 m' in tp_norm or '中央' in tp_norm or tp_norm == 'm':
+            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'M')]
+            return selected_polys, _fmt_display(selected_polys, "Support M")
+
+        if 'support_r' in tp_norm or '支持部 r' in tp_norm or '後桁' in tp_norm or tp_norm == 'r':
+            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'R')]
+            return selected_polys, _fmt_display(selected_polys, "Support R")
+
+        if 'support_te' in tp_norm or '支持部 te' in tp_norm or '後縁' in tp_norm or tp_norm == 'te':
+            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'TE')]
+            return selected_polys, _fmt_display(selected_polys, "Support TE")
+
+        if 'base_plate' in tp_norm or 'ベースプレート' in tp_norm or 'base' in tp_norm:
+            selected_polys = [p for p in raw_polys if 'base_plate' in p['name'].lower() or 'base' in p['name'].lower()]
+            return selected_polys, "Base Plate"
+
+        if 'foot' in tp_norm or 'feet' in tp_norm or 'ジグ足' in tp_norm or '足' in tp_norm:
+            selected_polys = [p for p in raw_polys if 'foot' in p['name'].lower() or 'feet' in p['name'].lower()]
+            return selected_polys, "Jig Feet"
+
+        matching = [p for p in raw_polys if tp_norm in p['name'].lower()]
+        if matching:
+            return matching, str(matching[0]['name'])
+        return list(raw_polys), "All Layout"
+
     def compute_split_jig_cam_data(self, split_res: Dict[str, Any], params: Dict[str, Any], target_part: str = "All Layout") -> Dict[str, Any]:
         """
         Compute CAM toolpaths, tab positions, and 3D paths for a split jig.
@@ -1534,43 +1619,7 @@ class SpindleCAMEngine:
         all_texts = split_layout.get('texts', [])
 
         # Filter target part
-        tp_norm = str(target_part).strip().lower()
-        if tp_norm in ['all', 'all layout', '全パーツ一括', '全パーツ一括 (all layout)', ''] or 'all' in tp_norm:
-            selected_polys = list(raw_polys)
-            part_display_name = "All Layout"
-        elif 'support_f' in tp_norm or '支持部 f' in tp_norm or '前縁' in tp_norm or tp_norm == 'f':
-            selected_polys = [p for p in raw_polys if 'support_f' in p['name'].lower()]
-            part_display_name = "Support F"
-        elif 'support_m' in tp_norm or '支持部 m' in tp_norm or '中央' in tp_norm or tp_norm == 'm':
-            selected_polys = [p for p in raw_polys if 'support_m' in p['name'].lower()]
-            part_display_name = "Support M"
-        elif 'support_r_te' in tp_norm or '支持部 r+te' in tp_norm or 'r+te' in tp_norm:
-            selected_polys = [p for p in raw_polys if 'support_r_te' in p['name'].lower() or ('support_r' in p['name'].lower() or 'support_te' in p['name'].lower())]
-            part_display_name = "Support R+TE"
-        elif 'support_r' in tp_norm or '支持部 r' in tp_norm or '後桁' in tp_norm or tp_norm == 'r':
-            selected_polys = [p for p in raw_polys if 'support_r' in p['name'].lower() and 'te' not in p['name'].lower()]
-            if not selected_polys:
-                selected_polys = [p for p in raw_polys if 'support_r_te' in p['name'].lower()]
-            part_display_name = "Support R" if selected_polys and 'support_r_te' not in selected_polys[0]['name'].lower() else "Support R+TE"
-        elif 'support_te' in tp_norm or '支持部 te' in tp_norm or '後縁' in tp_norm or tp_norm == 'te':
-            selected_polys = [p for p in raw_polys if 'support_te' in p['name'].lower() and 'support_r_te' not in p['name'].lower()]
-            if not selected_polys:
-                selected_polys = [p for p in raw_polys if 'support_r_te' in p['name'].lower()]
-            part_display_name = "Support TE" if selected_polys and 'support_r_te' not in selected_polys[0]['name'].lower() else "Support R+TE"
-        elif 'base_plate' in tp_norm or 'ベースプレート' in tp_norm or 'base' in tp_norm:
-            selected_polys = [p for p in raw_polys if 'base_plate' in p['name'].lower() or 'base' in p['name'].lower()]
-            part_display_name = "Base Plate"
-        elif 'foot' in tp_norm or 'feet' in tp_norm or 'ジグ足' in tp_norm or '足' in tp_norm:
-            selected_polys = [p for p in raw_polys if 'foot' in p['name'].lower() or 'feet' in p['name'].lower()]
-            part_display_name = "Jig Feet"
-        else:
-            matching = [p for p in raw_polys if tp_norm in p['name'].lower()]
-            if matching:
-                selected_polys = matching
-                part_display_name = matching[0]['name']
-            else:
-                selected_polys = list(raw_polys)
-                part_display_name = "All Layout"
+        selected_polys, part_display_name = self._match_split_jig_target_polys(raw_polys, target_part)
 
         if not selected_polys:
             warnings.append(f"No geometry found for target part '{target_part}'")

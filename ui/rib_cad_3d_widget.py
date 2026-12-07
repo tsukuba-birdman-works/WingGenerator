@@ -260,7 +260,7 @@ class RibCAD3DWidget(QWidget):
             col_cat = np.array([239, 68, 68])    # Red (Xブレース)
             cat = 'stringers'
             alp_cat = 255
-        elif 'spar' in lower_name or 'pipe' in lower_name or 'bolt' in lower_name or 'sleeve' in lower_name or 'connector' in lower_name:
+        elif 'spar' in lower_name or 'pipe' in lower_name or 'bolt' in lower_name or 'washer' in lower_name or 'locknut' in lower_name or 'sleeve' in lower_name or 'connector' in lower_name:
             if 'main' in lower_name:
                 col_cat = np.array([100, 116, 139])  # Slate Carbon
             elif 'front' in lower_name:
@@ -269,6 +269,14 @@ class RibCAD3DWidget(QWidget):
                 col_cat = np.array([59, 130, 246])   # Royal Blue
             elif 'diag' in lower_name:
                 col_cat = np.array([168, 85, 247])   # Violet
+            elif 'springwasher' in lower_name:
+                col_cat = np.array([234, 179, 8])    # Gold (ばね座金)
+            elif 'flatwasher' in lower_name:
+                col_cat = np.array([226, 232, 240])  # Bright Silver (平座金)
+            elif 'locknut' in lower_name:
+                col_cat = np.array([96, 165, 250])   # Steel Blue (ロックナット)
+            elif 'jointbolt' in lower_name:
+                col_cat = np.array([203, 213, 225])  # Stainless Silver (接合ボルト)
             else:
                 col_cat = np.array([148, 163, 184])  # Silver Slate
             cat = 'spars'

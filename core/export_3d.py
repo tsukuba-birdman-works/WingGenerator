@@ -22,6 +22,9 @@ class Wing3DBuilder:
         stringer_segments = {}
         stringer_last_rib = {}
         stringer_order = []
+        stringer_cap_segments = {}
+        stringer_cap_last_rib = {}
+        stringer_cap_order = []
         te_cap_curves = []
         rib_orig_pts_list = []  # 各リブのオフセットなし翻型輪郭点列（両面テープ計算用）
         rib_truss_reduction_pcts = []
@@ -124,7 +127,7 @@ class Wing3DBuilder:
             b1 = self.p.get('root_bolt1', (0,0,0)) if is_root else (self.p.get('tip_bolt1', (0,0,0)) if is_tip else (0,0,0))
             b2 = self.p.get('root_bolt2', (0,0,0)) if is_root else (self.p.get('tip_bolt2', (0,0,0)) if is_tip else (0,0,0))
             
-            if b1[2] > 0:
+            if b1 and len(b1) >= 3 and b1[0] is not None and b1[1] is not None and b1[2] is not None and b1[2] > 0:
                 bolt1_outer = b1[2] / 2.0
                 cx, cy = res.c_b1[0] - c_m[0], res.c_b1[1] - c_m[1]
                 y_center = y_start + thick / 2.0
@@ -135,7 +138,7 @@ class Wing3DBuilder:
                 if spacer_mesh:
                     other_meshes[f"Bolt1_Spacer_{i}"] = spacer_mesh
 
-            if b2[2] > 0:
+            if b2 and len(b2) >= 3 and b2[0] is not None and b2[1] is not None and b2[2] is not None and b2[2] > 0:
                 bolt2_outer = b2[2] / 2.0
                 cx, cy = res.c_b2[0] - c_m[0], res.c_b2[1] - c_m[1]
                 y_center = y_start + thick / 2.0
@@ -165,6 +168,7 @@ class Wing3DBuilder:
             # Stringers (全スパン＋局所ストリンガー対応: IDベースで連続区間ごとにロフト)
             wing_type = self.p.get('wing_type', 'Right')
             active_s_data = self.engine.filter_stringers_for_y(self.p.get('stringers_data', []), y_local, wing_type)
+            cap_pts_at_rib = getattr(res_loft, 'stringer_cap_pts_list', None) or []
             for idx, st_pts in enumerate(res_loft[21]):
                 if idx < len(active_s_data):
                     st_info = active_s_data[idx]
@@ -182,6 +186,19 @@ class Wing3DBuilder:
                 else:
                     stringer_segments[sid].append([curve_3d])
                 stringer_last_rib[sid] = i
+
+                if idx < len(cap_pts_at_rib):
+                    c_pts = cap_pts_at_rib[idx]
+                    if c_pts is not None and len(c_pts) >= 3:
+                        cap_curve_3d = np.insert(self._to_rel(c_pts, c_m_loft), 1, y_loft, axis=1)
+                        if sid not in stringer_cap_segments:
+                            stringer_cap_segments[sid] = [[cap_curve_3d]]
+                            stringer_cap_order.append(sid)
+                        elif stringer_cap_last_rib.get(sid) == i - 1:
+                            stringer_cap_segments[sid][-1].append(cap_curve_3d)
+                        else:
+                            stringer_cap_segments[sid].append([cap_curve_3d])
+                        stringer_cap_last_rib[sid] = i
 
             # TE Caps
             if not te_cap_curves: te_cap_curves = [[] for _ in res_loft[22]]
@@ -283,6 +300,12 @@ class Wing3DBuilder:
                     if len(seg_curves) >= 2:
                         other_meshes[f"Stringer_{str_mesh_idx}"] = Wing3DExporter.generate_lofted_surface(seg_curves)
                         str_mesh_idx += 1
+            str_cap_mesh_idx = 0
+            for sid in stringer_cap_order:
+                for seg_curves in stringer_cap_segments.get(sid, []):
+                    if len(seg_curves) >= 2:
+                        other_meshes[f"Stringer_Cap_{str_cap_mesh_idx}"] = Wing3DExporter.generate_lofted_surface(seg_curves)
+                        str_cap_mesh_idx += 1
         if self.p['export_te_caps']:
             for i, c_curves in enumerate(te_cap_curves):
                 if len(c_curves) >= 2: other_meshes[f"TE_Cap_{i}"] = Wing3DExporter.generate_lofted_surface(c_curves)
@@ -315,6 +338,7 @@ class Wing3DBuilder:
             'Plank_Sheet': get_mat_props('mat_plank_sheet', [240, 240, 240, 255], 'Ethylene Sheet (White)'),
             'TE_Skin': get_mat_props('mat_te'),
             'Connector': get_mat_props('mat_connectors', [30,30,30,255]),
+            'Stringer_Cap': get_mat_props('mat_te_caps', [30, 30, 30, 255]),
             'Stringer': get_mat_props('mat_stringers'),
             'XBraceWire': get_mat_props('mat_xbrace_wires'),
             'Diag_Spar': get_mat_props('mat_diag_spars', [30,30,30,255]),
@@ -965,7 +989,6 @@ class Wing3DBuilder:
             if y_val < eff_rear[0][1]: return eff_rear[0].copy()
             return eff_rear[-1].copy()
 
-        R_main = self.p['spar_hole_dia'] / 2.0
         r_conn = self.p['rear_spar_dia'] / 2.0
         wire_radius = self.p.get('xbrace_wire_dia', 2.0) / 2.0  # ケブラー線の太さ
         wire_idx = 0
@@ -973,53 +996,81 @@ class Wing3DBuilder:
         conn_wraps = set()
         eff_conns = self.engine.get_effective_connectors(self.p)
         eff_xb_zones = self.engine.get_effective_xb_zones(self.p)
+
+        def _find_nearest_conn(y_target):
+            best = None
+            best_d = 3.0 * r_conn + wire_radius + 5.0
+            for cy, ctype, _ in eff_conns:
+                d = abs(float(cy) - float(y_target))
+                if d <= best_d:
+                    best_d = d
+                    best = (float(cy), str(ctype))
+            return best
+
         for y_s, y_e, offset in eff_xb_zones:
             p_rear_s, p_rear_e = get_rear_pt(y_s), get_rear_pt(y_e)
             y_m_s, y_m_e = p_rear_s[1] - offset, p_rear_e[1] + offset
 
-            vec_s = p_rear_s - np.array([0.0, y_m_s, 0.0])
-            u_s = vec_s / np.linalg.norm(vec_s) if np.linalg.norm(vec_s) > 0 else np.array([1.0, 0.0, 0.0])
-            vec_e = p_rear_e - np.array([0.0, y_m_e, 0.0])
-            u_e = vec_e / np.linalg.norm(vec_e) if np.linalg.norm(vec_e) > 0 else np.array([1.0, 0.0, 0.0])
-
-            c_wrap_s = p_rear_s - u_s * (r_conn + wire_radius * 2.0)
-            c_wrap_e = p_rear_e - u_e * (r_conn + wire_radius * 2.0)
-
+            # 主桁巻き付けリング (楕円断面、局所主桁形状に合わせる)
             for y_val in (y_m_s, y_m_e):
-                if y_val not in main_wraps:
-                    # 主桁巻き付け部を楕円パイプに変更 (局所主桁形状に合わせる)
+                y_key = round(float(y_val), 3)
+                if y_key not in main_wraps:
                     dh, dv = self.engine.get_main_spar_dia_at_y(self.p, y_val)
-                    wrap_m = Wing3DExporter.generate_pipe_mesh([[0.0, y_val - wire_radius, 0.0], [0.0, y_val + wire_radius, 0.0]], (dh/2.0 + wire_radius*2, dv/2.0 + wire_radius*2), (dh/2.0, dv/2.0))
-                    if wrap_m: meshes[f"XBraceWire_WrapM_{wire_idx}"] = wrap_m
-                    main_wraps.add(y_val); wire_idx += 1
-            
-            for y_c, c_wrap, u_vec in [(y_s, c_wrap_s, u_s), (y_e, c_wrap_e, u_e)]:
-                if y_c not in conn_wraps:
-                    is_v_shape = False
-                    for cy, ctype, _ in eff_conns:
-                        if abs(cy - y_c) < 1e-3 and str(ctype).startswith("V"):
-                            is_v_shape = True
-                            break
-                    
-                    if is_v_shape:
-                        # V字コネクタの場合は2本のパイプを覆うようにY軸方向に長いスタジアム型のトーラスにする
-                        wrap_c = Wing3DExporter.generate_stadium_torus_mesh(c_wrap, u_vec, r_conn, r_conn, wire_radius)
-                    else:
-                        # 通常のY字コネクタは従来通り
-                        path_c = [c_wrap - u_vec * wire_radius, c_wrap + u_vec * wire_radius]
-                        wrap_c = Wing3DExporter.generate_swept_mesh(path_c, r_conn + wire_radius)
-                        
-                    if wrap_c: meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
-                    conn_wraps.add(y_c); wire_idx += 1
+                    wrap_m = Wing3DExporter.generate_pipe_mesh(
+                        [[0.0, y_val - wire_radius, 0.0], [0.0, y_val + wire_radius, 0.0]],
+                        (dh / 2.0 + wire_radius * 2.0, dv / 2.0 + wire_radius * 2.0),
+                        (dh / 2.0, dv / 2.0),
+                    )
+                    if wrap_m:
+                        meshes[f"XBraceWire_WrapM_{wire_idx}"] = wrap_m
+                    main_wraps.add(y_key)
+                    wire_idx += 1
 
-            R_main_s = self.engine.get_main_spar_dia_at_y(self.p, y_m_s)[0] / 2.0
-            R_main_e = self.engine.get_main_spar_dia_at_y(self.p, y_m_e)[0] / 2.0
-            # 主桁--リアスパ中心線上の平面内にXブレースワイヤーを配置し、リブ穴中心を通過させる
-            p_m1 = np.array([0.0, y_m_s, 0.0]) + u_s * (R_main_s + wire_radius)
-            p_c1 = c_wrap_e
-            p_c2 = c_wrap_s
-            p_m2 = np.array([0.0, y_m_e, 0.0]) + u_e * (R_main_e + wire_radius)
-            
+            # リアスパ側の巻き付けリング: リアスパではなくコネクタ付け根に巻き付ける
+            rear_attach_pts = []
+            for y_end, p_r_end in ((y_s, p_rear_s), (y_e, p_rear_e)):
+                nearest = _find_nearest_conn(y_end)
+                if nearest is not None:
+                    cy, ctype = nearest
+                    p_rc = get_rear_pt(cy)
+                    vec_c = p_rc - np.array([0.0, cy, 0.0])
+                    u_c = vec_c / np.linalg.norm(vec_c) if np.linalg.norm(vec_c) > 0 else np.array([1.0, 0.0, 0.0])
+                    c_wrap = p_rc - u_c * (r_conn + wire_radius * 2.0)
+                    c_key = round(cy, 3)
+                    if c_key not in conn_wraps:
+                        if ctype.startswith("V"):
+                            wrap_c = Wing3DExporter.generate_stadium_torus_mesh(c_wrap, u_c, r_conn, r_conn, wire_radius)
+                        else:
+                            path_c = [c_wrap - u_c * wire_radius, c_wrap + u_c * wire_radius]
+                            wrap_c = Wing3DExporter.generate_swept_mesh(path_c, r_conn + wire_radius)
+                        if wrap_c:
+                            meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
+                        conn_wraps.add(c_key)
+                        wire_idx += 1
+                    # ワイヤー接続点はコネクタ外側 (y_end) かつコネクタ巻き付けリング上面に合わせる
+                    rear_attach_pts.append(np.array([c_wrap[0], p_r_end[1], c_wrap[2] + r_conn + wire_radius], dtype=float))
+                else:
+                    vec_e = p_r_end - np.array([0.0, p_r_end[1], 0.0])
+                    u_e = vec_e / np.linalg.norm(vec_e) if np.linalg.norm(vec_e) > 0 else np.array([1.0, 0.0, 0.0])
+                    c_wrap = p_r_end - u_e * (r_conn + wire_radius * 2.0)
+                    c_key = round(float(p_r_end[1]), 3)
+                    if c_key not in conn_wraps:
+                        path_c = [c_wrap - u_e * wire_radius, c_wrap + u_e * wire_radius]
+                        wrap_c = Wing3DExporter.generate_swept_mesh(path_c, r_conn + wire_radius)
+                        if wrap_c:
+                            meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
+                        conn_wraps.add(c_key)
+                        wire_idx += 1
+                    rear_attach_pts.append(np.array([c_wrap[0], p_r_end[1], c_wrap[2] + r_conn + wire_radius], dtype=float))
+
+            # コネクタ外側から主桁上面・コネクタ上面を通って対角線に張る X ブレースワイヤー
+            _, dv_s = self.engine.get_main_spar_dia_at_y(self.p, y_m_s)
+            _, dv_e = self.engine.get_main_spar_dia_at_y(self.p, y_m_e)
+            p_m1 = np.array([0.0, y_m_s, dv_s / 2.0 + wire_radius], dtype=float)
+            p_c1 = rear_attach_pts[1]
+            p_c2 = rear_attach_pts[0]
+            p_m2 = np.array([0.0, y_m_e, dv_e / 2.0 + wire_radius], dtype=float)
+
             meshes[f"XBraceWire_{wire_idx}"] = Wing3DExporter.generate_swept_mesh([p_m1, p_c1], wire_radius); wire_idx += 1
             meshes[f"XBraceWire_{wire_idx}"] = Wing3DExporter.generate_swept_mesh([p_c2, p_m2], wire_radius); wire_idx += 1
 
@@ -1911,16 +1962,33 @@ class Wing3DExporter:
                     "    bpy.ops.object.select_all(action='DESELECT')",
                     "    base_obj.select_set(True)",
                     "    bpy.context.view_layer.objects.active = base_obj",
-                    "    mod = base_obj.modifiers.new(name='Boolean', type='BOOLEAN')",
-                    "    mod.object = joined_sub",
-                    "    mod.operation = 'DIFFERENCE'",
-                    f"    mod.solver = '{solver}'",
-                    "    try:",
-                    "        bpy.ops.object.modifier_apply(modifier=mod.name)",
-                    "    except Exception:",
-                    "        try: mod.solver = 'FAST'",
-                    "        except Exception: mod.solver = 'FLOAT'",
-                    "        bpy.ops.object.modifier_apply(modifier=mod.name)",
+                    "    backup_mesh = base_obj.data.copy()",
+                    "    applied_ok = False",
+                    f"    for _try_solver in ('{solver}', 'FAST', 'FLOAT'):",
+                    "        try:",
+                    "            mod = base_obj.modifiers.new(name='Boolean', type='BOOLEAN')",
+                    "            mod.object = joined_sub",
+                    "            mod.operation = 'DIFFERENCE'",
+                    "            mod.solver = _try_solver",
+                    "            bpy.ops.object.modifier_apply(modifier=mod.name)",
+                    "            if len(base_obj.data.polygons) > 0:",
+                    "                applied_ok = True",
+                    "                break",
+                    "        except Exception:",
+                    "            pass",
+                    "        for _m in list(base_obj.modifiers):",
+                    "            base_obj.modifiers.remove(_m)",
+                    "        old_data = base_obj.data",
+                    "        base_obj.data = backup_mesh.copy()",
+                    "        if old_data != backup_mesh and old_data.users == 0:",
+                    "            bpy.data.meshes.remove(old_data)",
+                    "    if not applied_ok:",
+                    "        old_data = base_obj.data",
+                    "        base_obj.data = backup_mesh",
+                    "        if old_data != backup_mesh and old_data.users == 0:",
+                    "            bpy.data.meshes.remove(old_data)",
+                    "    elif backup_mesh.users == 0:",
+                    "        bpy.data.meshes.remove(backup_mesh)",
                     "    bpy.ops.object.select_all(action='DESELECT')",
                     "    joined_sub.select_set(True)",
                     "    bpy.ops.object.delete()",
@@ -1942,10 +2010,12 @@ class Wing3DExporter:
                 f.write("\n".join(script_lines))
                 
             # Run blender in background
+            sub_kwargs = dict(capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if os.name == "nt":
+                sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             res_proc = subprocess.run(
                 ["blender", "--background", "--factory-startup", "--python-exit-code", "1", "--python", script_path],
-                capture_output=True,
-                text=True
+                **sub_kwargs
             )
             if res_proc.returncode != 0:
                 print("Blender Boolean Subprocess Error:", res_proc.stderr)
@@ -1956,6 +2026,8 @@ class Wing3DExporter:
                         result = trimesh.util.concatenate(list(result.geometry.values()))
                     else:
                         result = trimesh.Trimesh()
+                if not hasattr(result, 'vertices') or len(result.vertices) < 4 or len(result.faces) < 4:
+                    return base_mesh
                 try:
                     result.merge_vertices()
                     result.remove_unreferenced_vertices()
@@ -1985,6 +2057,20 @@ class Wing3DExporter:
                             result = trimesh.util.concatenate(valid_comps)
                 except Exception as e:
                     print("Boolean result filter error:", e)
+
+                # Guard against silently wiped-out or inverted boolean results (e.g. Windows Blender EXACT solver)
+                try:
+                    if len(result.vertices) < 4 or len(result.faces) < 4:
+                        return base_mesh
+                    base_vol = abs(float(getattr(base_mesh, 'volume', 0.0)))
+                    res_vol = float(getattr(result, 'volume', 0.0))
+                    if res_vol < -1e-4:
+                        result.faces = np.fliplr(result.faces)
+                        res_vol = -res_vol
+                    if base_vol > 1e-3 and res_vol < base_vol * 0.01:
+                        return base_mesh
+                except Exception:
+                    pass
 
                 return result
             else:

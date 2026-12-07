@@ -151,6 +151,7 @@ class RibGenerationResult(NamedTuple):
     spar_balsa_parts: Any = None
     c_f2: Any = None
     hole_f2: Any = None
+    stringer_cap_pts_list: Any = None
 
 
 # ==========================================
@@ -1050,7 +1051,7 @@ class RibGeneratorEngine:
 
     def apply_stringer_grooves(self, rib_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord, spar_x, spar_y, R_mat, stringers_data, plank_start, plank_end, plank_thick, plank_zones=None, plank_stepped_act=False):
         if not stringers_data or not SHAPELY_AVAILABLE:
-            return rib_poly, []
+            return rib_poly, [], []
             
         x_all, y_all, s_all, nx, ny, n_lower = self.get_loop_curve(u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord)
         arc_all = np.zeros_like(x_all)
@@ -1058,6 +1059,7 @@ class RibGeneratorEngine:
             arc_all[1:] = np.cumsum(np.hypot(np.diff(x_all), np.diff(y_all)))
         groove_polys = []
         groove_pts_list = []
+        cap_pts_list = []
         
         min_p = min(plank_start, plank_end)
         max_p = max(plank_start, plank_end)
@@ -1066,6 +1068,9 @@ class RibGeneratorEngine:
             p = st['pos']
             width = st['w']
             depth = st['d']
+            cap_t = max(0.0, float(st.get('cap_t', 0.0) or 0.0))
+            cap_w_raw = float(st.get('cap_w', 0.0) or 0.0)
+            total_depth = depth + cap_t
             dxf_pts = st.get('dxf_pts')
                 
             P_orig_x = np.interp(p, s_all, x_all)
@@ -1113,6 +1118,8 @@ class RibGeneratorEngine:
             eps_out = 5.0
             eps_TE = 1e-3
             ext_int = min(local_t * 0.5, 1.0) if local_t > 0 else 0.0
+            cap_poly_pts = None
+            cap_groove_pts = None
             
             if dxf_pts is not None and len(dxf_pts) >= 3:
                 poly_pts = []
@@ -1121,17 +1128,39 @@ class RibGeneratorEngine:
                 P_surf = P_orig + vec_n * local_t
                 for pt in dxf_pts:
                     dx, dy = pt[0], pt[1]
-                    mapped_st = P_surf - dx * vec_t_LE + dy * vec_n
+                    dy_body = dy + cap_t
+                    mapped_st = P_surf - dx * vec_t_LE + dy_body * vec_n
                     stringer_poly_pts.append(mapped_st)
                     
-                    dy_int = -ext_int if dy <= 0.001 else dy
+                    dy_int = -ext_int if dy <= 0.001 else dy_body
                     mapped_int = P_surf - dx * vec_t_LE + dy_int * vec_n
                     stringer_int_poly_pts.append(mapped_int)
                     
-                    if dy <= 0.001: dy = -eps_out
-                    if dx >= -0.001: dx = eps_TE
-                    mapped = P_surf - dx * vec_t_LE + dy * vec_n
+                    dy_cut = -eps_out if dy <= 0.001 else dy_body
+                    dx_cut = eps_TE if dx >= -0.001 else dx
+                    mapped = P_surf - dx_cut * vec_t_LE + dy_cut * vec_n
                     poly_pts.append(mapped)
+                if cap_t > 1e-6:
+                    dxs = [pt[0] for pt in dxf_pts]
+                    min_dx, max_dx = min(dxs), max(dxs)
+                    dxf_w = max_dx - min_dx
+                    eff_cap_w = cap_w_raw if cap_w_raw > 1e-6 else dxf_w
+                    if eff_cap_w > 1e-4:
+                        mid_dx = 0.5 * (min_dx + max_dx)
+                        c_lo = mid_dx - 0.5 * eff_cap_w
+                        c_hi = mid_dx + 0.5 * eff_cap_w
+                        cap_poly_pts = [
+                            P_surf - c_hi * vec_t_LE,
+                            P_surf - c_hi * vec_t_LE + cap_t * vec_n,
+                            P_surf - c_lo * vec_t_LE + cap_t * vec_n,
+                            P_surf - c_lo * vec_t_LE,
+                        ]
+                        cap_groove_pts = [
+                            P_surf - (c_hi + eps_TE) * vec_t_LE - eps_out * vec_n,
+                            P_surf - (c_hi + eps_TE) * vec_t_LE + cap_t * vec_n,
+                            P_surf - (c_lo - eps_TE) * vec_t_LE + cap_t * vec_n,
+                            P_surf - (c_lo - eps_TE) * vec_t_LE - eps_out * vec_n,
+                        ]
             else:
                 P_surf = P_orig + vec_n * local_t
                 u_t = vec_t_LE
@@ -1151,16 +1180,32 @@ class RibGeneratorEngine:
                         n_in = cand_n if np.dot(cand_n, vec_n) >= 0 else -cand_n
 
                 P_TE_out = P_surf - n_in * eps_out - u_t * eps_TE
-                P_TE_in  = P_surf + n_in * depth   - u_t * eps_TE
-                P_LE_in  = P_surf + n_in * depth   + u_t * width
+                P_TE_in  = P_surf + n_in * total_depth - u_t * eps_TE
+                P_LE_in  = P_surf + n_in * total_depth + u_t * width
                 P_LE_out = P_surf - n_in * eps_out + u_t * width
                 poly_pts = [P_TE_out, P_TE_in, P_LE_in, P_LE_out]
                 
-                S_TE_out = P_surf
-                S_TE_in  = P_surf + n_in * depth
-                S_LE_in  = P_surf + n_in * depth + u_t * width
-                S_LE_out = P_surf                + u_t * width
+                S_TE_out = P_surf + n_in * cap_t
+                S_TE_in  = P_surf + n_in * total_depth
+                S_LE_in  = P_surf + n_in * total_depth + u_t * width
+                S_LE_out = P_surf + n_in * cap_t       + u_t * width
                 stringer_poly_pts = [S_TE_out, S_TE_in, S_LE_in, S_LE_out]
+                
+                if cap_t > 1e-6:
+                    eff_cap_w = cap_w_raw if cap_w_raw > 1e-6 else width
+                    cap_u0 = 0.5 * (width - eff_cap_w)
+                    cap_u1 = 0.5 * (width + eff_cap_w)
+                    C_TE_out = P_surf                + u_t * cap_u0
+                    C_TE_in  = P_surf + n_in * cap_t + u_t * cap_u0
+                    C_LE_in  = P_surf + n_in * cap_t + u_t * cap_u1
+                    C_LE_out = P_surf                + u_t * cap_u1
+                    cap_poly_pts = [C_TE_out, C_TE_in, C_LE_in, C_LE_out]
+                    cap_groove_pts = [
+                        P_surf - n_in * eps_out + u_t * (cap_u0 - eps_TE),
+                        P_surf + n_in * cap_t   + u_t * (cap_u0 - eps_TE),
+                        P_surf + n_in * cap_t   + u_t * (cap_u1 + eps_TE),
+                        P_surf - n_in * eps_out + u_t * (cap_u1 + eps_TE),
+                    ]
                 
                 S_TE_int = P_surf - n_in * ext_int
                 S_LE_int = P_surf - n_in * ext_int + u_t * width
@@ -1169,13 +1214,24 @@ class RibGeneratorEngine:
             rot_pts = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in poly_pts]
             rot_st_pts = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in stringer_poly_pts]
             rot_st_int_pts = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in stringer_int_poly_pts]
+            rot_cap_pts = (
+                np.array([(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_poly_pts])
+                if cap_poly_pts is not None else None
+            )
             st['rot_int_pts'] = np.array(rot_st_int_pts)
+            st['rot_cap_pts'] = rot_cap_pts
             
             try:
                 gp = Polygon(rot_pts).buffer(0)
                 if gp.is_valid and not gp.is_empty:
                     groove_polys.append(gp)
                     groove_pts_list.append(np.array(rot_st_pts))
+                    cap_pts_list.append(rot_cap_pts)
+                if cap_groove_pts is not None:
+                    rot_cg = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_groove_pts]
+                    cgp = Polygon(rot_cg).buffer(0)
+                    if cgp.is_valid and not cgp.is_empty:
+                        groove_polys.append(cgp)
             except Exception: pass
                 
         if groove_polys:
@@ -1186,7 +1242,7 @@ class RibGeneratorEngine:
                     rib_poly = max(rib_poly.geoms, key=lambda a: a.area)
             except Exception: pass
                 
-        return rib_poly, groove_pts_list
+        return rib_poly, groove_pts_list, cap_pts_list
 
     def apply_rib_caps(self, rib_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, chord, spar_x, spar_y, R_mat,
                        rc1_act, rc1_start, rc1_end, rc1_thick,
@@ -1210,94 +1266,111 @@ class RibGeneratorEngine:
             
             min_p = min(start_pct, end_pct)
             max_p = max(start_pct, end_pct)
-            
-            x_surf, y_surf, nx_surf, ny_surf = self.get_slice_curve(x_all, y_all, s_all, nx, ny, min_p, max_p)
-            if len(x_surf) == 0: continue
-            
             t = max(cap_thick, 0.05) if cap_thick > 0 else 0.05
 
-            if recess:
-                cap_outer = []
-                cap_inner = []
-                cutter_outer = []
-                cutter_inner = []
-                for i in range(len(x_surf)):
-                    p = np.array([x_surf[i], y_surf[i]])
-                    n = np.array([nx_surf[i], ny_surf[i]])
-                    p_in = p + n * t
-
-                    xi = p[0]
-                    yu = float(np.interp(xi, u_x_orig, u_y_orig))
-                    yl = float(np.interp(xi, l_x_orig, l_y_orig))
-                    is_upper = abs(p[1] - yu) < abs(p[1] - yl)
-
-                    # Determine active recessed cap thicknesses on upper and lower surfaces at station xi
-                    s_u = +(xi / chord) * 100.0
-                    s_l = -(xi / chord) * 100.0
-                    t_u = 0.0
-                    for (ak, sk, ek, tk, rk) in caps_info:
-                        if ak and rk and min(sk, ek) <= s_u <= max(sk, ek):
-                            t_u = max(t_u, max(float(tk), 0.05))
-                    t_l = 0.0
-                    for (ak, sk, ek, tk, rk) in caps_info:
-                        if ak and rk and min(sk, ek) <= s_l <= max(sk, ek):
-                            t_l = max(t_l, max(float(tk), 0.05))
-
-                    # クランピング: 後縁端等で上下キャップ同士や反対側の翼型輪郭と交差しないよう内側の線に収める
-                    if t_u > 0 and t_l > 0:
-                        y_lim = (yu * t_l + yl * t_u) / (t_u + t_l)
-                        if is_upper:
-                            if p_in[1] < y_lim: p_in[1] = y_lim
-                        else:
-                            if p_in[1] > y_lim: p_in[1] = y_lim
-                    elif is_upper:
-                        if p_in[1] < yl: p_in[1] = yl
-                    else:
-                        if p_in[1] > yu: p_in[1] = yu
-
-                    cap_outer.append(p)
-                    cap_inner.append(p_in)
-                    cutter_outer.append(p - n * 2.0)
-                    cutter_inner.append(p_in)
-                cap_geom = cap_outer + cap_inner[::-1]
-                cutter_geom = cutter_outer + cutter_inner[::-1]
-                
-                rot_cap = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_geom]
-                rot_cutter = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cutter_geom]
-                try:
-                    c_poly = Polygon(rot_cutter).buffer(0)
-                    if c_poly.is_valid and not c_poly.is_empty:
-                        cutters.append(c_poly)
-                except Exception:
-                    pass
+            # 上下面にまたがり後縁近くまで一周するキャップ（例: -100%〜100%）は、
+            # 1つの閉環ポリゴンにすると後縁で自己交差・中空穴欠落（リブ全体が黒く塗りつぶされる/削り潰される）を
+            # 起こすため、前縁 s=0 で下面区間・上面区間の2つの単純開ストリップに分割して生成する。
+            if min_p < 0.0 < max_p and (max_p - min_p) >= 180.0:
+                sub_ranges = [(min_p, 0.0), (0.0, max_p)]
             else:
-                in_bound, cap_surf = [], []
-                for i in range(len(x_surf)):
-                    p = np.array([x_surf[i], y_surf[i]])
-                    n = np.array([nx_surf[i], ny_surf[i]])
-                    in_bound.append(p - n * 0.1)
-                    cap_surf.append(p - n * (0.1 + t))
-                cap_geom = cap_surf + in_bound[::-1]
-                rot_cap = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_geom]
-            
-            try:
-                cap_poly = Polygon(rot_cap).buffer(0)
-                if not cap_poly.is_empty:
-                    if getattr(cap_poly, 'geom_type', '') == 'MultiPolygon': 
-                        for cp in cap_poly.geoms:
-                            if idx == 0: cap_pts1.append(np.array(cp.exterior.coords))
-                            else: cap_pts2.append(np.array(cp.exterior.coords))
-                    else:
-                        if idx == 0: cap_pts1.append(np.array(cap_poly.exterior.coords))
-                        else: cap_pts2.append(np.array(cap_poly.exterior.coords))
-            except Exception: pass
+                sub_ranges = [(min_p, max_p)]
+
+            for seg_min, seg_max in sub_ranges:
+                x_surf, y_surf, nx_surf, ny_surf = self.get_slice_curve(x_all, y_all, s_all, nx, ny, seg_min, seg_max)
+                if len(x_surf) < 2: continue
+
+                if recess:
+                    cap_outer = []
+                    cap_inner = []
+                    cutter_outer = []
+                    cutter_inner = []
+                    for i in range(len(x_surf)):
+                        p = np.array([x_surf[i], y_surf[i]])
+                        n = np.array([nx_surf[i], ny_surf[i]])
+                        p_in = p + n * t
+
+                        xi = p[0]
+                        yu = float(np.interp(xi, u_x_orig, u_y_orig))
+                        yl = float(np.interp(xi, l_x_orig, l_y_orig))
+                        if abs(yu - yl) < 1e-4:
+                            is_upper = (ny_surf[i] < 0.0)
+                        else:
+                            is_upper = abs(p[1] - yu) < abs(p[1] - yl)
+
+                        # Determine active recessed cap thicknesses on upper and lower surfaces at station xi
+                        s_u = +(xi / chord) * 100.0
+                        s_l = -(xi / chord) * 100.0
+                        t_u = 0.0
+                        for (ak, sk, ek, tk, rk) in caps_info:
+                            if ak and rk and min(sk, ek) <= s_u <= max(sk, ek):
+                                t_u = max(t_u, max(float(tk), 0.05))
+                        t_l = 0.0
+                        for (ak, sk, ek, tk, rk) in caps_info:
+                            if ak and rk and min(sk, ek) <= s_l <= max(sk, ek):
+                                t_l = max(t_l, max(float(tk), 0.05))
+
+                        # クランピング: 後縁端等で上下キャップ同士や反対側の翼型輪郭と交差しないよう内側の線に収める
+                        if t_u > 0 and t_l > 0:
+                            y_lim = (yu * t_l + yl * t_u) / (t_u + t_l)
+                            if is_upper:
+                                if p_in[1] < y_lim: p_in[1] = y_lim
+                            else:
+                                if p_in[1] > y_lim: p_in[1] = y_lim
+                        elif is_upper:
+                            if p_in[1] < yl: p_in[1] = yl
+                        else:
+                            if p_in[1] > yu: p_in[1] = yu
+
+                        cap_outer.append(p)
+                        cap_inner.append(p_in)
+                        cutter_outer.append(p - n * 2.0)
+                        cutter_inner.append(p_in)
+                    cap_geom = cap_outer + cap_inner[::-1]
+                    cutter_geom = cutter_outer + cutter_inner[::-1]
+                    
+                    rot_cap = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_geom]
+                    rot_cutter = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cutter_geom]
+                    try:
+                        c_poly = Polygon(rot_cutter).buffer(0)
+                        if c_poly.is_valid and not c_poly.is_empty:
+                            cutters.append(c_poly)
+                    except Exception:
+                        pass
+                else:
+                    in_bound, cap_surf = [], []
+                    for i in range(len(x_surf)):
+                        p = np.array([x_surf[i], y_surf[i]])
+                        n = np.array([nx_surf[i], ny_surf[i]])
+                        in_bound.append(p - n * 0.1)
+                        cap_surf.append(p - n * (0.1 + t))
+                    cap_geom = cap_surf + in_bound[::-1]
+                    rot_cap = [(pt - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y] for pt in cap_geom]
+                
+                try:
+                    cap_poly = Polygon(rot_cap).buffer(0)
+                    if not cap_poly.is_empty:
+                        if getattr(cap_poly, 'geom_type', '') == 'MultiPolygon': 
+                            for cp in cap_poly.geoms:
+                                if cp.area > 1e-4:
+                                    if idx == 0: cap_pts1.append(np.array(cp.exterior.coords))
+                                    else: cap_pts2.append(np.array(cp.exterior.coords))
+                        else:
+                            if cap_poly.area > 1e-4:
+                                if idx == 0: cap_pts1.append(np.array(cap_poly.exterior.coords))
+                                else: cap_pts2.append(np.array(cap_poly.exterior.coords))
+                except Exception: pass
             
         if cutters and rib_poly is not None:
             try:
-                safe_cutters = unary_union(cutters).buffer(0)
-                rib_poly = rib_poly.buffer(0).difference(safe_cutters).buffer(0)
-                if getattr(rib_poly, 'geom_type', '') == 'MultiPolygon':
-                    rib_poly = max(rib_poly.geoms, key=lambda a: a.area)
+                cur_rib = rib_poly.buffer(0)
+                for c_poly in cutters:
+                    next_rib = cur_rib.difference(c_poly).buffer(0)
+                    if getattr(next_rib, 'geom_type', '') == 'MultiPolygon':
+                        next_rib = max(next_rib.geoms, key=lambda a: a.area)
+                    if not next_rib.is_empty and next_rib.area > 1e-3:
+                        cur_rib = next_rib
+                rib_poly = cur_rib
             except Exception: pass
 
         return rib_poly, (cap_pts1, cap_pts2), cutters
@@ -1890,6 +1963,7 @@ class RibGeneratorEngine:
         c_r = np.array([rear_dx, rear_dy]).dot(R_spar.T) + c_m
 
         stringer_pts_list = []
+        stringer_cap_pts_list = []
         te_cap_pts_list = []
         rc_cap_pts_list = []
         te_balsa_pts = None
@@ -1902,7 +1976,7 @@ class RibGeneratorEngine:
                 st['dxf_pts'] = self.load_dxf_profile(st['dxf_path']) if st['use_dxf'] else None
                 
             if final_rib_mod_poly:
-                final_rib_mod_poly, stringer_pts_list = self.apply_stringer_grooves(
+                final_rib_mod_poly, stringer_pts_list, stringer_cap_pts_list = self.apply_stringer_grooves(
                     final_rib_mod_poly, u_x_orig, u_y_orig, l_x_orig, l_y_orig, 
                     chord, spar_x, spar_y, R_mat, stringers_data,
                     plank_start, plank_end, plank_thick,
@@ -2004,20 +2078,41 @@ class RibGeneratorEngine:
                 final_rib_mod_poly = main_poly
 
                 # 後縁材にリブキャップ削りおよび後縁キャップ削りを適用
+                # Windows の GEOS 差異等で単一 unary_union が自己交差して te_poly を消滅させるのを防ぐため、
+                # 1つずつ順次減算し、GeometryCollection 対応および面積崩壊ガードを適用する。
                 all_te_cutters = []
                 if rc_cutters:
                     all_te_cutters.extend(rc_cutters)
                 if te_groove_polys:
                     all_te_cutters.extend(te_groove_polys)
 
-                if all_te_cutters and getattr(te_poly, 'is_empty', True) == False:
-                    try:
-                        te_poly = te_poly.buffer(0).difference(unary_union(all_te_cutters).buffer(0)).buffer(0)
-                        if getattr(te_poly, 'geom_type', '') == 'MultiPolygon':
-                            te_poly = max(te_poly.geoms, key=lambda a: a.area)
-                    except Exception:
-                        pass
-                if getattr(te_poly, 'is_empty', True) == False:
+                def _extract_largest_poly(geom):
+                    if geom is None or getattr(geom, 'is_empty', True):
+                        return None
+                    gtype = getattr(geom, 'geom_type', '')
+                    if gtype == 'Polygon':
+                        return geom
+                    if gtype in ('MultiPolygon', 'GeometryCollection'):
+                        polys = [g for g in geom.geoms if getattr(g, 'geom_type', '') == 'Polygon' and not g.is_empty]
+                        if polys:
+                            return max(polys, key=lambda a: a.area)
+                    return None
+
+                te_poly = _extract_largest_poly(te_poly)
+                if all_te_cutters and te_poly is not None:
+                    orig_te_area = te_poly.area
+                    for cutter in all_te_cutters:
+                        try:
+                            c_clean = cutter.buffer(0)
+                            if c_clean.is_empty:
+                                continue
+                            cand = te_poly.buffer(0).difference(c_clean).buffer(0)
+                            cand_poly = _extract_largest_poly(cand)
+                            if cand_poly is not None and cand_poly.area > max(orig_te_area * 0.01, 1e-3):
+                                te_poly = cand_poly
+                        except Exception:
+                            pass
+                if te_poly is not None and not te_poly.is_empty and hasattr(te_poly, 'exterior'):
                     # キャップ彫り込み等がある場合、等間隔リサンプリングで段差が斜めに寝るのを防ぐため、
                     # te_poly の正確な外周座標をそのまま使用する
                     te_part_coords = np.array(te_poly.exterior.coords)
@@ -2140,21 +2235,11 @@ class RibGeneratorEngine:
                 if b_r: active_obs_list.append(b_r)
             
             if x_dia >= 0:
-                vec = c_r - c_m
-                dist_L = np.linalg.norm(vec)
-                if dist_L > 0:
-                    u = vec / dist_L
-                    len_L = dist_L - (spar_hole_dia/2.0 + rear_dia/2.0)
-                    center_L = c_m + u * (spar_hole_dia/2.0 + len_L/2.0)
-                    xb_centers_abs = []
-                    for t in xb_t_list:
-                        offset = (len_L / 2.0) * (abs(0.5 - t) * 2.0)
-                        if t <= 0.5:
-                            xb_centers_abs.append(center_L - u * offset)
-                        else:
-                            xb_centers_abs.append(center_L + u * offset)
-
-                    
+                # 3D Xブレースワイヤー（主桁上面 → リアスパ上面）と一致するライン上にリブ通過穴を配置
+                p_m_top = np.array([c_m[0], c_m[1] + spar_hole_dv / 2.0], dtype=float)
+                p_r_top = np.array([c_r[0], c_r[1] + rear_dia / 2.0], dtype=float)
+                xb_centers_abs = [p_m_top * (1.0 - t) + p_r_top * t for t in xb_t_list]
+                if xb_centers_abs:
                     for ct in xb_centers_abs:
                         try:
                             xb_poly = Point(ct).buffer(x_dia/2.0).buffer(0)
@@ -2692,7 +2777,7 @@ class RibGeneratorEngine:
             warnings_list, plank_poly_rot, te_part_coords, c_b1, hole_b1, c_b2, hole_b2, 
             diag_poly_pts_list, final_rib_orig, stringer_pts_list, te_cap_pts_list, rc_cap_pts_list,
             tab_centers, te_balsa_pts, te_balsa_holes, spar_hole_dia, spar_hole_dv, plank_thick,
-            sheet_poly_rot, spar_balsa_parts, c_f2, hole_f2
+            sheet_poly_rot, spar_balsa_parts, c_f2, hole_f2, stringer_cap_pts_list
         )
 
     @staticmethod

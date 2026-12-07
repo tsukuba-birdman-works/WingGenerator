@@ -190,7 +190,7 @@ class WingDXFExporter:
                                 min_x, max_x = min(all_xs), max(all_xs)
                                 min_y, max_y = min(all_ys), max(all_ys)
 
-                                filename = f"{prefix}Jig_No.{j_idx}_Y{y_global:.1f}mm.dxf"
+                                filename = f"{prefix}Jig_No.{j_idx + 1}_Y{y_global:.1f}mm.dxf"
                                 filepath = os.path.join(dir_path, filename)
 
                                 cur_doc = doc if all_in_one else ezdxf.new('R2010')
@@ -241,7 +241,7 @@ class WingDXFExporter:
                             else:
                                 jig_pts = res_jig.get('jig_pts', [])
                                 if jig_pts:
-                                    filename = f"{prefix}Jig_No.{j_idx}_Y{y_global:.1f}mm.dxf"
+                                    filename = f"{prefix}Jig_No.{j_idx + 1}_Y{y_global:.1f}mm.dxf"
                                     filepath = os.path.join(dir_path, filename)
                                     if all_in_one:
                                         if len(jig_pts) > 0:

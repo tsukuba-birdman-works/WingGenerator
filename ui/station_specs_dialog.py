@@ -116,17 +116,19 @@ def extract_station_specs(params: Dict[str, Any], include_carbon: bool = False) 
     # 2. ジグ
     jig_str = str(params.get('jig_y_positions', '')).strip()
     if jig_str:
+        jig_no = 0
         for chunk in jig_str.replace(';', ',').replace('\n', ',').split(','):
             chunk = chunk.strip()
             if not chunk:
                 continue
             try:
                 jy = float(chunk)
+                jig_no += 1
                 stations.append({
                     'part': "ジグ",
                     'category': "jig",
                     'y_pos': jy,
-                    'detail': "Jig"
+                    'detail': f"Jig No.{jig_no}"
                 })
             except ValueError:
                 pass

@@ -57,6 +57,7 @@ PART_CATEGORY = {
     'Front_Spar':     'front_spar',
     'Front_Spar_2':   'front_spar',
     'Rear_Spar':      'rear_spar',
+    'Stringer_Cap_':  'stringer_cap',
     'Stringer_':      'stringer',
     'Connector_':     'connector',
     'Diag_Connector': 'connector',
@@ -401,6 +402,16 @@ class WeightCalculator:
             results.append(_row('Caps', 'cap', 'カーボンキャップ (TE + Rib)',
                                 f"A(片面)={one_side_m2*1e4:.1f}cm²",
                                 w, 'A × (σ_carbon + σ_adhesive)'))
+
+        # Stringer Carbon Caps: 面積（片面）×（カーボン面密度 + 接着剤面密度）
+        if 'stringer_cap' in category_data:
+            d = category_data['stringer_cap']
+            one_side_m2 = d['area_m2'] / 2.0
+            if one_side_m2 > 0.0:
+                w = one_side_m2 * (sigma_cap + sigma_cap_adh)
+                results.append(_row('StringerCaps', 'stringer_cap', 'ストリンガーキャップ',
+                                    f"A(片面)={one_side_m2*1e4:.1f}cm²",
+                                    w, 'A × (σ_carbon + σ_adhesive)'))
 
         # OPP Film: 表面積×面密度 (翼表面全体のラッピング)
         if 'film' in category_data:

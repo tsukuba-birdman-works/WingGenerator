@@ -6,6 +6,7 @@ PySide6 (Qt6) による翼全体リブ一括設計 (Batch Wing Mode)
 """
 
 import os
+import re
 import sys
 import json
 import atexit
@@ -457,6 +458,8 @@ class PySideBatchWindow(QMainWindow):
                 def_pos = str(defaults.get(f'str_{name}_pos', "-15.0" if name == "A" else ("60.0" if name == "B" else "")))
                 def_w = str(defaults.get(f'str_{name}_w', "5.0"))
                 def_d = str(defaults.get(f'str_{name}_d', "4.0"))
+                def_cap_t = str(defaults.get(f'str_{name}_cap_t', "0.0"))
+                def_cap_w = str(defaults.get(f'str_{name}_cap_w', ""))
                 def_plank_int = bool(defaults.get(f'str_{name}_plank_int', False))
                 def_use_dxf = bool(defaults.get(f'str_{name}_use_dxf', False))
                 def_dxf = str(defaults.get(f'str_{name}_dxf', ""))
@@ -465,6 +468,8 @@ class PySideBatchWindow(QMainWindow):
                 def_pos = ""
                 def_w = ""
                 def_d = ""
+                def_cap_t = "0.0"
+                def_cap_w = ""
                 def_plank_int = False
                 def_use_dxf = False
                 def_dxf = ""
@@ -475,6 +480,8 @@ class PySideBatchWindow(QMainWindow):
                 'pos': PyVar(def_pos, str),
                 'w': PyVar(def_w, str),
                 'd': PyVar(def_d, str),
+                'cap_t': PyVar(def_cap_t, str),
+                'cap_w': PyVar(def_cap_w, str),
                 'use_dxf': PyVar(def_use_dxf, bool),
                 'dxf': PyVar(def_dxf, str)
             }
@@ -488,6 +495,8 @@ class PySideBatchWindow(QMainWindow):
                 def_pos = str(defaults.get(f'lstr_{idx}_pos', ""))
                 def_w = str(defaults.get(f'lstr_{idx}_w', "5.0"))
                 def_d = str(defaults.get(f'lstr_{idx}_d', "4.0"))
+                def_cap_t = str(defaults.get(f'lstr_{idx}_cap_t', "0.0"))
+                def_cap_w = str(defaults.get(f'lstr_{idx}_cap_w', ""))
                 def_ys = str(defaults.get(f'lstr_{idx}_y_start', ""))
                 def_ye = str(defaults.get(f'lstr_{idx}_y_end', ""))
                 def_plank_int = bool(defaults.get(f'lstr_{idx}_plank_int', False))
@@ -498,6 +507,8 @@ class PySideBatchWindow(QMainWindow):
                 def_pos = ""
                 def_w = "5.0"
                 def_d = "4.0"
+                def_cap_t = "0.0"
+                def_cap_w = ""
                 def_ys = ""
                 def_ye = ""
                 def_plank_int = False
@@ -510,6 +521,8 @@ class PySideBatchWindow(QMainWindow):
                 'pos': PyVar(def_pos, str),
                 'w': PyVar(def_w, str),
                 'd': PyVar(def_d, str),
+                'cap_t': PyVar(def_cap_t, str),
+                'cap_w': PyVar(def_cap_w, str),
                 'y_start': PyVar(def_ys, str),
                 'y_end': PyVar(def_ye, str),
                 'use_dxf': PyVar(def_use_dxf, bool),
@@ -933,11 +946,11 @@ class PySideBatchWindow(QMainWindow):
     def get_all_vars(self):
         v = self.pm.get_all_vars().copy()
         for name in ["A", "B", "C", "D", "E"]:
-            for key in ['active', 'plank_int', 'pos', 'w', 'd', 'use_dxf', 'dxf']:
+            for key in ['active', 'plank_int', 'pos', 'w', 'd', 'cap_t', 'cap_w', 'use_dxf', 'dxf']:
                 v[f'str_{name}_{key}'] = self.str_vars[name][key]
         for idx in range(1, 7):
             key_i = str(idx)
-            for key in ['active', 'plank_int', 'pos', 'w', 'd', 'y_start', 'y_end', 'use_dxf', 'dxf']:
+            for key in ['active', 'plank_int', 'pos', 'w', 'd', 'cap_t', 'cap_w', 'y_start', 'y_end', 'use_dxf', 'dxf']:
                 v[f'lstr_{idx}_{key}'] = self.local_str_vars[key_i][key]
         v['plank_stepped_act'] = self.plank_stepped_act
         for name in ["A", "B", "C", "D", "E"]:
@@ -1195,6 +1208,8 @@ class PySideBatchWindow(QMainWindow):
                 init_data[f'str_{name}_pos'] = str(defaults.get(f'str_{name}_pos', "-15.0" if name == "A" else ("60.0" if name == "B" else "")))
                 init_data[f'str_{name}_w'] = str(defaults.get(f'str_{name}_w', "5.0"))
                 init_data[f'str_{name}_d'] = str(defaults.get(f'str_{name}_d', "4.0"))
+                init_data[f'str_{name}_cap_t'] = str(defaults.get(f'str_{name}_cap_t', "0.0"))
+                init_data[f'str_{name}_cap_w'] = str(defaults.get(f'str_{name}_cap_w', ""))
                 init_data[f'str_{name}_plank_int'] = bool(defaults.get(f'str_{name}_plank_int', False))
                 init_data[f'str_{name}_use_dxf'] = bool(defaults.get(f'str_{name}_use_dxf', False))
                 init_data[f'str_{name}_dxf'] = str(defaults.get(f'str_{name}_dxf', ""))
@@ -1203,6 +1218,8 @@ class PySideBatchWindow(QMainWindow):
                 init_data[f'str_{name}_pos'] = ""
                 init_data[f'str_{name}_w'] = ""
                 init_data[f'str_{name}_d'] = ""
+                init_data[f'str_{name}_cap_t'] = "0.0"
+                init_data[f'str_{name}_cap_w'] = ""
                 init_data[f'str_{name}_plank_int'] = False
                 init_data[f'str_{name}_use_dxf'] = False
                 init_data[f'str_{name}_dxf'] = ""
@@ -1213,6 +1230,8 @@ class PySideBatchWindow(QMainWindow):
                 init_data[f'lstr_{idx}_pos'] = str(defaults.get(f'lstr_{idx}_pos', ""))
                 init_data[f'lstr_{idx}_w'] = str(defaults.get(f'lstr_{idx}_w', "5.0"))
                 init_data[f'lstr_{idx}_d'] = str(defaults.get(f'lstr_{idx}_d', "4.0"))
+                init_data[f'lstr_{idx}_cap_t'] = str(defaults.get(f'lstr_{idx}_cap_t', "0.0"))
+                init_data[f'lstr_{idx}_cap_w'] = str(defaults.get(f'lstr_{idx}_cap_w', ""))
                 init_data[f'lstr_{idx}_y_start'] = str(defaults.get(f'lstr_{idx}_y_start', ""))
                 init_data[f'lstr_{idx}_y_end'] = str(defaults.get(f'lstr_{idx}_y_end', ""))
                 init_data[f'lstr_{idx}_plank_int'] = bool(defaults.get(f'lstr_{idx}_plank_int', False))
@@ -1223,6 +1242,8 @@ class PySideBatchWindow(QMainWindow):
                 init_data[f'lstr_{idx}_pos'] = ""
                 init_data[f'lstr_{idx}_w'] = "5.0"
                 init_data[f'lstr_{idx}_d'] = "4.0"
+                init_data[f'lstr_{idx}_cap_t'] = "0.0"
+                init_data[f'lstr_{idx}_cap_w'] = ""
                 init_data[f'lstr_{idx}_y_start'] = ""
                 init_data[f'lstr_{idx}_y_end'] = ""
                 init_data[f'lstr_{idx}_plank_int'] = False
@@ -1377,6 +1398,8 @@ class PySideBatchWindow(QMainWindow):
                     'pos': float(str(self.str_vars[name]['pos'].get()).strip()),
                     'w': float(str(self.str_vars[name]['w'].get()).strip() or "5.0"),
                     'd': float(str(self.str_vars[name]['d'].get()).strip() or "4.0"),
+                    'cap_t': max(0.0, float(str(self.str_vars[name]['cap_t'].get()).strip() or "0.0")),
+                    'cap_w': max(0.0, float(str(self.str_vars[name]['cap_w'].get()).strip() or "0.0")),
                     'y_start': None,
                     'y_end': None,
                     'plank_int': bool(self.str_vars[name]['plank_int'].get()),
@@ -1400,6 +1423,8 @@ class PySideBatchWindow(QMainWindow):
                     'pos': float(str(lv['pos'].get()).strip()),
                     'w': float(str(lv['w'].get()).strip() or "5.0"),
                     'd': float(str(lv['d'].get()).strip() or "4.0"),
+                    'cap_t': max(0.0, float(str(lv['cap_t'].get()).strip() or "0.0")),
+                    'cap_w': max(0.0, float(str(lv['cap_w'].get()).strip() or "0.0")),
                     'y_start': ys_val,
                     'y_end': ye_val,
                     'plank_int': bool(lv['plank_int'].get()),
@@ -2440,10 +2465,14 @@ class PySideBatchWindow(QMainWindow):
         grid.setHorizontalSpacing(4)
         grid.setVerticalSpacing(4)
 
-        headers = ["Act", "Pos(%)", "W(mm)", "D(mm)", "Plank一体化", "Use DXF", "DXF Path", ""]
+        headers = ["Act", "Pos(%)", "W(mm)", "D(mm)", "CapT", "CapW", "Plank一体", "DXF", "DXF Path", ""]
         for col, h in enumerate(headers):
             lbl = QLabel(h)
             lbl.setFont(QFont("Arial", 8, QFont.Bold))
+            if h == "CapT":
+                lbl.setToolTip("ストリンガー上に貼るカーボンキャップ厚み (mm)。\nリブ彫り込み深さは D + CapT となり、キャップ上面がリブ表面（プランク面）とツライチになります。")
+            elif h == "CapW":
+                lbl.setToolTip("カーボンキャップ幅 (mm)。ストリンガーと中心合わせで配置（空欄または0でストリンガー幅 W と同じ）。")
             grid.addWidget(lbl, 0, col)
 
         for i, name in enumerate(["A", "B", "C", "D", "E"]):
@@ -2455,36 +2484,50 @@ class PySideBatchWindow(QMainWindow):
             grid.addWidget(chk_act, row, 0)
 
             txt_pos = QLineEdit()
-            txt_pos.setFixedWidth(50)
+            txt_pos.setFixedWidth(48)
             d['pos'].attach_widget(txt_pos)
             grid.addWidget(txt_pos, row, 1)
 
             txt_w = QLineEdit()
-            txt_w.setFixedWidth(40)
+            txt_w.setFixedWidth(38)
             d['w'].attach_widget(txt_w)
             grid.addWidget(txt_w, row, 2)
 
             txt_d = QLineEdit()
-            txt_d.setFixedWidth(40)
+            txt_d.setFixedWidth(38)
             d['d'].attach_widget(txt_d)
             grid.addWidget(txt_d, row, 3)
 
+            txt_cap = QLineEdit()
+            txt_cap.setFixedWidth(38)
+            txt_cap.setPlaceholderText("0.0")
+            txt_cap.setToolTip("カーボンキャップ厚 (mm): 総彫り込み深さ = D + CapT")
+            d['cap_t'].attach_widget(txt_cap)
+            grid.addWidget(txt_cap, row, 4)
+
+            txt_cap_w = QLineEdit()
+            txt_cap_w.setFixedWidth(38)
+            txt_cap_w.setPlaceholderText("=W")
+            txt_cap_w.setToolTip("カーボンキャップ幅 (mm): ストリンガーと中心合わせ（空欄/0で W と同じ）")
+            d['cap_w'].attach_widget(txt_cap_w)
+            grid.addWidget(txt_cap_w, row, 5)
+
             chk_plank = QCheckBox()
             d['plank_int'].attach_widget(chk_plank)
-            grid.addWidget(chk_plank, row, 4, Qt.AlignCenter)
+            grid.addWidget(chk_plank, row, 6, Qt.AlignCenter)
 
             chk_use_dxf = QCheckBox()
             d['use_dxf'].attach_widget(chk_use_dxf)
-            grid.addWidget(chk_use_dxf, row, 5, Qt.AlignCenter)
+            grid.addWidget(chk_use_dxf, row, 7, Qt.AlignCenter)
 
             txt_dxf = QLineEdit()
             d['dxf'].attach_widget(txt_dxf)
-            grid.addWidget(txt_dxf, row, 6)
+            grid.addWidget(txt_dxf, row, 8)
 
             btn_browse = QPushButton("...")
             btn_browse.setFixedWidth(28)
             btn_browse.clicked.connect(lambda checked=False, v=d['dxf']: self.browse_file(v, is_dxf=True))
-            grid.addWidget(btn_browse, row, 7)
+            grid.addWidget(btn_browse, row, 9)
 
         parent_layout_widget.layout().insertWidget(
             parent_layout_widget.layout().count() - 1, grp_str
@@ -2506,10 +2549,14 @@ class PySideBatchWindow(QMainWindow):
         lgrid.setHorizontalSpacing(4)
         lgrid.setVerticalSpacing(4)
 
-        l_headers = ["Act", "Pos(%)", "W(mm)", "D(mm)", "開始Y", "終了Y", "Plank一体", "DXF", "DXF Path", ""]
+        l_headers = ["Act", "Pos(%)", "W(mm)", "D(mm)", "CapT", "CapW", "開始Y", "終了Y", "Plank一体", "DXF", "DXF Path", ""]
         for col, h in enumerate(l_headers):
             lbl = QLabel(h)
             lbl.setFont(QFont("Arial", 8, QFont.Bold))
+            if h == "CapT":
+                lbl.setToolTip("ストリンガー上に貼るカーボンキャップ厚み (mm)。\nリブ彫り込み深さは D + CapT となり、キャップ上面がリブ表面（プランク面）とツライチになります。")
+            elif h == "CapW":
+                lbl.setToolTip("カーボンキャップ幅 (mm)。ストリンガーと中心合わせで配置（空欄または0でストリンガー幅 W と同じ）。")
             lgrid.addWidget(lbl, 0, col)
 
         for row_idx in range(1, 7):
@@ -2521,48 +2568,62 @@ class PySideBatchWindow(QMainWindow):
             lgrid.addWidget(chk_act, row_idx, 0)
 
             txt_pos = QLineEdit()
-            txt_pos.setFixedWidth(46)
+            txt_pos.setFixedWidth(44)
             d['pos'].attach_widget(txt_pos)
             lgrid.addWidget(txt_pos, row_idx, 1)
 
             txt_w = QLineEdit()
-            txt_w.setFixedWidth(36)
+            txt_w.setFixedWidth(34)
             d['w'].attach_widget(txt_w)
             lgrid.addWidget(txt_w, row_idx, 2)
 
             txt_d = QLineEdit()
-            txt_d.setFixedWidth(36)
+            txt_d.setFixedWidth(34)
             d['d'].attach_widget(txt_d)
             lgrid.addWidget(txt_d, row_idx, 3)
 
+            txt_cap = QLineEdit()
+            txt_cap.setFixedWidth(34)
+            txt_cap.setPlaceholderText("0.0")
+            txt_cap.setToolTip("カーボンキャップ厚 (mm): 総彫り込み深さ = D + CapT")
+            d['cap_t'].attach_widget(txt_cap)
+            lgrid.addWidget(txt_cap, row_idx, 4)
+
+            txt_cap_w = QLineEdit()
+            txt_cap_w.setFixedWidth(34)
+            txt_cap_w.setPlaceholderText("=W")
+            txt_cap_w.setToolTip("カーボンキャップ幅 (mm): ストリンガーと中心合わせ（空欄/0で W と同じ）")
+            d['cap_w'].attach_widget(txt_cap_w)
+            lgrid.addWidget(txt_cap_w, row_idx, 5)
+
             txt_ys = QLineEdit()
-            txt_ys.setFixedWidth(50)
+            txt_ys.setFixedWidth(44)
             txt_ys.setPlaceholderText("mm")
             d['y_start'].attach_widget(txt_ys)
-            lgrid.addWidget(txt_ys, row_idx, 4)
+            lgrid.addWidget(txt_ys, row_idx, 6)
 
             txt_ye = QLineEdit()
-            txt_ye.setFixedWidth(50)
+            txt_ye.setFixedWidth(44)
             txt_ye.setPlaceholderText("mm")
             d['y_end'].attach_widget(txt_ye)
-            lgrid.addWidget(txt_ye, row_idx, 5)
+            lgrid.addWidget(txt_ye, row_idx, 7)
 
             chk_plank = QCheckBox()
             d['plank_int'].attach_widget(chk_plank)
-            lgrid.addWidget(chk_plank, row_idx, 6, Qt.AlignCenter)
+            lgrid.addWidget(chk_plank, row_idx, 8, Qt.AlignCenter)
 
             chk_use_dxf = QCheckBox()
             d['use_dxf'].attach_widget(chk_use_dxf)
-            lgrid.addWidget(chk_use_dxf, row_idx, 7, Qt.AlignCenter)
+            lgrid.addWidget(chk_use_dxf, row_idx, 9, Qt.AlignCenter)
 
             txt_dxf = QLineEdit()
             d['dxf'].attach_widget(txt_dxf)
-            lgrid.addWidget(txt_dxf, row_idx, 8)
+            lgrid.addWidget(txt_dxf, row_idx, 10)
 
             btn_browse = QPushButton("...")
             btn_browse.setFixedWidth(28)
             btn_browse.clicked.connect(lambda checked=False, v=d['dxf']: self.browse_file(v, is_dxf=True))
-            lgrid.addWidget(btn_browse, row_idx, 9)
+            lgrid.addWidget(btn_browse, row_idx, 11)
 
         l_vbox.addLayout(lgrid)
         parent_layout_widget.layout().insertWidget(
@@ -3281,7 +3342,7 @@ class PySideBatchWindow(QMainWindow):
                         key_sp = f"jig_{j_idx}_{sp_code}"
                         var_sp = PyVar(prev_selections.get(key_sp, False), bool)
                         self.cnc_selection_vars[key_sp] = var_sp
-                        chk_sp = QCheckBox(f"  └ Jig {j_idx} [{sp_name}]")
+                        chk_sp = QCheckBox(f"  └ Jig No.{j_idx + 1} [{sp_name}]")
                         var_sp.attach_widget(chk_sp)
                         self.cnc_scroll_layout.addWidget(chk_sp)
                     continue
@@ -3471,7 +3532,7 @@ class PySideBatchWindow(QMainWindow):
                             if abs(ry - jy) < min_dist:
                                 min_dist = abs(ry - jy)
                                 closest_idx = r_idx
-                        items.append({'type': 'jig', 'idx': closest_idx, 'jig_idx': j_idx, 'y_local': jy, 'label': f"Jig {j_idx} (Y={jy:.1f}mm)"})
+                        items.append({'type': 'jig', 'idx': closest_idx, 'jig_idx': j_idx, 'y_local': jy, 'label': f"Jig No.{j_idx + 1} (Y={jy:.1f}mm)"})
             except Exception as e:
                 print("Jig extraction error:", e)
 
@@ -3526,27 +3587,42 @@ class PySideBatchWindow(QMainWindow):
 
     # --- プレビュー操作ハンドラ ---
     def auto_set_xbrace_zones(self):
-        vals = []
-        for v in [self.conn1_y, self.conn2_y, self.conn3_y, self.conn4_y]:
+        r_conn = max(0.0, self.safe_float(getattr(self, 'rear_spar_dia', PyVar('0.0')), default=0.0) / 2.0)
+        wire_r = max(0.0, self.safe_float(getattr(self, 'xbrace_wire_dia', PyVar('1.0')), default=1.0) / 2.0)
+        conns = []
+        for y_var, t_var in [
+            (self.conn1_y, self.conn1_type),
+            (self.conn2_y, self.conn2_type),
+            (self.conn3_y, self.conn3_type),
+            (self.conn4_y, self.conn4_type),
+        ]:
             try:
-                val_str = str(v.get()).strip()
+                val_str = str(y_var.get()).strip()
                 if val_str:
-                    vals.append(float(val_str))
+                    y_val = float(val_str)
+                    ctype = str(t_var.get()).strip()
+                    # V字コネクタは2本並び (2*r_conn)、Y字コネクタは1本 (r_conn) の外側から張る
+                    half_w = (2.0 * r_conn if ctype.startswith("V") else r_conn) + wire_r
+                    conns.append((y_val, half_w))
             except ValueError:
                 pass
-        vals.sort()
-        if len(vals) >= 2:
-            self.xb_start_a.set(str(vals[0]))
-            self.xb_end_a.set(str(vals[1]))
-            if len(vals) >= 3:
-                self.xb_start_b.set(str(vals[1]))
-                self.xb_end_b.set(str(vals[2]))
+        conns.sort(key=lambda item: item[0])
+
+        def _fmt(v: float) -> str:
+            return f"{round(v, 2):g}"
+
+        if len(conns) >= 2:
+            self.xb_start_a.set(_fmt(conns[0][0] - conns[0][1]))
+            self.xb_end_a.set(_fmt(conns[1][0] + conns[1][1]))
+            if len(conns) >= 3:
+                self.xb_start_b.set(_fmt(conns[1][0] - conns[1][1]))
+                self.xb_end_b.set(_fmt(conns[2][0] + conns[2][1]))
             else:
                 self.xb_start_b.set("")
                 self.xb_end_b.set("")
-            if len(vals) >= 4:
-                self.xb_start_c.set(str(vals[2]))
-                self.xb_end_c.set(str(vals[3]))
+            if len(conns) >= 4:
+                self.xb_start_c.set(_fmt(conns[2][0] - conns[2][1]))
+                self.xb_end_c.set(_fmt(conns[3][0] + conns[3][1]))
             else:
                 self.xb_start_c.set("")
                 self.xb_end_c.set("")
@@ -3979,7 +4055,7 @@ class PySideBatchWindow(QMainWindow):
                 return
 
             if item.get('type') == 'jig':
-                res_jig = self.engine.generate_jig_at_y(p, y_local, return_full=True, j_idx=item.get('idx', 0), wing_name=p.get('wing_name', ''))
+                res_jig = self.engine.generate_jig_at_y(p, y_local, return_full=True, j_idx=item.get('jig_idx', 0), wing_name=p.get('wing_name', ''))
                 self.last_warnings = []
                 chord, spar_pct, local_aoa, blend, local_xb_pct, x_dia = self.get_local_params(y_local)
                 title = f"{item['label']} - Assembled Jig (Chord: {chord:.1f}mm, AoA: {local_aoa:.2f}°)" + (" [FAST PREVIEW]" if fast_mode else "")
@@ -4023,11 +4099,11 @@ class PySideBatchWindow(QMainWindow):
                 else:
                     plank_info = ""
                 title = f"{item['label']} - Chord: {chord:.1f}mm, Washout: {washout:.2f}°, Truss: {angle:.1f}°{plank_info}" + (" [FAST PREVIEW]" if fast_mode else "")
-                self.draw_plot(*res[:12], self.last_warnings, res.plank_poly_rot, res.te_part_coords, res.c_b1, res.hole_b1, res.c_b2, res.hole_b2, res.diag_poly_pts_list, res.final_rib_orig, title, res.te_cap_pts_list, res.rc_cap_pts_list, te_balsa_pts=res.te_balsa_pts, te_balsa_holes=getattr(res, 'te_balsa_holes', None), sheet_poly=getattr(res, 'sheet_poly_rot', None), spar_balsa_parts=getattr(res, 'spar_balsa_parts', None), c_f2=getattr(res, 'c_f2', None), h_f2=getattr(res, 'hole_f2', None))
+                self.draw_plot(*res[:12], self.last_warnings, res.plank_poly_rot, res.te_part_coords, res.c_b1, res.hole_b1, res.c_b2, res.hole_b2, res.diag_poly_pts_list, res.final_rib_orig, title, res.te_cap_pts_list, res.rc_cap_pts_list, te_balsa_pts=res.te_balsa_pts, te_balsa_holes=getattr(res, 'te_balsa_holes', None), sheet_poly=getattr(res, 'sheet_poly_rot', None), spar_balsa_parts=getattr(res, 'spar_balsa_parts', None), c_f2=getattr(res, 'c_f2', None), h_f2=getattr(res, 'hole_f2', None), stringer_cap_pts_list=getattr(res, 'stringer_cap_pts_list', None))
         except Exception as e:
             print("Preview Error:", e)
 
-    def draw_plot(self, rib_pts, c_m, h_m, c_r, h_r, c_f, h_f, t_holes, xb_act, xb_c_act, xb_skip, xb_c_skip, warnings_list, plank_poly, te_part, c_b1, hole_b1, c_b2, hole_b2, diag_poly_pts_list, final_rib_orig, title, te_cap_pts_list=None, rc_cap_pts_list=None, jig_pts=None, jig_wing_pts=None, te_balsa_pts=None, te_balsa_holes=None, sheet_poly=None, split_jig=None, spar_balsa_parts=None, c_f2=None, h_f2=None):
+    def draw_plot(self, rib_pts, c_m, h_m, c_r, h_r, c_f, h_f, t_holes, xb_act, xb_c_act, xb_skip, xb_c_skip, warnings_list, plank_poly, te_part, c_b1, hole_b1, c_b2, hole_b2, diag_poly_pts_list, final_rib_orig, title, te_cap_pts_list=None, rc_cap_pts_list=None, jig_pts=None, jig_wing_pts=None, te_balsa_pts=None, te_balsa_holes=None, sheet_poly=None, split_jig=None, spar_balsa_parts=None, c_f2=None, h_f2=None, stringer_cap_pts_list=None):
         self.cad_view.clear()
         self.cad_view.set_title(title)
         self.cad_view.set_warnings(warnings_list)
@@ -4094,6 +4170,11 @@ class PySideBatchWindow(QMainWindow):
             for cap_pts in rc_cap_pts_list[0] + rc_cap_pts_list[1]:
                 if len(cap_pts) > 0:
                     self.cad_view.add_polyline(cap_pts, "#10b981", width=2.0, label="Rib Cap")
+
+        if stringer_cap_pts_list is not None:
+            for cap_pts in stringer_cap_pts_list:
+                if cap_pts is not None and len(cap_pts) >= 3:
+                    self.cad_view.add_polygon(cap_pts, fill_color="#334155", border_color="#38bdf8", border_width=1.4, alpha=0.85, label="Stringer Cap")
 
         if te_balsa_pts is not None and len(te_balsa_pts) > 0:
             self.cad_view.add_polyline(te_balsa_pts, "#b45309", width=2.0, label="TE Balsa")
@@ -4219,7 +4300,7 @@ class PySideBatchWindow(QMainWindow):
             title = f"{item['label']} - Spar Balsa Tabs & Supports [{tab_stat}] ({sb_t:g}mm Balsa)"
             warnings_list = cam_data.get('warnings', []) if cam_data else []
         elif item.get('type') == 'jig':
-            res_jig = self.engine.generate_jig_at_y(p, y_local, return_full=True, j_idx=item.get('idx', 0), wing_name=p.get('wing_name', ''))
+            res_jig = self.engine.generate_jig_at_y(p, y_local, return_full=True, j_idx=item.get('jig_idx', 0), wing_name=p.get('wing_name', ''))
             split_layout = res_jig.get('split_layout') if res_jig else None
             title = f"{item['label']} - Jig Cut Layout (板取り配置) [{p.get('wing_name', '')}]"
             self.cad_view.set_title(title)
@@ -4645,7 +4726,7 @@ class PySideBatchWindow(QMainWindow):
             return
 
         elif item.get('type') == 'jig':
-            res_jig = self.engine.generate_jig_at_y(p, y_local, return_full=True, j_idx=item.get('idx', 0), wing_name=p.get('wing_name', ''))
+            res_jig = self.engine.generate_jig_at_y(p, y_local, return_full=True, j_idx=item.get('jig_idx', 0), wing_name=p.get('wing_name', ''))
             jig_pts = res_jig.get('jig_pts', []) if res_jig else []
             if not jig_pts or len(jig_pts) < 3:
                 self.cad_3d_view.clear()
@@ -5992,19 +6073,40 @@ class PySideBatchWindow(QMainWindow):
                             continue
 
                         y_global = jy
+                        is_split_jig = ('split_layout' in res_jig or 'split_jig' in res_jig)
+                        raw_polys = []
+                        if is_split_jig:
+                            if 'split_layout' in res_jig:
+                                raw_polys = res_jig['split_layout'].get('polys', [])
+                            elif 'split_jig' in res_jig and isinstance(res_jig['split_jig'], dict):
+                                raw_polys = res_jig['split_jig'].get('split_layout', {}).get('polys', [])
+                        seen_subpart_poly_sets = set()
+
                         for p_name, p_file in parts_to_export:
+                            out_p_file = p_file
+                            if is_split_jig and p_name != 'All Layout' and raw_polys:
+                                matched_polys, _ = cam._match_split_jig_target_polys(raw_polys, p_name)
+                                if matched_polys:
+                                    poly_key = tuple(sorted(str(pl.get('name', '')) for pl in matched_polys))
+                                    if poly_key in seen_subpart_poly_sets:
+                                        continue
+                                    seen_subpart_poly_sets.add(poly_key)
+                                    if len(matched_polys) == 1 and '+' in str(matched_polys[0].get('name', '')):
+                                        safe_name = str(matched_polys[0]['name']).replace("'", "p")
+                                        out_p_file = re.sub(r'[^A-Za-z0-9_+.-]', '_', safe_name)
+
                             waiter.update_progress(exported_count + 1, total_items, f"ジグ {j_idx+1} [{p_name}] Gコード生成中...")
-                            if 'split_layout' in res_jig or 'split_jig' in res_jig:
+                            if is_split_jig:
                                 gcode_str, warnings = cam.generate_split_jig_gcode(res_jig, params, target_part=p_name)
                             else:
                                 gcode_str, warnings = cam.generate_jig_gcode(res_jig.get('jig_pts', []), res_jig.get('c_m', [0, 0]), params)
 
-                            filename = f"Jig_{j_idx:02d}_Y{y_global:.1f}_{p_file}.gcode"
+                            filename = f"Jig_No.{j_idx + 1}_Y{y_global:.1f}_{out_p_file}.gcode"
                             filepath = os.path.join(dir_path, filename)
                             with open(filepath, "w", encoding="utf-8") as f:
                                 f.write(gcode_str)
                             if warnings:
-                                all_warnings.extend([f"Jig {j_idx} ({p_name}): {w}" for w in warnings])
+                                all_warnings.extend([f"Jig No.{j_idx + 1} ({p_name}): {w}" for w in warnings])
                             exported_count += 1
 
                 # 4. TE Balsa
