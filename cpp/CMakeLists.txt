@@ -6,6 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+if(MSVC)
+    add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
+    add_compile_options(/utf-8)
+endif()
+
 include(FetchContent)
 
 # 1. Fetch Manifold (C++ manifold-guaranteed 3D mesh boolean engine)
@@ -90,6 +95,7 @@ set_target_properties(winggen_core PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
 )
 
 if(MSVC)
@@ -229,6 +235,9 @@ if(WINGGEN_BUILD_VIEWER)
         winggen_core
         imgui_gl
     )
+    if(WIN32)
+        target_link_libraries(winggen_app PRIVATE comdlg32)
+    endif()
     set_target_properties(winggen_app PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
         BUILD_RPATH "${WG_PORTABLE_RPATH}"

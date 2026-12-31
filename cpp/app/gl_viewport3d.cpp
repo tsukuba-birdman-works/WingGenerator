@@ -1,9 +1,12 @@
 #include "gl_viewport3d.h"
 
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
 #ifdef _WIN32
-  #define WIN32_LEAN_AND_MEAN
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
   #include <windows.h>
   #include <GL/gl.h>
 #elif defined(__APPLE__)
@@ -13,9 +16,13 @@
   #include <GL/gl.h>
 #endif
 
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 

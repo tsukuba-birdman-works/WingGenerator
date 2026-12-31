@@ -4,7 +4,12 @@
 #include <string>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <commdlg.h>
 #endif
@@ -12,11 +17,27 @@
 namespace winggen {
 
 #ifdef _WIN32
+namespace {
+std::string make_win_filter(const std::string& filter_name, const std::string& filter_pattern) {
+    std::string flt;
+    flt.append(filter_name);
+    flt.push_back('\0');
+    flt.append(filter_pattern);
+    flt.push_back('\0');
+    flt.append("All Files");
+    flt.push_back('\0');
+    flt.append("*.*");
+    flt.push_back('\0');
+    flt.push_back('\0');
+    return flt;
+}
+}  // namespace
+
 std::optional<std::string> open_file_dialog(const std::string& title,
                                             const std::string& filter_name,
                                             const std::string& filter_pattern) {
     char buf[MAX_PATH] = {};
-    std::string flt = filter_name + '\0' + filter_pattern + '\0' + "All Files\0*.*\0\0";
+    std::string flt = make_win_filter(filter_name, filter_pattern);
     OPENFILENAMEA ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFilter = flt.c_str();
@@ -34,7 +55,7 @@ std::optional<std::string> save_file_dialog(const std::string& title,
                                             const std::string& filter_pattern) {
     char buf[MAX_PATH] = {};
     std::snprintf(buf, sizeof(buf), "%s", default_name.c_str());
-    std::string flt = filter_name + '\0' + filter_pattern + '\0' + "All Files\0*.*\0\0";
+    std::string flt = make_win_filter(filter_name, filter_pattern);
     OPENFILENAMEA ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFilter = flt.c_str();

@@ -4,11 +4,13 @@
 //   Left-drag: Orbit | Middle/Right-drag: Pan | Wheel / +/-: Zoom
 //   1: Iso | 2: Top | 3: Front | 4: Side | R: Fit | W: Wireframe | S: Skins | C: Style | B: BG
 
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
-
 #ifdef _WIN32
-  #define WIN32_LEAN_AND_MEAN
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
   #include <windows.h>
   #include <GL/gl.h>
 #elif defined(__APPLE__)
@@ -18,6 +20,9 @@
   #include <GL/gl.h>
   #include <GL/glext.h>
 #endif
+
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 
 #define TINYGLTF_IMPLEMENTATION
 #define TINYGLTF_NO_STB_IMAGE

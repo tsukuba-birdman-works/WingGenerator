@@ -61,7 +61,9 @@ jobs:
           cmake --build cpp/build --config Release
 
       - name: Run C++ Unit Tests
+        shell: pwsh
         run: |
+          $env:PATH = "$PWD\cpp\build\lib\Release;$env:PATH"
           .\cpp\build\bin\Release\test_boolean.exe
           .\cpp\build\bin\Release\test_poly2d.exe
           .\cpp\build\bin\Release\test_rib_engine.exe
