@@ -510,6 +510,14 @@ class PySideFullWingWindow(QMainWindow):
         self.chk_3d_wire.toggled.connect(self.cad_3d_view.set_show_wireframe)
         for cb in (self.chk_3d_ribs, self.chk_3d_spars, self.chk_3d_skins, self.chk_3d_str, self.chk_3d_wire):
             l3.addWidget(cb)
+
+        self.btn_gpu_viewer = QPushButton("GPU 3D")
+        set_button_cta(self.btn_gpu_viewer, "blue")
+        self.btn_gpu_viewer.setProperty("compact", "true")
+        self.btn_gpu_viewer.setToolTip("C++ OpenGL 3.3 ネイティブ GPU 3D ビューアで全翼を高速表示")
+        self.btn_gpu_viewer.clicked.connect(self._open_cpp_gpu_viewer)
+        l3.addWidget(self.btn_gpu_viewer)
+
         self.w_3d_ctrl.setVisible(False)
         c_lay.addWidget(self.w_3d_ctrl)
 
@@ -651,6 +659,17 @@ class PySideFullWingWindow(QMainWindow):
     def _on_3d_style_changed(self, idx: int):
         styles = ("category", "realistic", "gray")
         self.cad_3d_view.set_render_style(styles[idx] if 0 <= idx < len(styles) else "category")
+
+    def _open_cpp_gpu_viewer(self):
+        if not self._combined_3d_geoms:
+            QMessageBox.information(self, "GPU 3D ビューア", "先に 3D モデルを生成してください。")
+            return
+        try:
+            from core.cpp_bridge import launch_cpp_gpu_viewer
+            launch_cpp_gpu_viewer(self._combined_3d_geoms)
+            self.lbl_status.setText("C++ OpenGL GPU 3D ビューアを起動しました。")
+        except Exception as e:
+            QMessageBox.warning(self, "GPU 3D ビューア", f"起動できませんでした:\n{e}")
 
     def _show_2d_layer_menu(self):
         layers = self.cad_2d_view.get_layers()

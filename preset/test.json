@@ -1,8 +1,8 @@
 {
     "Project Settings": {
         "Paths": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_center_XGAG_1.23 _11.61_48.5.dat",
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_1st-tip_XGAG_1.183 _11.3.dat",
+            "file1_path": "airfoils/26_center_XGAG_1.23 _11.61_48.5.dat",
+            "file2_path": "airfoils/26_1st-tip_XGAG_1.183 _11.3.dat",
             "export_dir": ""
         }
     },
@@ -17,13 +17,13 @@
             "airspeed": "8.0"
         },
         "翼根": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_center_XGAG_1.23 _11.61_48.5.dat",
+            "file1_path": "airfoils/26_center_XGAG_1.23 _11.61_48.5.dat",
             "chord_root": "1050",
             "spar_pos_root": "41.5",
             "washout_root": "0.0"
         },
         "翼端": {
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/Ribgenerator/airfoils/26_1st-tip_XGAG_1.183 _11.3.dat",
+            "file2_path": "airfoils/26_1st-tip_XGAG_1.183 _11.3.dat",
             "chord_tip": "1030",
             "spar_pos_tip": "40.5",
             "washout_tip": "0.0"

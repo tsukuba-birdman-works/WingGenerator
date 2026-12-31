@@ -84,6 +84,13 @@ class FEACanvasWidget(QWidget):
         self.cursor_world_x = 0.0
         self.cursor_world_y = 0.0
         self.hover_info = ""
+        self._hover_active = False
+        self._hover_screen_pos = None
+        self._hover_node_screen = None
+        self._hover_lines = []
+        self._hover_accent = QColor(56, 189, 248)
+        self._tri_centroids = None
+        self._max_stress_pt = None
 
         # カラーテーマ (RibCAD2DWidget と統一感のあるダークCADテーマ)
         self.bg_color = QColor("#0f172a")        # slate-900
@@ -339,6 +346,16 @@ class FEACanvasWidget(QWidget):
                 def_c[:, 0] += 0.35 * self.uz * self.disp_scale_val
                 def_c[:, 1] += 0.68 * self.uz * self.disp_scale_val
             self._def_coords = def_c
+            if len(self.tri_idx) > 0:
+                self._tri_centroids = def_c[self.tri_idx].mean(axis=1)
+                if self.analysis_mode != 'buckle' and len(self.element_stress) == len(self.tri_idx):
+                    max_ei = int(np.argmax(self.element_stress))
+                    self._max_stress_pt = self._tri_centroids[max_ei].copy()
+                else:
+                    self._max_stress_pt = None
+            else:
+                self._tri_centroids = None
+                self._max_stress_pt = None
 
             # コンター色を量子化して QPainterPath を構築
             n_lut = len(_JET_LUT)
@@ -584,21 +601,85 @@ class FEACanvasWidget(QWidget):
         else:
             # カーソル最寄り節点の変位・応力を高速検索 (ホバーはQPixmap再利用で0.5ms描画)
             self.hover_info = ""
+            self._hover_active = False
+            self._hover_lines = []
             if self.has_data and self._def_coords is not None and len(self._def_coords) > 0:
                 d2 = (self._def_coords[:, 0] - self.cursor_world_x) ** 2 + (self._def_coords[:, 1] - self.cursor_world_y) ** 2
                 nearest = int(np.argmin(d2))
-                thresh = max(12.0 / self.scale, 8.0)
+                thresh = max(14.0 / self.scale, 10.0)
                 if d2[nearest] <= thresh ** 2:
+                    self._hover_active = True
+                    self._hover_screen_pos = QPointF(pos.x(), pos.y())
+                    nx_s, ny_s = self.world_to_screen(float(self._def_coords[nearest, 0]), float(self._def_coords[nearest, 1]))
+                    self._hover_node_screen = QPointF(nx_s, ny_s)
                     if self.analysis_mode == 'buckle':
                         uz_v = float(self.uz[nearest]) if self.uz is not None else 0.0
                         uxy_v = float(math.hypot(self.ux[nearest], self.uy[nearest]))
                         amp_v = float(self.node_stress[nearest])
                         self.hover_info = f" | Mode |φ|={amp_v:.3f} (XY={uxy_v:.3f}, Z={uz_v:+.3f})"
+                        self._hover_lines = [
+                            f"Mode |φ| : {amp_v:.3f}",
+                            f"XY={uxy_v:.3f}, Z={uz_v:+.3f}",
+                        ]
+                        self._hover_accent = QColor(56, 189, 248)
                     else:
-                        u_mag = float(math.hypot(self.ux[nearest], self.uy[nearest]))
-                        sig = float(self.node_stress[nearest])
-                        self.hover_info = f" | Node Disp: {u_mag:.3f} mm | Von Mises: {sig:.3f} MPa"
+                        ux_v = float(self.ux[nearest])
+                        uy_v = float(self.uy[nearest])
+                        u_mag = float(math.hypot(ux_v, uy_v))
+                        # カーソル直下の三角形要素応力を検索（HUDのMax Stressと完全一致させる）
+                        sig_elem = None
+                        if self._tri_centroids is not None and len(self._tri_centroids) == len(self.element_stress):
+                            td2 = (
+                                (self._tri_centroids[:, 0] - self.cursor_world_x) ** 2
+                                + (self._tri_centroids[:, 1] - self.cursor_world_y) ** 2
+                            )
+                            k_cand = min(24, len(td2))
+                            cand_ids = np.argpartition(td2, k_cand - 1)[:k_cand]
+                            px_w, py_w = self.cursor_world_x, self.cursor_world_y
+                            hit_ei = -1
+                            for ei in cand_ids:
+                                t = self.tri_idx[ei]
+                                x0, y0 = self._def_coords[t[0]]
+                                x1, y1 = self._def_coords[t[1]]
+                                x2, y2 = self._def_coords[t[2]]
+                                d0 = (x1 - x0) * (py_w - y0) - (y1 - y0) * (px_w - x0)
+                                d1 = (x2 - x1) * (py_w - y1) - (y2 - y1) * (px_w - x1)
+                                d2_e = (x0 - x2) * (py_w - y2) - (y0 - y2) * (px_w - x2)
+                                if (d0 >= -1e-9 and d1 >= -1e-9 and d2_e >= -1e-9) or (d0 <= 1e-9 and d1 <= 1e-9 and d2_e <= 1e-9):
+                                    hit_ei = int(ei)
+                                    break
+                            if hit_ei < 0:
+                                best_ei = int(cand_ids[int(np.argmin(td2[cand_ids]))])
+                                if td2[best_ei] <= thresh ** 2:
+                                    hit_ei = best_ei
+                            if hit_ei >= 0:
+                                sig_elem = float(self.element_stress[hit_ei])
+                                cx_s, cy_s = self.world_to_screen(float(self._tri_centroids[hit_ei, 0]), float(self._tri_centroids[hit_ei, 1]))
+                                self._hover_node_screen = QPointF(cx_s, cy_s)
+
+                        sig_node = float(self.node_stress[nearest])
+                        sig = sig_elem if sig_elem is not None else sig_node
+                        ratio = (sig / self.allow_stress * 100.0) if self.allow_stress > 1e-9 else 0.0
+                        sf_str = f"{self.allow_stress / sig:.2f}" if sig > 1e-9 else "∞"
+                        self.hover_info = f" | Disp: {u_mag:.3f} mm | Von Mises: {sig:.4f} MPa ({ratio:.1f}%)"
+                        self._hover_lines = [
+                            f"Von Mises : {sig:.4f} MPa ({ratio:.1f}%)",
+                            f"安全率 SF : {sf_str}  (許容 {self.allow_stress:g} MPa)",
+                            f"変位 |u|  : {u_mag:.3f} mm  ({ux_v:+.2f}, {uy_v:+.2f})",
+                        ]
+                        if ratio >= 100.0:
+                            self._hover_accent = QColor(239, 68, 68)
+                        elif ratio >= 75.0:
+                            self._hover_accent = QColor(251, 191, 36)
+                        else:
+                            self._hover_accent = QColor(56, 189, 248)
             self.update()
+
+    def leaveEvent(self, event):
+        self._hover_active = False
+        self.hover_info = ""
+        self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self.is_panning:
@@ -692,6 +773,30 @@ class FEACanvasWidget(QWidget):
         if self.has_data:
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setRenderHint(QPainter.TextAntialiasing, True)
+            # 最大応力位置の常時 MAX マーカー（HUD の Max Stress 箇所を一目で特定可能に）
+            if self.analysis_mode != 'buckle' and self._max_stress_pt is not None:
+                mx_s, my_s = self.world_to_screen(float(self._max_stress_pt[0]), float(self._max_stress_pt[1]))
+                if -20 <= mx_s <= w + 20 and -20 <= my_s <= h + 20:
+                    painter.setPen(QPen(QColor(255, 50, 80), 2.4))
+                    painter.setBrush(QColor(255, 50, 80, 45))
+                    painter.drawEllipse(QPointF(mx_s, my_s), 8.0, 8.0)
+                    painter.drawLine(QPointF(mx_s - 11.0, my_s), QPointF(mx_s + 11.0, my_s))
+                    painter.drawLine(QPointF(mx_s, my_s - 11.0), QPointF(mx_s, my_s + 11.0))
+                    max_lbl = f"MAX {self.max_s:.3f} MPa"
+                    mf = QFont("Monospace", 8)
+                    mf.setBold(True)
+                    painter.setFont(mf)
+                    fm_m = painter.fontMetrics()
+                    lw = fm_m.horizontalAdvance(max_lbl) + 10
+                    lh = fm_m.height() + 4
+                    lx = min(mx_s + 12.0, w - lw - 10.0)
+                    ly = max(10.0, my_s - lh - 6.0)
+                    painter.setPen(QPen(QColor(255, 50, 80), 1.3))
+                    painter.setBrush(QColor(15, 23, 42, 225))
+                    painter.drawRoundedRect(QRectF(lx, ly, lw, lh), 4.0, 4.0)
+                    painter.setPen(QColor(255, 130, 145))
+                    painter.drawText(int(lx + 5), int(ly + fm_m.ascent() + 2), max_lbl)
+
             # 点滅する超過警告マーカー
             if self._exceed_pts is not None and self.blink_visible:
                 r = 5.0
@@ -700,6 +805,47 @@ class FEACanvasWidget(QWidget):
                     sx, sy = self.world_to_screen(float(pt[0]), float(pt[1]))
                     painter.drawLine(QPointF(sx - r, sy - r), QPointF(sx + r, sy + r))
                     painter.drawLine(QPointF(sx - r, sy + r), QPointF(sx + r, sy - r))
+
+            # マウスオーバー箇所のハイライトマーカー＋フローティング応力ツールチップ
+            if self._hover_active and self._hover_lines and self._hover_screen_pos is not None:
+                if self._hover_node_screen is not None:
+                    painter.setPen(QPen(self._hover_accent, 2.2))
+                    painter.setBrush(QColor(self._hover_accent.red(), self._hover_accent.green(), self._hover_accent.blue(), 60))
+                    painter.drawEllipse(self._hover_node_screen, 5.5, 5.5)
+
+                tip_font = QFont("Monospace", 9)
+                tip_font.setBold(True)
+                painter.setFont(tip_font)
+                fm = painter.fontMetrics()
+                pad_x, pad_y = 10, 7
+                line_h = fm.height() + 3
+                box_w = max(fm.horizontalAdvance(ln) for ln in self._hover_lines) + pad_x * 2
+                box_h = line_h * len(self._hover_lines) + pad_y * 2 - 2
+
+                tx = self._hover_screen_pos.x() + 16.0
+                ty = self._hover_screen_pos.y() - box_h - 14.0
+                if tx + box_w > w - 12:
+                    tx = self._hover_screen_pos.x() - box_w - 16.0
+                if ty < 12:
+                    ty = self._hover_screen_pos.y() + 18.0
+                tx = max(8.0, min(tx, w - box_w - 8.0))
+                ty = max(8.0, min(ty, h - box_h - 26.0))
+
+                bg_col = QColor(15, 23, 42, 235) if getattr(self, "theme_mode", "dark") != "light" else QColor(255, 255, 255, 242)
+                fg_col = QColor(241, 245, 249) if getattr(self, "theme_mode", "dark") != "light" else QColor(15, 23, 42)
+                painter.setPen(QPen(self._hover_accent, 1.6))
+                painter.setBrush(bg_col)
+                painter.drawRoundedRect(QRectF(tx, ty, box_w, box_h), 6.0, 6.0)
+
+                for li, ln in enumerate(self._hover_lines):
+                    if li == 0:
+                        painter.setPen(self._hover_accent)
+                        tip_font.setBold(True)
+                    else:
+                        painter.setPen(fg_col)
+                        tip_font.setBold(False)
+                    painter.setFont(tip_font)
+                    painter.drawText(int(tx + pad_x), int(ty + pad_y + fm.ascent() + li * line_h), ln)
 
             # リアルタイムカーソル座標・ノードインスペクタ
             painter.setFont(QFont("Monospace", 8))

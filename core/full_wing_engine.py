@@ -1094,7 +1094,9 @@ class FullWingAssemblyEngine:
         for i, y_loc in enumerate(y_positions):
             chord, spar_pct, washout, blend, _, _ = self.engine.get_local_params(p, y_loc)
             if has_airfoils:
-                b_pts = r1 * (1.0 - blend) + r2 * blend
+                c_tip_v = float(p.get("chord_tip", chord) or chord)
+                w_foil = (blend * c_tip_v) / max(chord, 1.0)
+                b_pts = r1 * (1.0 - w_foil) + r2 * w_foil
                 scaled = b_pts * chord
                 le_idx = int(np.argmin(scaled[:, 0]))
                 u_x, u_y = scaled[:le_idx + 1, 0][::-1], scaled[:le_idx + 1, 1][::-1]

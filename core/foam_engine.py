@@ -550,17 +550,37 @@ class FoamCutterEngine:
 
         return outer_path, inner_path
 
-    def _extend_open_path(self, path, ext_dist=2.0):
+    def _extend_open_path(self, path, ext_dist=2.0, ref_ext=None):
         if len(path) < 2:
             return path
         v_start = path[0] - path[1]
         n_start = np.linalg.norm(v_start)
-        p_start = path[0] + (v_start / n_start) * ext_dist if n_start > 1e-6 else path[0]
+        u_start = (v_start / n_start) if n_start > 1e-6 else np.array([1.0, 0.0])
+        d_start = ext_dist
 
         v_end = path[-1] - path[-2]
         n_end = np.linalg.norm(v_end)
-        p_end = path[-1] + (v_end / n_end) * ext_dist if n_end > 1e-6 else path[-1]
+        u_end = (v_end / n_end) if n_end > 1e-6 else np.array([1.0, 0.0])
+        d_end = ext_dist
 
+        if ref_ext is not None and len(ref_ext) >= 2:
+            rv_s = ref_ext[0] - ref_ext[1]
+            rn_s = np.linalg.norm(rv_s)
+            if rn_s > 1e-6:
+                ru_s = rv_s / rn_s
+                if n_start <= 1e-6 or float(np.dot(u_start, ru_s)) < 0.5:
+                    u_start = ru_s
+                    d_start = max(0.5, float(np.dot(ref_ext[0] - path[0], ru_s)))
+            rv_e = ref_ext[-1] - ref_ext[-2]
+            rn_e = np.linalg.norm(rv_e)
+            if rn_e > 1e-6:
+                ru_e = rv_e / rn_e
+                if n_end <= 1e-6 or float(np.dot(u_end, ru_e)) < 0.5:
+                    u_end = ru_e
+                    d_end = max(0.5, float(np.dot(ref_ext[-1] - path[-1], ru_e)))
+
+        p_start = path[0] + u_start * d_start
+        p_end = path[-1] + u_end * d_end
         return np.vstack([[p_start], path, [p_end]])
 
     def compute_trajectory(self, f1, f2, kerf, wire_l, block_w, ox, oy, shift_pct, auto_center=True, reverse_path=False, smooth_curves=False, rotation_angle=0.0, custom_plank_path=False):
@@ -598,10 +618,10 @@ class FoamCutterEngine:
                 out1_kerf, out2_kerf = self._resample_pair_synchronized(out1_kerf_raw, out2_kerf_raw, target_pitch=0.5, smooth=smooth_curves)
 
                 ext_d = max(kerf, 2.0)
-                in1_ext = self._extend_open_path(in1_kerf, ext_dist=ext_d)
-                in2_ext = self._extend_open_path(in2_kerf, ext_dist=ext_d)
                 out1_ext = self._extend_open_path(out1_kerf, ext_dist=ext_d)
                 out2_ext = self._extend_open_path(out2_kerf, ext_dist=ext_d)
+                in1_ext = self._extend_open_path(in1_kerf, ext_dist=ext_d, ref_ext=out1_ext)
+                in2_ext = self._extend_open_path(in2_kerf, ext_dist=ext_d, ref_ext=out2_ext)
 
                 # Sequence: inner (upper->LE->lower) -> return to inner start (upper) -> step to outer start (upper) -> outer (upper->LE->lower) -> close lower edge -> overshoot 5mm
                 diff_close1 = in1_ext[-1] - out1_ext[-1]

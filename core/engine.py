@@ -1,3 +1,4 @@
+import math
 import os
 import traceback
 import numpy as np
@@ -97,6 +98,7 @@ class RibParameters:
     bolt2_dy: float = 0.0
     bolt2_dia: float = 0.0
     diag_params_list: List[Dict[str, Any]] = field(default_factory=list)
+    xb_rel_pts: Optional[List[Tuple[float, float]]] = None
     fast_mode: bool = False
     tabs_active: bool = True
     truss_tab_width: float = 4.0
@@ -152,6 +154,7 @@ class RibGenerationResult(NamedTuple):
     c_f2: Any = None
     hole_f2: Any = None
     stringer_cap_pts_list: Any = None
+    chord_line: Any = None
 
 
 # ==========================================
@@ -341,13 +344,19 @@ class RibGeneratorEngine:
             return None
 
     def resample_airfoil(self, points, target_count=300):
-        if len(points) == 0: return points
-        distances = np.cumsum(np.sqrt(np.sum(np.diff(points, axis=0)**2, axis=1)))
-        distances = np.insert(distances, 0, 0)
-        target_distances = np.linspace(0, distances[-1], target_count)
-        x_interp = np.interp(target_distances, distances, points[:, 0])
-        y_interp = np.interp(target_distances, distances, points[:, 1])
-        return np.column_stack((x_interp, y_interp))
+        if len(points) == 0:
+            return points
+        pts = np.asarray(points, dtype=float)
+        if len(pts) < 4 or target_count < 4:
+            return self.resample_curve(pts, target_count)
+        le_idx = int(np.argmin(pts[:, 0]))
+        if 0 < le_idx < len(pts) - 1:
+            n_upper = target_count // 2 + 1
+            n_lower = target_count - n_upper + 1
+            upper_res = self.resample_curve(pts[:le_idx + 1], n_upper)
+            lower_res = self.resample_curve(pts[le_idx:], n_lower)
+            return np.vstack((upper_res, lower_res[1:]))
+        return self.resample_curve(pts, target_count)
 
     def resample_curve(self, pts, n):
         if len(pts) == 0: return pts
@@ -1236,8 +1245,13 @@ class RibGeneratorEngine:
                 
         if groove_polys:
             try:
-                safe_union = unary_union(groove_polys).buffer(0)
-                rib_poly = rib_poly.buffer(0).difference(safe_union).buffer(0)
+                from core.cpp_bridge import cpp_poly_difference
+                cpp_rib = cpp_poly_difference(rib_poly, groove_polys)
+                if cpp_rib is not None and not cpp_rib.is_empty:
+                    rib_poly = cpp_rib
+                else:
+                    safe_union = unary_union(groove_polys).buffer(0)
+                    rib_poly = rib_poly.buffer(0).difference(safe_union).buffer(0)
                 if getattr(rib_poly, 'geom_type', '') == 'MultiPolygon':
                     rib_poly = max(rib_poly.geoms, key=lambda a: a.area)
             except Exception: pass
@@ -1364,12 +1378,26 @@ class RibGeneratorEngine:
         if cutters and rib_poly is not None:
             try:
                 cur_rib = rib_poly.buffer(0)
-                for c_poly in cutters:
-                    next_rib = cur_rib.difference(c_poly).buffer(0)
-                    if getattr(next_rib, 'geom_type', '') == 'MultiPolygon':
-                        next_rib = max(next_rib.geoms, key=lambda a: a.area)
-                    if not next_rib.is_empty and next_rib.area > 1e-3:
-                        cur_rib = next_rib
+                orig_area = cur_rib.area
+                used_cpp_rc = False
+                try:
+                    from core.cpp_bridge import cpp_poly_difference
+                    cpp_rc = cpp_poly_difference(cur_rib, cutters)
+                    if cpp_rc is not None and not cpp_rc.is_empty:
+                        if getattr(cpp_rc, 'geom_type', '') == 'MultiPolygon':
+                            cpp_rc = max(cpp_rc.geoms, key=lambda a: a.area)
+                        if getattr(cpp_rc, 'geom_type', '') == 'Polygon' and cpp_rc.area > max(orig_area * 0.01, 1e-3):
+                            cur_rib = cpp_rc
+                            used_cpp_rc = True
+                except Exception:
+                    pass
+                if not used_cpp_rc:
+                    for c_poly in cutters:
+                        next_rib = cur_rib.difference(c_poly).buffer(0)
+                        if getattr(next_rib, 'geom_type', '') == 'MultiPolygon':
+                            next_rib = max(next_rib.geoms, key=lambda a: a.area)
+                        if not next_rib.is_empty and next_rib.area > 1e-3:
+                            cur_rib = next_rib
                 rib_poly = cur_rib
             except Exception: pass
 
@@ -1897,6 +1925,8 @@ class RibGeneratorEngine:
             np.column_stack((l_x_orig[1:], l_y_orig[1:]))
         ))
         final_rib_orig = (scaled_orig - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
+        chord_line_unrot = np.array([[0.0, 0.0], [float(chord), 0.0]], dtype=float)
+        chord_line_rot = (chord_line_unrot - [spar_x, spar_y]).dot(R_mat.T) + [spar_x, spar_y]
 
         u_x_mod, u_y_mod, l_x_mod, l_y_mod, plank_poly_unrot, sheet_poly_unrot = self.apply_plank_offset(
             u_x_orig, u_y_orig, l_x_orig, l_y_orig,
@@ -2101,17 +2131,28 @@ class RibGeneratorEngine:
                 te_poly = _extract_largest_poly(te_poly)
                 if all_te_cutters and te_poly is not None:
                     orig_te_area = te_poly.area
-                    for cutter in all_te_cutters:
-                        try:
-                            c_clean = cutter.buffer(0)
-                            if c_clean.is_empty:
-                                continue
-                            cand = te_poly.buffer(0).difference(c_clean).buffer(0)
-                            cand_poly = _extract_largest_poly(cand)
-                            if cand_poly is not None and cand_poly.area > max(orig_te_area * 0.01, 1e-3):
-                                te_poly = cand_poly
-                        except Exception:
-                            pass
+                    used_cpp_te = False
+                    try:
+                        from core.cpp_bridge import cpp_poly_difference
+                        cpp_te = cpp_poly_difference(te_poly, all_te_cutters)
+                        cpp_te_poly = _extract_largest_poly(cpp_te)
+                        if cpp_te_poly is not None and cpp_te_poly.area > max(orig_te_area * 0.01, 1e-3):
+                            te_poly = cpp_te_poly
+                            used_cpp_te = True
+                    except Exception:
+                        pass
+                    if not used_cpp_te:
+                        for cutter in all_te_cutters:
+                            try:
+                                c_clean = cutter.buffer(0)
+                                if c_clean.is_empty:
+                                    continue
+                                cand = te_poly.buffer(0).difference(c_clean).buffer(0)
+                                cand_poly = _extract_largest_poly(cand)
+                                if cand_poly is not None and cand_poly.area > max(orig_te_area * 0.01, 1e-3):
+                                    te_poly = cand_poly
+                            except Exception:
+                                pass
                 if te_poly is not None and not te_poly.is_empty and hasattr(te_poly, 'exterior'):
                     # キャップ彫り込み等がある場合、等間隔リサンプリングで段差が斜めに寝るのを防ぐため、
                     # te_poly の正確な外周座標をそのまま使用する
@@ -2146,11 +2187,13 @@ class RibGeneratorEngine:
         inner_poly_canvas = None
         if SHAPELY_AVAILABLE and final_rib_mod_poly:
             try:
-                if apply_safe_margin:
-                    temp_canvas = Polygon(final_rib_guide).buffer(-margin_outer).buffer(0)
-                else:
+                # プランク段差やストリンガー溝の凹凸がトラス三角形の辺に転写されて形が崩れるのを防ぐため、
+                # 滑らかな元翼型 (final_rib_orig) のオフセットをトラスベースキャンバスとして使用し、
+                # プランク段差・ストリンガー溝への食い込みは後段の相似縮小 (gouges 回避) で三角形を保ったまま回避する。
+                temp_canvas = Polygon(final_rib_orig).buffer(-margin_outer).buffer(0)
+                if temp_canvas.is_empty:
                     temp_canvas = final_rib_mod_poly.buffer(-margin_outer).buffer(0)
-                    
+
                 if temp_canvas.is_empty:
                     warnings_list.append("Outer Margin is too large! Trusses cannot be generated.")
                 elif getattr(temp_canvas, 'geom_type', '') == 'MultiPolygon':
@@ -2233,12 +2276,48 @@ class RibGeneratorEngine:
                 else:
                     b_r = safe_buffer_obs(Point(c_r), rear_dia/2.0 + margin_spar)
                 if b_r: active_obs_list.append(b_r)
+
+            # 後縁バルサ領域＋外形マージン分をトラス障害物へ追加（重なったトラスを縮小または削除）
+            if te_balsa_pts is not None and len(te_balsa_pts) >= 3:
+                try:
+                    tb_poly = Polygon(te_balsa_pts).buffer(0)
+                    if not tb_poly.is_empty:
+                        b_tb = safe_buffer_obs(tb_poly, max(0.0, margin_outer))
+                        if b_tb:
+                            active_obs_list.append(b_tb)
+                except Exception:
+                    pass
             
             if x_dia >= 0:
-                # 3D Xブレースワイヤー（主桁上面 → リアスパ上面）と一致するライン上にリブ通過穴を配置
-                p_m_top = np.array([c_m[0], c_m[1] + spar_hole_dv / 2.0], dtype=float)
-                p_r_top = np.array([c_r[0], c_r[1] + rear_dia / 2.0], dtype=float)
-                xb_centers_abs = [p_m_top * (1.0 - t) + p_r_top * t for t in xb_t_list]
+                if getattr(p, 'xb_rel_pts', None):
+                    xb_centers_abs = [np.array([c_m[0] + float(rx), c_m[1] + float(rz)], dtype=float) for (rx, rz) in p.xb_rel_pts]
+                else:
+                    # フォールバック (単体リブモード): リアスパ上面〜主桁最短点
+                    p_r_top = np.array([c_r[0], c_r[1] + rear_dia / 2.0], dtype=float)
+                    a_m = max(spar_hole_dia / 2.0, 1e-6)
+                    b_m = max(spar_hole_dv / 2.0, 1e-6)
+                    dx_m = float(p_r_top[0] - c_m[0])
+                    dz_m = float(p_r_top[1] - c_m[1])
+                    if abs(a_m - b_m) < 1e-9:
+                        d_mr = math.hypot(dx_m, dz_m)
+                        if d_mr > 1e-9:
+                            p_m_attach = np.array([c_m[0] + a_m * dx_m / d_mr, c_m[1] + a_m * dz_m / d_mr], dtype=float)
+                        else:
+                            p_m_attach = np.array([c_m[0] + a_m, c_m[1]], dtype=float)
+                    else:
+                        th = math.atan2(dz_m / b_m, dx_m / a_m)
+                        for _ in range(16):
+                            st, ct_v = math.sin(th), math.cos(th)
+                            g = (b_m * b_m - a_m * a_m) * st * ct_v + a_m * dx_m * st - b_m * dz_m * ct_v
+                            gp = (b_m * b_m - a_m * a_m) * (ct_v * ct_v - st * st) + a_m * dx_m * ct_v + b_m * dz_m * st
+                            if abs(gp) < 1e-12:
+                                break
+                            step = max(-0.5, min(0.5, g / gp))
+                            th -= step
+                            if abs(step) < 1e-12:
+                                break
+                        p_m_attach = np.array([c_m[0] + a_m * math.cos(th), c_m[1] + b_m * math.sin(th)], dtype=float)
+                    xb_centers_abs = [p_m_attach * (1.0 - t) + p_r_top * t for t in xb_t_list]
                 if xb_centers_abs:
                     for ct in xb_centers_abs:
                         try:
@@ -2307,19 +2386,18 @@ class RibGeneratorEngine:
                     except Exception:
                         pass
 
-            if apply_safe_margin and final_rib_mod_poly:
+            if final_rib_mod_poly and inner_poly_canvas is not None:
                 try:
-                    poly_c = Polygon(final_rib_guide).buffer(-margin_outer).buffer(0)
+                    poly_c = inner_poly_canvas
                     poly_a = final_rib_mod_poly.buffer(-margin_outer).buffer(0)
                     if P_u_rot is not None and P_l_rot is not None:
-                        poly_c = self.cut_polygon_by_line(poly_c, P_u_rot, P_l_rot, 'left')
                         poly_a = self.cut_polygon_by_line(poly_a, P_u_rot, P_l_rot, 'left')
-                        
+
                     if not poly_c.is_empty and not poly_a.is_empty:
                         gouges = poly_c.difference(poly_a).buffer(0)
                         for g in (gouges.geoms if getattr(gouges, 'geom_type', '') in ('MultiPolygon', 'GeometryCollection') else [gouges]):
-                            if getattr(g, 'geom_type', '') == 'Polygon' and g.area > 0.1 and g.area < poly_c.area * 0.2:
-                                active_obs_list.append(g.simplify(0.1).buffer(0))
+                            if getattr(g, 'geom_type', '') == 'Polygon' and g.area > 0.1 and g.area < poly_c.area * 0.45:
+                                active_obs_list.append(g.simplify(0.05).buffer(0))
                 except Exception:
                     pass
 
@@ -2462,7 +2540,6 @@ class RibGeneratorEngine:
                     scale_list = truss_scale_rear_list if is_rear else truss_scale_front_list
                     factor = scale_list[b_idx] if b_idx < len(scale_list) else 1.0
                     if factor != 1.0:
-                        import math
                         r_approx = math.sqrt(p_clean.area / math.pi)
                         offset_val = r_approx * (1.0 - factor)
                         p_clean = p_clean.buffer(-offset_val).buffer(0)
@@ -2777,7 +2854,7 @@ class RibGeneratorEngine:
             warnings_list, plank_poly_rot, te_part_coords, c_b1, hole_b1, c_b2, hole_b2, 
             diag_poly_pts_list, final_rib_orig, stringer_pts_list, te_cap_pts_list, rc_cap_pts_list,
             tab_centers, te_balsa_pts, te_balsa_holes, spar_hole_dia, spar_hole_dv, plank_thick,
-            sheet_poly_rot, spar_balsa_parts, c_f2, hole_f2, stringer_cap_pts_list
+            sheet_poly_rot, spar_balsa_parts, c_f2, hole_f2, stringer_cap_pts_list, chord_line_rot
         )
 
     @staticmethod
@@ -2896,24 +2973,86 @@ class RibGeneratorEngine:
         align_mode: str = '中心に合わせる',
         wing_type: str = 'Right',
         loc: str = 'root',
-        pos: str = 'inner',
+        pos: str = 'rootside',
     ) -> Tuple[float, float]:
-        """通常リブの押し出し区間と表裏配置 (inner/outer) からカーボンリブの実際の押し出し区間 [y_s, y_e] を返す。"""
+        """通常リブの押し出し区間と表裏配置 (rootside/tipside, 互換: inner/outer) からカーボンリブの実際の押し出し区間 [y_s, y_e] を返す。"""
         y_std_start, y_std_end = RibGeneratorEngine.get_rib_extrude_range(
             y_local, rib_index, total_ribs, t_rib, align_mode, wing_type
         )
         is_center = wing_type in ('Center', '中央', 'center', 'Center (中央)')
+        pos_l = str(pos or 'rootside').lower()
+        if pos_l in ('rootside', 'tipside'):
+            if is_center and y_local < -1e-3:
+                # 中央翼の左半翼 (Y < 0): 翼根側 (Y=0方向) は +Y 端、翼端側は -Y 端
+                y_3d = y_std_end if pos_l == 'rootside' else (y_std_start - c_thick)
+            else:
+                # 通常翼・中央翼右半翼 (Y >= 0): 翼根側 (Y=0方向) は -Y 端、翼端側は +Y 端
+                y_3d = (y_std_start - c_thick) if pos_l == 'rootside' else y_std_end
+            return y_3d, y_3d + c_thick
+        # Legacy inner/outer compatibility
         if is_center and rib_index == 0:
-            y_3d = y_std_end if pos == 'inner' else (y_std_start - c_thick)
+            y_3d = y_std_end if pos_l == 'inner' else (y_std_start - c_thick)
         elif is_center and rib_index == total_ribs - 1:
-            y_3d = (y_std_start - c_thick) if pos == 'inner' else y_std_end
+            y_3d = (y_std_start - c_thick) if pos_l == 'inner' else y_std_end
         elif loc == 'root':
-            y_3d = y_std_end if pos == 'inner' else (y_std_start - c_thick)
+            y_3d = y_std_end if pos_l == 'inner' else (y_std_start - c_thick)
         elif loc == 'tip':
-            y_3d = (y_std_start - c_thick) if pos == 'inner' else y_std_end
+            y_3d = (y_std_start - c_thick) if pos_l == 'inner' else y_std_end
         else:
-            y_3d = y_std_end if pos == 'inner' else (y_std_start - c_thick)
+            y_3d = y_std_end if pos_l == 'inner' else (y_std_start - c_thick)
         return y_3d, y_3d + c_thick
+
+    @staticmethod
+    def get_te_balsa_extrude_range(
+        y_local: float,
+        rib_index: int,
+        total_ribs: int,
+        t_rib: float,
+        balsa_thick: float,
+        align_mode: str = '中心に合わせる',
+        wing_type: str = 'Right',
+        side: str = 'rootside',
+    ) -> Tuple[float, float]:
+        """通常リブの押し出し区間とサンドイッチ側 (rootside/tipside) から後縁バルサの実押し出し区間 [y_s, y_e] を返す。"""
+        y_std_start, y_std_end = RibGeneratorEngine.get_rib_extrude_range(
+            y_local, rib_index, total_ribs, t_rib, align_mode, wing_type
+        )
+        is_center = wing_type in ('Center', '中央', 'center', 'Center (中央)')
+        side_l = str(side or 'rootside').lower()
+        if is_center and y_local < -1e-3:
+            y_3d = y_std_end if side_l == 'rootside' else (y_std_start - balsa_thick)
+        else:
+            y_3d = (y_std_start - balsa_thick) if side_l == 'rootside' else y_std_end
+        return y_3d, y_3d + balsa_thick
+
+    def generate_te_balsa_side_at_y(
+        self,
+        p: Dict[str, Any],
+        y_local: float,
+        rib_index: int,
+        side: str = 'rootside',
+    ) -> Tuple[Any, List[Any], Any, float, float]:
+        """指定した側 (rootside/tipside) の押し出し中心断面における後縁バルサ形状 (pts, holes, c_m, y_s, y_e) を生成する。"""
+        y_list = p.get('y_positions', [])
+        total_ribs = len(y_list)
+        t_rib = self.get_rib_thickness_at_index(p, rib_index, total_ribs, y_local)
+        balsa_thick = float(p.get('te_balsa_thick', 1.0) or 1.0)
+        y_s, y_e = self.get_te_balsa_extrude_range(
+            y_local, rib_index, total_ribs, t_rib, balsa_thick,
+            p.get('rib_extrude_align', '中心に合わせる'),
+            p.get('wing_type', 'Right'),
+            side=side,
+        )
+        p_fast = dict(p)
+        p_fast['fast_mode'] = True
+        res = self.generate_rib_at_y(
+            p_fast, y_local, rib_index, balsa_thick,
+            is_carbon=False,
+            extrude_range_override=(y_s, y_e),
+        )
+        pts = getattr(res, 'te_balsa_pts', None)
+        holes = getattr(res, 'te_balsa_holes', None) or []
+        return pts, holes, res.c_m, y_s, y_e
 
     @staticmethod
     def get_jig_extrude_range(jy_local: float, thickness: float,
@@ -3160,7 +3299,9 @@ class RibGeneratorEngine:
         else:
             t = y_local / wing_span if wing_span > 0 else 0
         chord = max(chord_root * (1 - t) + chord_tip * t, 1.0)  # Prevent extremely small/zero chords
-        spar_pct = spar_pos_root * (1 - t) + spar_pos_tip * t
+        # Chord-weighted interpolation factor so LE, TE, and blended airfoil surfaces are strictly linear in 3D
+        w_foil = (t * chord_tip) / chord
+        spar_pct = spar_pos_root * (1 - w_foil) + spar_pos_tip * w_foil
         base_aoa = float(p.get('base_aoa', 0.0) or 0.0)
         washout_root = float(p.get('washout_root', 0.0) or 0.0)
         washout_tip = float(p.get('washout_tip', 0.0) or 0.0)
@@ -3189,6 +3330,132 @@ class RibGeneratorEngine:
                 x_dia = p['xbrace_dia']
 
         return chord, spar_pct, local_aoa, t, xb_t_list, x_dia
+
+    def compute_xbrace_wire_intersections_at_y(self, p: Dict[str, Any], y_check: float) -> List[Tuple[float, float]]:
+        """3D Xブレースワイヤー実軌道（export_3d.py と完全一致）と Y=y_check 平面の交点 (dx, dz) を返す。"""
+        eff_xb_zones = self.get_effective_xb_zones(p)
+        if not eff_xb_zones:
+            return []
+        r_conn = float(p.get('rear_spar_dia', 0.0) or 0.0) / 2.0
+        wire_radius = float(p.get('xbrace_wire_dia', 2.0) or 2.0) / 2.0
+        eff_conns = self.get_effective_connectors(p)
+
+        is_center = p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
+        wing_span = float(p.get('wing_span', 0.0) or 0.0)
+        half_span = (wing_span / 2.0 if wing_span > 0 else 1.0) if is_center else (wing_span if wing_span > 0 else 1.0)
+        base_aoa = float(p.get('base_aoa', 0.0) or 0.0)
+        s_th = math.radians(-base_aoa)
+        cs_s, sn_s = math.cos(s_th), math.sin(s_th)
+
+        rdx_r = p.get('rear_spar_dx_root'); rdx_r = p.get('rear_spar_dx') if rdx_r is None else rdx_r
+        rdx_t = p.get('rear_spar_dx_tip');  rdx_t = p.get('rear_spar_dx') if rdx_t is None else rdx_t
+        rdy_r = p.get('rear_spar_dy_root'); rdy_r = p.get('rear_spar_dy') if rdy_r is None else rdy_r
+        rdy_t = p.get('rear_spar_dy_tip');  rdy_t = p.get('rear_spar_dy') if rdy_t is None else rdy_t
+        if None in (rdx_r, rdx_t, rdy_r, rdy_t):
+            return []
+        rdx_r, rdx_t, rdy_r, rdy_t = float(rdx_r), float(rdx_t), float(rdy_r), float(rdy_t)
+
+        def rear_pt_at(yv):
+            t = min(max(abs(yv) / half_span, 0.0), 1.0) if is_center else (yv / half_span)
+            dx = rdx_r * (1.0 - t) + rdx_t * t
+            dy = rdy_r * (1.0 - t) + rdy_t * t
+            return np.array([dx * cs_s - dy * sn_s, float(yv), dx * sn_s + dy * cs_s], dtype=float)
+
+        def find_nearest_conn(y_target):
+            best = None
+            best_d = 3.0 * r_conn + wire_radius + 5.0
+            for cy, ctype, is_neg in eff_conns:
+                d = abs(float(cy) - float(y_target))
+                if d <= best_d:
+                    best_d = d
+                    best = (float(cy), str(ctype), bool(is_neg))
+            return best
+
+        def closest_on_main(dh_val, dv_val, tx, tz):
+            a_m = max(dh_val / 2.0 + wire_radius, 1e-6)
+            b_m = max(dv_val / 2.0 + wire_radius, 1e-6)
+            if abs(a_m - b_m) < 1e-9:
+                dm = math.hypot(tx, tz)
+                return (a_m * tx / dm, a_m * tz / dm) if dm > 1e-9 else (a_m, 0.0)
+            th = math.atan2(tz / b_m, tx / a_m)
+            for _ in range(16):
+                st, ct_v = math.sin(th), math.cos(th)
+                g = (b_m * b_m - a_m * a_m) * st * ct_v + a_m * tx * st - b_m * tz * ct_v
+                gp = (b_m * b_m - a_m * a_m) * (ct_v * ct_v - st * st) + a_m * tx * ct_v + b_m * tz * st
+                if abs(gp) < 1e-12:
+                    break
+                step = max(-0.5, min(0.5, g / gp))
+                th -= step
+                if abs(step) < 1e-12:
+                    break
+            return a_m * math.cos(th), b_m * math.sin(th)
+
+        hits = []
+        for y_s, y_e, offset in eff_xb_zones:
+            y_m_s = y_s - offset
+            y_m_e = y_e + offset
+            # Quick spanwise reject
+            in1 = (y_m_s <= y_check <= y_e) or (y_e <= y_check <= y_m_s)
+            in2 = (y_m_e <= y_check <= y_s) or (y_s <= y_check <= y_m_e)
+            if not (in1 or in2):
+                continue
+
+            p_rear_s = rear_pt_at(y_s)
+            p_rear_e = rear_pt_at(y_e)
+            rear_attach = []
+            for y_end, p_r_end in ((y_s, p_rear_s), (y_e, p_rear_e)):
+                nearest = find_nearest_conn(y_end)
+                if nearest is not None:
+                    cy, ctype, is_neg_side = nearest
+                    p_rc = rear_pt_at(cy)
+                    x_wrap = float(p_rc[0]) - r_conn - wire_radius * 2.5
+                    if ctype.startswith("V"):
+                        s_lower = ctype.lower()
+                        inner_up = not ("root-down" in s_lower or "in-down" in s_lower or "out-up" in s_lower)
+                        y_in = (cy + r_conn) if is_neg_side else (cy - r_conn)
+                        y_out = (cy - r_conn) if is_neg_side else (cy + r_conn)
+                        y_up = y_in if inner_up else y_out
+                        y_dn = y_out if inner_up else y_in
+                        _, dv_up = self.get_main_spar_dia_at_y(p, y_up)
+                        _, dv_dn = self.get_main_spar_dia_at_y(p, y_dn)
+                        p_r_up = rear_pt_at(y_up)
+                        p_r_dn = rear_pt_at(y_dn)
+                        t_u = (x_wrap - float(p_r_up[0])) / (-float(p_r_up[0])) if abs(float(p_r_up[0])) > 1e-6 else 0.0
+                        t_d = (x_wrap - float(p_r_dn[0])) / (-float(p_r_dn[0])) if abs(float(p_r_dn[0])) > 1e-6 else 0.0
+                        z_u = float(p_r_up[2]) + t_u * ((dv_up / 2.0 - r_conn) - float(p_r_up[2]))
+                        z_d = float(p_r_dn[2]) + t_d * ((-dv_dn / 2.0 + r_conn) - float(p_r_dn[2]))
+                        rear_attach.append(np.array([x_wrap, float(p_r_end[1]), max(z_u, z_d) + r_conn + wire_radius], dtype=float))
+                    else:
+                        _, dv_c = self.get_main_spar_dia_at_y(p, cy)
+                        p_end_dn = np.array([0.0, cy, -dv_c / 2.0 + r_conn], dtype=float)
+                        vp = p_rc - p_end_dn
+                        vl = float(np.linalg.norm(vp))
+                        up = vp / vl if vl > 1e-6 else np.array([1.0, 0.0, 0.0])
+                        cw = p_rc - up * (r_conn + wire_radius * 2.5)
+                        rear_attach.append(np.array([cw[0], float(p_r_end[1]), cw[2] + r_conn + wire_radius], dtype=float))
+                else:
+                    ve = p_r_end - np.array([0.0, p_r_end[1], 0.0])
+                    vl = float(np.linalg.norm(ve))
+                    ue = ve / vl if vl > 1e-6 else np.array([1.0, 0.0, 0.0])
+                    cw = p_r_end - ue * (r_conn + wire_radius * 2.5)
+                    rear_attach.append(np.array([cw[0], float(p_r_end[1]), cw[2] + r_conn + wire_radius], dtype=float))
+
+            p_c1, p_c2 = rear_attach[1], rear_attach[0]
+            if in1:
+                dh_s, dv_s = self.get_main_spar_dia_at_y(p, y_m_s)
+                mx1, mz1 = closest_on_main(dh_s, dv_s, float(p_c1[0]), float(p_c1[2]))
+                p_m1 = np.array([mx1, y_m_s, mz1], dtype=float)
+                t1 = (y_check - y_m_s) / (p_c1[1] - y_m_s) if abs(p_c1[1] - y_m_s) > 1e-6 else 0.5
+                wp = p_m1 + t1 * (p_c1 - p_m1)
+                hits.append((float(wp[0]), float(wp[2])))
+            if in2:
+                dh_e, dv_e = self.get_main_spar_dia_at_y(p, y_m_e)
+                mx2, mz2 = closest_on_main(dh_e, dv_e, float(p_c2[0]), float(p_c2[2]))
+                p_m2 = np.array([mx2, y_m_e, mz2], dtype=float)
+                t2 = (y_check - y_m_e) / (p_c2[1] - y_m_e) if abs(p_c2[1] - y_m_e) > 1e-6 else 0.5
+                wp = p_m2 + t2 * (p_c2 - p_m2)
+                hits.append((float(wp[0]), float(wp[2])))
+        return hits
 
     def generate_rib_at_y(self, p: Dict[str, Any], y_local: float, rib_index: int, thickness: float, is_carbon: bool = False, te_cut_override: float = None, extrude_range_override: Optional[Tuple[float, float]] = None) -> Tuple[Any, ...]:
         is_center = p.get('wing_type') in ('Center', '中央', 'center', 'Center (中央)')
@@ -3441,8 +3708,10 @@ class RibGeneratorEngine:
             p_end = float(p.get('plank_end', 65.0))
             p_thick = float(p.get('plank_thick', 3.0))
 
+        chord_tip_val = float(p.get('chord_tip', chord) or chord)
+        airfoil_blend = (blend * chord_tip_val) / max(chord, 1.0)
         params_obj = RibParameters(
-            file1=p['file1'], file2=p['file2'], blend_ratio=blend, chord=chord, spar_pct=spar_pct, washout_deg=washout,
+            file1=p['file1'], file2=p['file2'], blend_ratio=airfoil_blend, chord=chord, spar_pct=spar_pct, washout_deg=washout,
             spar_hole_dia=dh_local, spar_hole_dv=dv_local, rear_dx=rear_dx, rear_dy=rear_dy, rear_dia=rear_dia,
             front_dx=front_dx, front_dy=front_dy, front_dia=p['front_spar_dia'],
             front2_dx=front2_dx, front2_dy=front2_dy, front2_dia=front2_dia_val,
@@ -3475,7 +3744,9 @@ class RibGeneratorEngine:
             cr_end=float(p.get('cr_end', 100.0) if p.get('cr_end') not in (None, '') else 100.0),
             bolt1_dx=b1[0], bolt1_dy=b1[1], bolt1_dia=b1[2],
             bolt2_dx=b2[0], bolt2_dy=b2[1], bolt2_dia=b2[2],
-            diag_params_list=diag_params, fast_mode=p.get('fast_mode', False),
+            diag_params_list=diag_params,
+            xb_rel_pts=self.compute_xbrace_wire_intersections_at_y(p, y_global_mid) if xb_t_list else None,
+            fast_mode=p.get('fast_mode', False),
             tabs_active=p.get('tabs_active', True),
             truss_tab_width=float(p.get('truss_tab_width', '4.0')),
             le_interp_active=p.get('le_interp_active', False),
@@ -3495,13 +3766,44 @@ class RibGeneratorEngine:
         )
         
         res = self.generate_single_rib(params_obj)
+        # エンドリブのカーボンリブ (RootSide / TipSide) は、積層時にズレが生じないよう
+        # コア材（スタイロ）リブのトラス穴位置 (c_m 基準) と完全一致させる
+        if is_carbon and not getattr(params_obj, 'fast_mode', False):
+            try:
+                core_thick = self.get_rib_thickness_at_index(p, rib_index, total_ribs, y_local)
+                core_res = self.generate_rib_at_y(p, y_local, rib_index, core_thick, is_carbon=False)
+                if len(res.c_m) >= 2 and len(core_res.c_m) >= 2:
+                    d_cm = np.array(res.c_m, dtype=float) - np.array(core_res.c_m, dtype=float)
+                    safe_inner = None
+                    if SHAPELY_AVAILABLE and res.final_rib_mod is not None and len(res.final_rib_mod) >= 3:
+                        safe_inner = Polygon(res.final_rib_mod).buffer(-1.0).buffer(0)
+                    synced_holes = []
+                    for h in (core_res.final_truss_holes or []):
+                        h_arr = np.asarray(h, dtype=float)
+                        if len(h_arr) < 3:
+                            continue
+                        sh = h_arr + d_cm
+                        if safe_inner is not None and not safe_inner.is_empty:
+                            hp = Polygon(sh).buffer(0)
+                            if not safe_inner.contains(hp):
+                                cl = hp.intersection(safe_inner).buffer(0)
+                                if getattr(cl, 'geom_type', '') == 'MultiPolygon':
+                                    cl = max(cl.geoms, key=lambda a: a.area)
+                                if getattr(cl, 'geom_type', '') == 'Polygon' and cl.area > 5.0:
+                                    synced_holes.append(np.array(cl.exterior.coords))
+                                continue
+                        synced_holes.append(sh)
+                    synced_tabs = [(float(tb[0] + d_cm[0]), float(tb[1] + d_cm[1])) for tb in (core_res.tab_centers or [])]
+                    res = res._replace(final_truss_holes=synced_holes, tab_centers=synced_tabs)
+            except Exception:
+                pass
         if stepped_act and plank_zones:
             sheet_warns = self.check_plank_zone_warnings(plank_zones)
             if sheet_warns:
                 res = res._replace(warnings_list=list(res.warnings_list) + sheet_warns)
         return res
 
-    def export_dxf(self, filepath, origin, rib_pts, c_m, d_m, c_f, d_f, c_r, d_r, truss_holes, xb_centers, d_xb, plank_poly, te_part, c_b1, d_b1, hole_b1, c_b2, d_b2, hole_b2, diag_poly_pts_list, te_cap_pts_list=None, rc_cap_pts_list=None, jig_pts=None, doc=None, msp=None, offset=(0,0), layer_flags=None, te_balsa_pts=None, te_balsa_holes=None, hole_m=None, spar_balsa_parts=None, c_f2=None, d_f2=-1.0, hole_r=None):
+    def export_dxf(self, filepath, origin, rib_pts, c_m, d_m, c_f, d_f, c_r, d_r, truss_holes, xb_centers, d_xb, plank_poly, te_part, c_b1, d_b1, hole_b1, c_b2, d_b2, hole_b2, diag_poly_pts_list, te_cap_pts_list=None, rc_cap_pts_list=None, jig_pts=None, doc=None, msp=None, offset=(0,0), layer_flags=None, te_balsa_pts=None, te_balsa_holes=None, hole_m=None, spar_balsa_parts=None, c_f2=None, d_f2=-1.0, hole_r=None, chord_line=None):
         if ezdxf is None: raise ImportError("ezdxf is required.")
         if layer_flags is None:
             layer_flags = {}
@@ -3523,6 +3825,7 @@ class RibGeneratorEngine:
             doc.layers.add(name='RIB_CAPS', color=5)
             doc.layers.add(name='TE_BALSA', color=3)
             doc.layers.add(name='SPAR_BALSA', color=3)
+            doc.layers.add(name='CHORD_LINE', color=8)
         except Exception:
             try:
                 doc.layers.new(name='RIB_OUTLINE', dxfattribs={'color': 7})
@@ -3535,6 +3838,7 @@ class RibGeneratorEngine:
                 doc.layers.new(name='RIB_CAPS', dxfattribs={'color': 5})
                 doc.layers.new(name='TE_BALSA', dxfattribs={'color': 3})
                 doc.layers.new(name='SPAR_BALSA', dxfattribs={'color': 3})
+                doc.layers.new(name='CHORD_LINE', dxfattribs={'color': 8})
             except Exception:
                 pass
 
@@ -3603,6 +3907,10 @@ class RibGeneratorEngine:
 
         if layer_flags.get('dxf_layer_jig_outline', True):
             if jig_pts is not None and len(jig_pts) > 0: msp.add_lwpolyline(shift_poly(jig_pts), close=True, dxfattribs={'layer': 'JIG_OUTLINE'})
+
+        if layer_flags.get('dxf_layer_chord_line', True):
+            if chord_line is not None and len(chord_line) >= 2:
+                msp.add_line(shift(chord_line[0]), shift(chord_line[1]), dxfattribs={'layer': 'CHORD_LINE'})
 
         if save_required:
             doc.saveas(filepath)
@@ -3739,23 +4047,6 @@ class RibGeneratorEngine:
         y_h1 = bp_y0 + hole_y1_rel
         y_h2 = bp_y0 + hole_y2_rel
 
-        # ベースプレート開始X (前桁基準 or 主桁基準 + コード方向オフセット)
-        chord_offset = _safe_f(p.get('jig_base_chord_offset'), 0.0)
-        if d_f > 0:
-            cf_offset = _safe_f(p.get('jig_base_cf_offset'), 108.10)
-            bp_x0 = c_f[0] - cf_offset + chord_offset
-        elif d_f2 > 0 and c_f2 is not None and c_f2[0] <= c_m[0]:
-            cf_offset = _safe_f(p.get('jig_base_cf_offset'), 108.10)
-            bp_x0 = c_f2[0] - cf_offset + chord_offset
-        else:
-            cm_offset = _safe_f(p.get('jig_base_cm_offset'), 408.10)
-            bp_x0 = c_m[0] - cm_offset + chord_offset
-        bp_x1 = bp_x0 + L_bp
-
-        # スロット中心 (ワールド座標)
-        s1_cx = bp_x0 + s1_center_rel
-        s2_cx = bp_x0 + s2_center_rel
-
         # ベースプレート標準穴グリッド (21組 = 42穴)
         if (
             abs(L_bp - 900.0) < 1.0
@@ -3772,6 +4063,16 @@ class RibGeneratorEngine:
                 if not (abs(cur_x - s1_center_rel) < slot_w / 2.0 + 15.0 or abs(cur_x - s2_center_rel) < slot_w / 2.0 + 15.0):
                     grid_rel.append(cur_x)
                 cur_x += hole_pitch_x
+
+        # ベースプレート開始X: 真ん中付近のベース固定穴(標準L=900mmではxr=440mm)の直上に主桁中心(c_m)を0としてオフセット
+        ref_hole_rel = min(grid_rel, key=lambda xr: abs(xr - L_bp * 0.5)) if grid_rel else (L_bp * 0.5)
+        chord_offset = _safe_f(p.get('jig_base_chord_offset'), 0.0)
+        bp_x0 = c_m[0] - ref_hole_rel + chord_offset
+        bp_x1 = bp_x0 + L_bp
+
+        # スロット中心 (ワールド座標)
+        s1_cx = bp_x0 + s1_center_rel
+        s2_cx = bp_x0 + s2_center_rel
 
         bp_holes = []
         for xr in grid_rel:
@@ -4628,7 +4929,9 @@ class RibGeneratorEngine:
                 return None
                 
             n_pts = 300
-            blended = self.resample_airfoil(pts1, n_pts) * (1.0 - t) + self.resample_airfoil(pts2, n_pts) * t
+            chord_tip_val = float(p.get('chord_tip', chord) or chord)
+            w_foil = (t * chord_tip_val) / max(chord, 1.0)
+            blended = self.resample_airfoil(pts1, n_pts) * (1.0 - w_foil) + self.resample_airfoil(pts2, n_pts) * w_foil
             scaled = blended * chord
             
             le_idx = np.argmin(scaled[:, 0])

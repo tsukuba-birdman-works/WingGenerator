@@ -943,6 +943,21 @@ class RibCAD3DWidget(QWidget):
         rh = max(64, int(round(h * scale)))
         eff_scale = rw / float(max(w, 1))
 
+        # Fast path: C++20 native Z-buffer rasterizer (libwinggen_core) if built
+        try:
+            from core.cpp_bridge import cpp_rasterize_3d
+            cpp_img = cpp_rasterize_3d(
+                cache['opaque'], cache['trans'],
+                rw, rh, eff_scale,
+                self.center, cam_u, cam_v, cam_w,
+                self.dist, self.pan_x, self.pan_y,
+                min_area=min_area,
+            )
+            if cpp_img is not None:
+                return cpp_img
+        except Exception:
+            pass
+
         img = np.zeros((rh * rw, 4), dtype=np.uint8)
         opaque_iz_u32 = np.zeros(rh * rw, dtype=np.uint32)
 
@@ -1020,10 +1035,22 @@ class RibCAD3DWidget(QWidget):
         #    操作中もワイヤーフレームへ落とさず、適応解像度 (約400px幅) でZバッファ付きソリッドを高速描画し、
         #    操作停止後 (120ms) に自動で 1.0x フル解像度へ切り替える
         if should_render_solid and w > 0 and h > 0:
+            use_cpp_r = False
+            try:
+                from core.cpp_bridge import is_cpp_rasterizer_available
+                use_cpp_r = is_cpp_rasterizer_available()
+            except Exception:
+                use_cpp_r = False
+
             if is_moving and total_faces_count > 3000:
-                target_w = 400.0 if total_faces_count > 12000 else 540.0
-                render_scale = min(0.65, max(0.32, target_w / float(max(w, 1))))
-                min_area = 0.45 if total_faces_count > 12000 else 0.15
+                if use_cpp_r:
+                    # C++20 ネイティブラスタライザ使用時はドラッグ中も高解像度を維持
+                    render_scale = 0.85 if total_faces_count > 200000 else 1.0
+                    min_area = 0.15 if total_faces_count > 200000 else 0.05
+                else:
+                    target_w = 400.0 if total_faces_count > 12000 else 540.0
+                    render_scale = min(0.65, max(0.32, target_w / float(max(w, 1))))
+                    min_area = 0.45 if total_faces_count > 12000 else 0.15
             else:
                 render_scale = 1.0
                 min_area = 0.025

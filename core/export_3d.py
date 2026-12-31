@@ -1,3 +1,4 @@
+import math
 import numpy as np
 
 class Wing3DBuilder:
@@ -215,17 +216,19 @@ class Wing3DBuilder:
                     y_start_rc = y_start + thick/2.0 - self.p['rc2_width']/2.0
                     for pts in rc2_pts: scene_rib_data.append((y_start_rc, self.p['rc2_width'], self._to_rel(pts, c_m), [], 'Rib_Cap'))
 
-            # TE Balsa
+            # TE Balsa (RootSide / TipSide サンドイッチ2枚をそれぞれの実断面で別形状生成)
             if self.p.get('export_te_balsa', True) and self.p.get('te_balsa_act', False):
                 te_balsa_pts = getattr(res, 'te_balsa_pts', None)
                 if te_balsa_pts is not None and len(te_balsa_pts) > 0:
                     balsa_thick = float(self.p.get('te_balsa_thick', 1.0))
-                    rel_balsa = self._to_rel(te_balsa_pts, c_m)
-                    te_balsa_holes = getattr(res, 'te_balsa_holes', None) or []
-                    rel_balsa_holes = [self._to_rel(bh, c_m) for bh in te_balsa_holes if len(bh) >= 3]
-                    # Sandwich: 2 plates on both sides of the rib
-                    scene_rib_data.append((y_start - balsa_thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
-                    scene_rib_data.append((y_start + thick, balsa_thick, rel_balsa, rel_balsa_holes, 'TE_Balsa'))
+                    for side in ('rootside', 'tipside'):
+                        b_pts, b_holes, b_cm, b_ys, b_ye = self.engine.generate_te_balsa_side_at_y(
+                            self.p, y_local, i, side=side
+                        )
+                        if b_pts is not None and len(b_pts) >= 3:
+                            rel_b = self._to_rel(b_pts, b_cm)
+                            rel_bh = [self._to_rel(bh, b_cm) for bh in (b_holes or []) if len(bh) >= 3]
+                            scene_rib_data.append((b_ys, b_ye - b_ys, rel_b, rel_bh, 'TE_Balsa'))
 
             # Spar Hole Balsa (桁穴バルサ)
             if self.p.get('export_spar_balsa', True) and (self.p.get('main_spar_balsa_act', False) or self.p.get('rear_spar_balsa_act', False)):
@@ -345,6 +348,8 @@ class Wing3DBuilder:
             'CarbonRibs': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
             'CarbonRibs_Inner': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
             'CarbonRibs_Outer': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
+            'CarbonRibs_RootSide': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
+            'CarbonRibs_TipSide': get_mat_props('mat_carbon_ribs', [30,30,30,255]),
             'TE_Cap': get_mat_props('mat_te_caps', [30,30,30,255]),
             'Rib_Cap': get_mat_props('mat_rib_caps', [30,30,30,255]),
             'TE_Balsa': get_mat_props('mat_te_balsa', [205, 170, 125, 255]),
@@ -767,7 +772,13 @@ class Wing3DBuilder:
             hole_f2 = getattr(res, 'hole_f2', None)
             base_holes = [res[2], res[4], res[6], res[16], res[18]] + ([hole_f2] if hole_f2 is not None and len(hole_f2) > 0 else [])
             rel_holes = [self._to_rel(h, c_m) for h in base_holes + res[7] + res[8] + res[19] if len(h) > 0]
-            cr_mat_key = 'CarbonRibs_Inner' if pos == 'inner' else 'CarbonRibs_Outer'
+            pos_l = str(pos or 'rootside').lower()
+            if pos_l == 'rootside':
+                cr_mat_key = 'CarbonRibs_RootSide'
+            elif pos_l == 'tipside':
+                cr_mat_key = 'CarbonRibs_TipSide'
+            else:
+                cr_mat_key = 'CarbonRibs_Inner' if pos_l == 'inner' else 'CarbonRibs_Outer'
             scene_rib_data.append((y_3d, c_thick, rel_outline, rel_holes, cr_mat_key))
 
     def _get_rear_cutoff_segment(self, rear_spar_centers):
@@ -1000,76 +1011,136 @@ class Wing3DBuilder:
         def _find_nearest_conn(y_target):
             best = None
             best_d = 3.0 * r_conn + wire_radius + 5.0
-            for cy, ctype, _ in eff_conns:
+            for cy, ctype, is_neg in eff_conns:
                 d = abs(float(cy) - float(y_target))
                 if d <= best_d:
                     best_d = d
-                    best = (float(cy), str(ctype))
+                    best = (float(cy), str(ctype), bool(is_neg))
             return best
 
         for y_s, y_e, offset in eff_xb_zones:
             p_rear_s, p_rear_e = get_rear_pt(y_s), get_rear_pt(y_e)
             y_m_s, y_m_e = p_rear_s[1] - offset, p_rear_e[1] + offset
 
-            # 主桁巻き付けリング (楕円断面、局所主桁形状に合わせる)
+            # 主桁巻き付けリング (楕円トーラス、局所主桁形状に密着)
             for y_val in (y_m_s, y_m_e):
                 y_key = round(float(y_val), 3)
                 if y_key not in main_wraps:
                     dh, dv = self.engine.get_main_spar_dia_at_y(self.p, y_val)
-                    wrap_m = Wing3DExporter.generate_pipe_mesh(
-                        [[0.0, y_val - wire_radius, 0.0], [0.0, y_val + wire_radius, 0.0]],
-                        (dh / 2.0 + wire_radius * 2.0, dv / 2.0 + wire_radius * 2.0),
-                        (dh / 2.0, dv / 2.0),
-                    )
+                    a_w = dh / 2.0 + wire_radius
+                    b_w = dv / 2.0 + wire_radius
+                    n_loop = 48
+                    th = np.linspace(0.0, 2.0 * np.pi, n_loop, endpoint=False)
+                    loop_m = np.column_stack([a_w * np.cos(th), np.full(n_loop, float(y_val)), b_w * np.sin(th)])
+                    wrap_m = Wing3DExporter.generate_closed_torus_mesh(loop_m, wire_radius, sections=12)
                     if wrap_m:
                         meshes[f"XBraceWire_WrapM_{wire_idx}"] = wrap_m
                     main_wraps.add(y_key)
                     wire_idx += 1
 
-            # リアスパ側の巻き付けリング: リアスパではなくコネクタ付け根に巻き付ける
+            # リアスパ側の巻き付けリング: Vコネクタ/Yコネクタの実パイプ位置に正確に巻き付ける
             rear_attach_pts = []
             for y_end, p_r_end in ((y_s, p_rear_s), (y_e, p_rear_e)):
                 nearest = _find_nearest_conn(y_end)
                 if nearest is not None:
-                    cy, ctype = nearest
+                    cy, ctype, is_neg_side = nearest
                     p_rc = get_rear_pt(cy)
-                    vec_c = p_rc - np.array([0.0, cy, 0.0])
-                    u_c = vec_c / np.linalg.norm(vec_c) if np.linalg.norm(vec_c) > 0 else np.array([1.0, 0.0, 0.0])
-                    c_wrap = p_rc - u_c * (r_conn + wire_radius * 2.0)
                     c_key = round(cy, 3)
-                    if c_key not in conn_wraps:
-                        if ctype.startswith("V"):
-                            wrap_c = Wing3DExporter.generate_stadium_torus_mesh(c_wrap, u_c, r_conn, r_conn, wire_radius)
-                        else:
-                            path_c = [c_wrap - u_c * wire_radius, c_wrap + u_c * wire_radius]
-                            wrap_c = Wing3DExporter.generate_swept_mesh(path_c, r_conn + wire_radius)
-                        if wrap_c:
-                            meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
-                        conn_wraps.add(c_key)
-                        wire_idx += 1
-                    # ワイヤー接続点はコネクタ外側 (y_end) かつコネクタ巻き付けリング上面に合わせる
-                    rear_attach_pts.append(np.array([c_wrap[0], p_r_end[1], c_wrap[2] + r_conn + wire_radius], dtype=float))
+                    x_wrap = float(p_rc[0]) - r_conn - wire_radius * 2.5
+
+                    if ctype.startswith("V"):
+                        s_lower = ctype.lower()
+                        inner_goes_up = not ("root-down" in s_lower or "in-down" in s_lower or "out-up" in s_lower)
+                        y_in = (cy + r_conn) if is_neg_side else (cy - r_conn)
+                        y_out = (cy - r_conn) if is_neg_side else (cy + r_conn)
+                        y_up = y_in if inner_goes_up else y_out
+                        y_dn = y_out if inner_goes_up else y_in
+
+                        _, dv_up = self.engine.get_main_spar_dia_at_y(self.p, y_up)
+                        _, dv_dn = self.engine.get_main_spar_dia_at_y(self.p, y_dn)
+                        p_r_up = get_rear_pt(y_up)
+                        p_r_dn = get_rear_pt(y_dn)
+                        z_end_up = dv_up / 2.0 - r_conn
+                        z_end_dn = -dv_dn / 2.0 + r_conn
+
+                        t_up = (x_wrap - float(p_r_up[0])) / (0.0 - float(p_r_up[0])) if abs(float(p_r_up[0])) > 1e-6 else 0.0
+                        t_dn = (x_wrap - float(p_r_dn[0])) / (0.0 - float(p_r_dn[0])) if abs(float(p_r_dn[0])) > 1e-6 else 0.0
+                        z_up = float(p_r_up[2]) + t_up * (z_end_up - float(p_r_up[2]))
+                        z_dn = float(p_r_dn[2]) + t_dn * (z_end_dn - float(p_r_dn[2]))
+
+                        if c_key not in conn_wraps:
+                            wrap_c = Wing3DExporter.generate_two_circle_wrap_torus(
+                                x_wrap, (y_up, z_up), (y_dn, z_dn), r_conn + wire_radius, wire_radius
+                            )
+                            if wrap_c:
+                                meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
+                            conn_wraps.add(c_key)
+                            wire_idx += 1
+                        z_attach = max(z_up, z_dn) + r_conn + wire_radius
+                        rear_attach_pts.append(np.array([x_wrap, float(p_r_end[1]), z_attach], dtype=float))
+                    else:
+                        # Yコネクタ: リアスパ中心から主桁下面へ伸びる実パイプ軸に垂直なトーラスを配置
+                        _, dv_c = self.engine.get_main_spar_dia_at_y(self.p, cy)
+                        p_end_dn = np.array([0.0, cy, -dv_c / 2.0 + r_conn], dtype=float)
+                        vec_pipe = p_rc - p_end_dn
+                        n_len = float(np.linalg.norm(vec_pipe))
+                        u_pipe = vec_pipe / n_len if n_len > 1e-6 else np.array([1.0, 0.0, 0.0])
+                        c_wrap = p_rc - u_pipe * (r_conn + wire_radius * 2.5)
+                        if c_key not in conn_wraps:
+                            wrap_c = Wing3DExporter.generate_circle_torus_mesh(
+                                c_wrap, u_pipe, r_conn + wire_radius, wire_radius
+                            )
+                            if wrap_c:
+                                meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
+                            conn_wraps.add(c_key)
+                            wire_idx += 1
+                        rear_attach_pts.append(np.array([c_wrap[0], float(p_r_end[1]), c_wrap[2] + r_conn + wire_radius], dtype=float))
                 else:
                     vec_e = p_r_end - np.array([0.0, p_r_end[1], 0.0])
-                    u_e = vec_e / np.linalg.norm(vec_e) if np.linalg.norm(vec_e) > 0 else np.array([1.0, 0.0, 0.0])
-                    c_wrap = p_r_end - u_e * (r_conn + wire_radius * 2.0)
+                    n_len = float(np.linalg.norm(vec_e))
+                    u_e = vec_e / n_len if n_len > 1e-6 else np.array([1.0, 0.0, 0.0])
+                    c_wrap = p_r_end - u_e * (r_conn + wire_radius * 2.5)
                     c_key = round(float(p_r_end[1]), 3)
                     if c_key not in conn_wraps:
-                        path_c = [c_wrap - u_e * wire_radius, c_wrap + u_e * wire_radius]
-                        wrap_c = Wing3DExporter.generate_swept_mesh(path_c, r_conn + wire_radius)
+                        wrap_c = Wing3DExporter.generate_circle_torus_mesh(
+                            c_wrap, u_e, r_conn + wire_radius, wire_radius
+                        )
                         if wrap_c:
                             meshes[f"XBraceWire_WrapC_{wire_idx}"] = wrap_c
                         conn_wraps.add(c_key)
                         wire_idx += 1
-                    rear_attach_pts.append(np.array([c_wrap[0], p_r_end[1], c_wrap[2] + r_conn + wire_radius], dtype=float))
+                    rear_attach_pts.append(np.array([c_wrap[0], float(p_r_end[1]), c_wrap[2] + r_conn + wire_radius], dtype=float))
 
-            # コネクタ外側から主桁上面・コネクタ上面を通って対角線に張る X ブレースワイヤー
-            _, dv_s = self.engine.get_main_spar_dia_at_y(self.p, y_m_s)
-            _, dv_e = self.engine.get_main_spar_dia_at_y(self.p, y_m_e)
-            p_m1 = np.array([0.0, y_m_s, dv_s / 2.0 + wire_radius], dtype=float)
+            # 翼断面上でリアスパ上面から距離が最小となる主桁表面点へ対角線に張る X ブレースワイヤー
+            def _closest_on_main_spar(dh_val, dv_val, target_x, target_z):
+                a_m = max(dh_val / 2.0 + wire_radius, 1e-6)
+                b_m = max(dv_val / 2.0 + wire_radius, 1e-6)
+                if abs(a_m - b_m) < 1e-9:
+                    d_mr = math.hypot(target_x, target_z)
+                    if d_mr > 1e-9:
+                        return a_m * target_x / d_mr, a_m * target_z / d_mr
+                    return a_m, 0.0
+                th = math.atan2(target_z / b_m, target_x / a_m)
+                for _ in range(16):
+                    st, ct_v = math.sin(th), math.cos(th)
+                    g = (b_m * b_m - a_m * a_m) * st * ct_v + a_m * target_x * st - b_m * target_z * ct_v
+                    gp = (b_m * b_m - a_m * a_m) * (ct_v * ct_v - st * st) + a_m * target_x * ct_v + b_m * target_z * st
+                    if abs(gp) < 1e-12:
+                        break
+                    step = max(-0.5, min(0.5, g / gp))
+                    th -= step
+                    if abs(step) < 1e-12:
+                        break
+                return a_m * math.cos(th), b_m * math.sin(th)
+
+            dh_s, dv_s = self.engine.get_main_spar_dia_at_y(self.p, y_m_s)
+            dh_e, dv_e = self.engine.get_main_spar_dia_at_y(self.p, y_m_e)
             p_c1 = rear_attach_pts[1]
             p_c2 = rear_attach_pts[0]
-            p_m2 = np.array([0.0, y_m_e, dv_e / 2.0 + wire_radius], dtype=float)
+            mx1, mz1 = _closest_on_main_spar(dh_s, dv_s, float(p_c1[0]), float(p_c1[2]))
+            mx2, mz2 = _closest_on_main_spar(dh_e, dv_e, float(p_c2[0]), float(p_c2[2]))
+            p_m1 = np.array([mx1, y_m_s, mz1], dtype=float)
+            p_m2 = np.array([mx2, y_m_e, mz2], dtype=float)
 
             meshes[f"XBraceWire_{wire_idx}"] = Wing3DExporter.generate_swept_mesh([p_m1, p_c1], wire_radius); wire_idx += 1
             meshes[f"XBraceWire_{wire_idx}"] = Wing3DExporter.generate_swept_mesh([p_c2, p_m2], wire_radius); wire_idx += 1
@@ -1296,7 +1367,7 @@ class Wing3DExporter:
 
                     except Exception as e: last_err = str(e); print("Extrude Error:", e)
 
-                if mat_key in ['Ribs', 'CarbonRibs', 'CarbonRibs_Inner', 'CarbonRibs_Outer']:
+                if mat_key in ['Ribs', 'CarbonRibs', 'CarbonRibs_Inner', 'CarbonRibs_Outer', 'CarbonRibs_RootSide', 'CarbonRibs_TipSide']:
                     try:
                         from shapely.geometry import box
                         # カッターは後縁材のスロット加工用。穴（トラス穴・肉抜き穴）を含めると
@@ -1361,7 +1432,7 @@ class Wing3DExporter:
             scene_geoms['Ribs'] = ribs_mesh
 
         carbon_m_list = []
-        for cr_key in ('CarbonRibs', 'CarbonRibs_Inner', 'CarbonRibs_Outer'):
+        for cr_key in ('CarbonRibs', 'CarbonRibs_Inner', 'CarbonRibs_Outer', 'CarbonRibs_RootSide', 'CarbonRibs_TipSide'):
             cr_list = [m for m, k in meshes if k == cr_key]
             if cr_list:
                 carbon_m_list.extend(cr_list)
@@ -1391,7 +1462,7 @@ class Wing3DExporter:
             apply_color(sb_mesh, c)
             scene_geoms['Spar_Balsa'] = sb_mesh
 
-        cutter_pairs = [(m, k) for m, k in meshes if k in ['Ribs_Cutter', 'CarbonRibs_Cutter', 'CarbonRibs_Inner_Cutter', 'CarbonRibs_Outer_Cutter']]
+        cutter_pairs = [(m, k) for m, k in meshes if k in ['Ribs_Cutter', 'CarbonRibs_Cutter', 'CarbonRibs_Inner_Cutter', 'CarbonRibs_Outer_Cutter', 'CarbonRibs_RootSide_Cutter', 'CarbonRibs_TipSide_Cutter']]
         if not cutter_pairs:
             cutter_pairs = [(m, 'Ribs_Cutter') for m in ribs_m_list] + [(m, 'CarbonRibs_Cutter') for m in carbon_m_list]
         for name, m in other_meshes.items():
@@ -1658,6 +1729,124 @@ class Wing3DExporter:
             return None
 
     @staticmethod
+    def generate_closed_torus_mesh(loop_pts_3d, wire_radius, sections=12):
+        """閉じた3Dループに沿ってねじれのない水密なチューブ（トーラス）メッシュを生成する。"""
+        try:
+            import trimesh
+            pts = np.asarray(loop_pts_3d, dtype=float)
+            if len(pts) < 3 or wire_radius <= 1e-6:
+                return None
+            # 重複終点を除去
+            if np.linalg.norm(pts[0] - pts[-1]) < 1e-6:
+                pts = pts[:-1]
+            n = len(pts)
+            if n < 3:
+                return None
+
+            # ループ平面の代表法線（Newell 法）を使って安定したねじれのない基底を構築
+            normal = np.zeros(3, dtype=float)
+            for i in range(n):
+                p0 = pts[i]
+                p1 = pts[(i + 1) % n]
+                normal[0] += (p0[1] - p1[1]) * (p0[2] + p1[2])
+                normal[1] += (p0[2] - p1[2]) * (p0[0] + p1[0])
+                normal[2] += (p0[0] - p1[0]) * (p0[1] + p1[1])
+            n_norm = float(np.linalg.norm(normal))
+            if n_norm < 1e-9:
+                normal = np.array([1.0, 0.0, 0.0])
+            else:
+                normal /= n_norm
+
+            angles = np.linspace(0.0, 2.0 * np.pi, sections, endpoint=False)
+            cos_a = np.cos(angles)
+            sin_a = np.sin(angles)
+
+            verts = []
+            for i in range(n):
+                p_prev = pts[(i - 1) % n]
+                p_curr = pts[i]
+                p_next = pts[(i + 1) % n]
+                t1 = p_curr - p_prev
+                t2 = p_next - p_curr
+                l1 = float(np.linalg.norm(t1))
+                l2 = float(np.linalg.norm(t2))
+                tang = (t1 / l1 if l1 > 1e-9 else np.zeros(3)) + (t2 / l2 if l2 > 1e-9 else np.zeros(3))
+                tl = float(np.linalg.norm(tang))
+                if tl < 1e-9:
+                    tang = np.array([0.0, 1.0, 0.0])
+                else:
+                    tang /= tl
+                # 断面基底: binormal = normal, radial = normalize(cross(tang, normal))
+                rad = np.cross(tang, normal)
+                rl = float(np.linalg.norm(rad))
+                if rl < 1e-9:
+                    rad = np.array([0.0, 0.0, 1.0])
+                else:
+                    rad /= rl
+                bvec = np.cross(rad, tang)
+                bl = float(np.linalg.norm(bvec))
+                if bl > 1e-9:
+                    bvec /= bl
+                for j in range(sections):
+                    verts.append(p_curr + wire_radius * (cos_a[j] * rad + sin_a[j] * bvec))
+
+            faces = []
+            for i in range(n):
+                ni = (i + 1) % n
+                row0 = i * sections
+                row1 = ni * sections
+                for j in range(sections):
+                    nj = (j + 1) % sections
+                    faces.append([row0 + j, row1 + j, row1 + nj])
+                    faces.append([row0 + j, row1 + nj, row0 + nj])
+
+            mesh = trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=int))
+            mesh.fix_normals()
+            return mesh
+        except Exception as e:
+            print(f"Closed Torus Mesh Error: {e}")
+            return None
+
+    @staticmethod
+    def generate_circle_torus_mesh(center, normal_vec, r_major, wire_radius, n_loop=32, sections=12):
+        """法線 normal_vec に垂直な円形トーラスを生成する。"""
+        n_vec = np.asarray(normal_vec, dtype=float)
+        nl = float(np.linalg.norm(n_vec))
+        if nl < 1e-9:
+            n_vec = np.array([1.0, 0.0, 0.0])
+        else:
+            n_vec = n_vec / nl
+        ref = np.array([0.0, 0.0, 1.0]) if abs(float(np.dot(n_vec, [0.0, 0.0, 1.0]))) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u = np.cross(n_vec, ref)
+        u /= float(np.linalg.norm(u))
+        v = np.cross(n_vec, u)
+        th = np.linspace(0.0, 2.0 * np.pi, n_loop, endpoint=False)
+        c = np.asarray(center, dtype=float)
+        loop = np.array([c + r_major * (math.cos(a) * u + math.sin(a) * v) for a in th], dtype=float)
+        return Wing3DExporter.generate_closed_torus_mesh(loop, wire_radius, sections=sections)
+
+    @staticmethod
+    def generate_two_circle_wrap_torus(x_const, c1_yz, c2_yz, r_path, wire_radius, arc_pts=16, sections=12):
+        """平面 x=x_const 上の 2 つの等半径円 c1_yz, c2_yz を正確に包むカプセル（スタジアム）型トーラスを生成する。"""
+        y1, z1 = float(c1_yz[0]), float(c1_yz[1])
+        y2, z2 = float(c2_yz[0]), float(c2_yz[1])
+        dy, dz = y2 - y1, z2 - z1
+        dist = math.hypot(dy, dz)
+        if dist < 1e-6:
+            return Wing3DExporter.generate_circle_torus_mesh([x_const, y1, z1], [1.0, 0.0, 0.0], r_path, wire_radius)
+        base_ang = math.atan2(dz, dy)
+        pts = []
+        # c2 側の半円 (base_ang - pi/2 -> base_ang + pi/2)
+        for i in range(arc_pts + 1):
+            a = base_ang - 0.5 * math.pi + math.pi * i / arc_pts
+            pts.append([x_const, y2 + r_path * math.cos(a), z2 + r_path * math.sin(a)])
+        # c1 側の半円 (base_ang + pi/2 -> base_ang + 3*pi/2)
+        for i in range(arc_pts + 1):
+            a = base_ang + 0.5 * math.pi + math.pi * i / arc_pts
+            pts.append([x_const, y1 + r_path * math.cos(a), z1 + r_path * math.sin(a)])
+        return Wing3DExporter.generate_closed_torus_mesh(pts, wire_radius, sections=sections)
+
+    @staticmethod
     def generate_stadium_torus_mesh(center, normal_vec, offset_y, r_pipe, wire_radius, num_pts=16):
         """
         指定された方向(normal_vec)に法線を持つスタジアム型（または円形）のトーラスを生成する。
@@ -1886,6 +2075,19 @@ class Wing3DExporter:
                     m.faces = np.fliplr(m.faces)
             except:
                 pass
+
+        # Fast path: C++20 Manifold native backend (libwinggen_core) if built;
+        # falls through transparently to Blender subprocess when unavailable or non-manifold.
+        try:
+            from core.cpp_bridge import cpp_mesh_difference
+            cpp_res = cpp_mesh_difference(base_mesh, valid_subtract)
+            if cpp_res is not None and len(cpp_res.vertices) >= 4 and len(cpp_res.faces) >= 4:
+                base_vol = abs(float(getattr(base_mesh, 'volume', 0.0)))
+                res_vol = abs(float(getattr(cpp_res, 'volume', 0.0)))
+                if base_vol <= 1e-3 or res_vol >= base_vol * 0.01:
+                    return cpp_res
+        except Exception:
+            pass
 
         temp_dir = tempfile.gettempdir()
         base_path = os.path.join(temp_dir, f"base_{id(base_mesh)}.stl")

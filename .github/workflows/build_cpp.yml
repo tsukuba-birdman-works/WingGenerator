@@ -1,0 +1,205 @@
+name: Build & Release WingGenerator 2.0 (Linux & Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    paths:
+      - 'cpp/**'
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenGL, X11 & FreeType dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev libfreetype-dev
+
+      - name: Configure & Build (Release)
+        run: |
+          cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build cpp/build
+
+      - name: Run C++ Unit Tests
+        run: |
+          ./cpp/build/bin/test_boolean
+          ./cpp/build/bin/test_poly2d
+          ./cpp/build/bin/test_rib_engine
+          ./cpp/build/bin/test_param_store preset/27_1.json /tmp/rt.json
+          ./cpp/build/bin/test_cam_foam
+          ./cpp/build/bin/test_gcode_nester
+          ./cpp/build/bin/test_weight_fullwing
+          ./cpp/build/bin/test_aero_fea
+          ./cpp/build/bin/test_pipe_cutline
+
+      - name: Package Linux Release Archive
+        run: |
+          chmod +x cpp/package_linux.sh
+          ./cpp/package_linux.sh 2.0.0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WingGenerator-2.0.0-linux-x64
+          path: dist/WingGenerator-2.0.0-linux-x64.tar.gz
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (MSVC Release)
+        run: |
+          cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build cpp/build --config Release
+
+      - name: Run C++ Unit Tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\cpp\build\lib\Release;$env:PATH"
+          .\cpp\build\bin\Release\test_boolean.exe
+          .\cpp\build\bin\Release\test_poly2d.exe
+          .\cpp\build\bin\Release\test_rib_engine.exe
+          .\cpp\build\bin\Release\test_param_store.exe preset\27_1.json rt.json
+          .\cpp\build\bin\Release\test_cam_foam.exe
+          .\cpp\build\bin\Release\test_gcode_nester.exe
+          .\cpp\build\bin\Release\test_weight_fullwing.exe
+          .\cpp\build\bin\Release\test_aero_fea.exe
+          .\cpp\build\bin\Release\test_pipe_cutline.exe
+
+      - name: Package Windows Release Zip
+        shell: pwsh
+        run: |
+          $pkg = "dist\WingGenerator-2.0.0-win64"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item cpp\build\bin\Release\winggen_app.exe $pkg\
+          Copy-Item cpp\build\bin\Release\winggen_viewer.exe $pkg\
+          Copy-Item cpp\build\lib\Release\winggen_core.dll $pkg\
+          if (Test-Path preset) { Copy-Item -Recurse preset $pkg\ }
+          if (Test-Path airfoils) { Copy-Item -Recurse airfoils $pkg\ }
+          if (Test-Path default_params.json) { Copy-Item default_params.json $pkg\ }
+          if (Test-Path default_fea_params.json) { Copy-Item default_fea_params.json $pkg\ }
+          if (Test-Path RELEASE_NOTES.md) { Copy-Item RELEASE_NOTES.md $pkg\ }
+          Compress-Archive -Force -Path $pkg\* -DestinationPath dist\WingGenerator-2.0.0-win64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WingGenerator-2.0.0-win64
+          path: dist/WingGenerator-2.0.0-win64.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: |
+          brew install ninja
+
+      - name: Configure & Build (Release)
+        run: |
+          cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_DISABLE_FIND_PACKAGE_Freetype=ON
+          cmake --build cpp/build
+
+      - name: Run C++ Unit Tests
+        run: |
+          ./cpp/build/bin/test_boolean
+          ./cpp/build/bin/test_poly2d
+          ./cpp/build/bin/test_rib_engine
+          ./cpp/build/bin/test_param_store preset/27_1.json /tmp/rt.json
+          ./cpp/build/bin/test_cam_foam
+          ./cpp/build/bin/test_gcode_nester
+          ./cpp/build/bin/test_weight_fullwing
+          ./cpp/build/bin/test_aero_fea
+          ./cpp/build/bin/test_pipe_cutline
+
+      - name: Package macOS .app Bundle Archive
+        run: |
+          PKG="WingGenerator-2.0.0-macos-arm64"
+          APP="dist/${PKG}/WingGenerator.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources"
+          cp cpp/build/bin/winggen_app cpp/build/bin/winggen_viewer "${APP}/Contents/MacOS/"
+          cp cpp/build/lib/libwinggen_core.dylib "${APP}/Contents/Frameworks/"
+          [[ -d preset ]] && cp -r preset "${APP}/Contents/Resources/"
+          [[ -d airfoils ]] && cp -r airfoils "${APP}/Contents/Resources/"
+          [[ -f default_params.json ]] && cp default_params.json "${APP}/Contents/Resources/"
+          [[ -f default_fea_params.json ]] && cp default_fea_params.json "${APP}/Contents/Resources/"
+          [[ -f RELEASE_NOTES.md ]] && cp RELEASE_NOTES.md "${APP}/Contents/Resources/"
+
+          # Generate macOS .icns app icon from ui/icon.png
+          if [[ -f ui/icon.png ]]; then
+            ICONSET="/tmp/AppIcon.iconset"
+            mkdir -p "${ICONSET}"
+            sips -z 16 16     ui/icon.png --out "${ICONSET}/icon_16x16.png" >/dev/null
+            sips -z 32 32     ui/icon.png --out "${ICONSET}/icon_16x16@2x.png" >/dev/null
+            sips -z 32 32     ui/icon.png --out "${ICONSET}/icon_32x32.png" >/dev/null
+            sips -z 64 64     ui/icon.png --out "${ICONSET}/icon_32x32@2x.png" >/dev/null
+            sips -z 128 128   ui/icon.png --out "${ICONSET}/icon_128x128.png" >/dev/null
+            sips -z 256 256   ui/icon.png --out "${ICONSET}/icon_128x128@2x.png" >/dev/null
+            sips -z 256 256   ui/icon.png --out "${ICONSET}/icon_256x256.png" >/dev/null
+            sips -z 512 512   ui/icon.png --out "${ICONSET}/icon_256x256@2x.png" >/dev/null
+            sips -z 512 512   ui/icon.png --out "${ICONSET}/icon_512x512.png" >/dev/null
+            cp ui/icon.png "${ICONSET}/icon_512x512@2x.png"
+            iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/AppIcon.icns"
+          fi
+
+          cat > "${APP}/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>WingGenerator</string>
+            <key>CFBundleDisplayName</key>
+            <string>WingGenerator 2.0</string>
+            <key>CFBundleIdentifier</key>
+            <string>jp.tsukuba-birdman-works.winggenerator</string>
+            <key>CFBundleVersion</key>
+            <string>2.0.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>2.0.0</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>winggen_app</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign the bundle so macOS Apple Silicon launches cleanly
+          codesign --force --deep --sign - "${APP}" || true
+          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WingGenerator-2.0.0-macos-arm64
+          path: dist/WingGenerator-2.0.0-macos-arm64.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-linux, build-windows, build-macos ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/WingGenerator-2.0.0-linux-x64.tar.gz
+            artifacts/WingGenerator-2.0.0-win64.zip
+            artifacts/WingGenerator-2.0.0-macos-arm64.tar.gz
+          generate_release_notes: true

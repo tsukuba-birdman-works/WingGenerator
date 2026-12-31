@@ -26,7 +26,7 @@
   rulecolor=\color{gray!45}
 }
 
-\title{\textbf{WingGenerator ユーザーマニュアル (Ver.1.3.5)}\\ \large PySide6 CAD/CAM・全翼統合・重量積算・FEA構造解析 統合ガイド}
+\title{\textbf{WingGenerator ユーザーマニュアル (Ver.2.0.0)}\\ \large ネイティブ C++20 バイナリ版・PySide6版 翼設計 CAD/CAM・全翼統合・ネスティング・FEA 統合ガイド}
 \author{WingGenerator Project}
 \date{\today}
 
@@ -38,30 +38,41 @@
 % ============================================================
 \section{はじめに・システム概要}
 % ============================================================
-本ソフトウェア「WingGenerator」は、人力飛行機（TBW機等）や小型航空機・UAVの主翼二次構造を設計し、加工データ（DXF / 3軸CNC Gコード / 4軸熱線フォームGコード）、3Dモデル（GLB / OBJ / STL）、空力入力用ジオメトリ（flow5）、重量積算レポート、および有限要素法（FEA）によるリブ強度解析を一貫して行うPySide6デスクトップアプリケーションです。
+本ソフトウェア「WingGenerator」は、人力飛行機（TBW機等）や小型航空機・UAVの主翼二次構造を設計し、加工データ（DXF / 3軸CNC Gコード / 4軸熱線フォームGコード / パイプ展開図PDF・DXF / ネスティングGコード）、3Dモデル（GLB / OBJ / STL / STEP）、重量積算レポート、および有限要素法（FEA）によるリブ強度解析を一貫して行う統合 CAD/CAM デスクトップアプリケーションです。
+
+Ver.2.0.0 より、Python 環境不要で高速動作する \textbf{ネイティブ C++20 バイナリ版（Linux / Windows / macOS）} を標準エディションとしています（従来の Python / PySide6 版も併用可能）。
 
 \subsection{モジュール構成}
 \begin{table}[htbp]
   \centering
   \begin{tabular}{@{}p{40mm}p{74mm}p{42mm}@{}}
     \toprule
-    モジュール名 & 主な用途 & 単体ランチャー \\
+    モジュール名 & 主な用途 & 起動方法 \\
     \midrule
-    \textbf{Batch Wing Mode} & 主翼リブ・桁・各種補強・治具の設計、DXF/3D/CNC一括出力 & \texttt{run\_batch\_pyside.py} \\
-    \textbf{4-Axis Foam CAM} & プランク材・後縁材の4軸（および2軸簡略）熱線Gコード生成 & \texttt{run\_foam\_pyside.py} \\
-    \textbf{Wingtip Fin Gen} & 翼端フィン／ウイングレット設計、STL/OBJ/GLB・flow5出力 & \texttt{run\_fin\_pyside.py} \\
-    \textbf{Full Wing Assembly} & 中央翼〜第$N$翼の上反角連結、全翼2D/3D構築、全翼重量集計 & (統合ランチャーから起動) \\
-    \textbf{Weight Calculator} & 3D形状および3次元長に基づく単翼／全翼の部品別重量集計・CSV出力 & \texttt{run\_weight\_pyside.py} \\
-    \textbf{FEA Analysis} & CalculiXを用いたリブ単体の静的応力・座屈・接着反力解析 & (Batchプレビューから起動) \\
+    \textbf{Batch Wing Mode} & 主翼リブ・桁・各種補強・治具・パイプ展開図の設計、DXF/3D/CNC一括出力 & ランチャー / \texttt{./winggen} \\
+    \textbf{Full Wing Assembly} & 中央翼〜第$N$翼の上反角連結、接合ボルト検査、翼端フィン3D配置、全翼重量 & ランチャー \\
+    \textbf{4-Axis Foam CAM} & プランク材・後縁材の4軸（および2軸簡略）熱線Gコード生成 & ランチャー / Foamタブ \\
+    \textbf{G-code Nester} & フライス・フォーム用Gコードの材料範囲内配置・回転・干渉判定・結合 & ランチャー / CNC・Foam \\
+    \textbf{3D GLB Viewer} & 出力済み \texttt{.glb}/\texttt{.gltf} のスタンドアロン OpenGL 3.3 高速表示 & ランチャー / \texttt{winggen\_viewer} \\
+    \textbf{FEA / 空力解析} & CalculiX (\texttt{ccx})・XFOIL を用いたリブ応力・座屈・$C_p$/遷移点解析 & Batch 2D FEAタブ \\
     \bottomrule
   \end{tabular}
-  \caption{WingGenerator 構成モジュール一覧}
+  \caption{WingGenerator 2.0 構成モジュール一覧}
 \end{table}
 
 % ============================================================
 \section{動作環境とインストール}
 % ============================================================
-\subsection{必須パッケージおよび外部ツール}
+\subsection{バイナリ版（Ver.2.0.0 推奨）}
+GitHub Releases より OS 別の配布アーカイブを展開するだけで、Python 環境なしで即座に起動できます。
+\begin{itemize}
+  \item \textbf{Linux}: \texttt{WingGenerator-2.0.0-linux-x64.tar.gz} を展開し \texttt{./run.sh}（または \texttt{./winggen\_app}）を実行。
+  \item \textbf{Windows}: \texttt{WingGenerator-2.0.0-win64.zip} を展開し \texttt{winggen\_app.exe} を実行。
+  \item \textbf{macOS}: \texttt{WingGenerator-2.0.0-macos-arm64.tar.gz} を展開し \texttt{./winggen\_app} を実行。
+  \item \textbf{外部ソルバー（任意）}: \textbf{CalculiX (\texttt{ccx})}・\textbf{XFOIL (\texttt{xfoil})} は \texttt{tools/} またはシステム \texttt{PATH} から自動検出されます。未検出の場合は\textbf{起動画面下部の「外部ソルバー: パス手動設定」}から実行ファイルを直接指定・保存（\texttt{solver\_paths.json}）できます。
+\end{itemize}
+
+\subsection{Python (PySide6) 版の必須パッケージおよび外部ツール}
 \begin{itemize}
   \item \textbf{Python 3.10 以降} および GUI フレームワーク \texttt{PySide6}
   \item \textbf{数値計算・形状処理・I/O ライブラリ}:
@@ -275,6 +286,17 @@ x_c,p_upper,p_lower
   \item \textbf{Disp Scale / 座屈モード切替}: \texttt{Auto (15\%)}（視認用自動正規化）または \texttt{1x (True)} 〜 \texttt{50x} 固定倍率で剛性差を比較でき、座屈解析時はモード選択ドロップダウンで各固有モードを確認できます。
   \item \textbf{Fix Color to Allowable}: 有効にするとカラーバーの上限が許容応力値に固定され、安全率の比較が容易になります。
   \item \textbf{接着部・キャップ応力パネル}: 主桁・後桁固定境界の合計反力 [N] と平均接着せん断応力 [MPa]（チェックボックス \texttt{Show RF Arrows} でベクトル表示切替可）、および有効時の \texttt{Rib Cap Max Axial Stress} が表示されます。
+\end{itemize}
+
+\subsection{Ver.2.0.0 での主な拡張機能（Batch Mode / Full Wing / パイプ展開図 / Nester）}
+\begin{itemize}
+  \item \textbf{途中上反角機能 (\texttt{joint\_dihedral\_deg})}: 翼根（$Y=0$）に途中上反角を設定した際、主桁パイプは直線のまま維持し、ジョイントスリーブのみ根側桁軸へ傾斜配置します。主桁がスリーブ外径または根側桁内径からはみ出す場合は、レイアウト設定・接合部カード・2D平面図・3Dビューに赤色警告と必要外径を表示します。
+  \item \textbf{ジョイントスリーブ 3層構造}: \texttt{Foam+Cap} 形式では外皮クロス（厚み $t_2$）、クロス厚分外径を削った両端プレート（厚み $t_1$、外半径 $R_{\text{out}}-t_2$）、および桁とプレート間を充填する黄色ウレタンフォーム（\texttt{Urethane Foam (Yellow)}）を 3D モデル・2D平面図・重量計算すべてに反映します。
+  \item \textbf{エンドリブトラス位置拘束}: エンドリブのコア材（スタイロ）と RootSide / TipSide カーボンリブで、外形は各貼付断面で生成しつつ、トラス穴とタブ位置を主桁中心 $c_m$ 基準で完全一致（誤差 0.000 mm）するよう拘束します。
+  \item \textbf{パイプ展開図生成 (\texttt{Pipe Cutline} タブ)}: コネクタ・斜めコネクタ・リアスパ（途中打ち切り・主桁接続面含む）の片端／両端切削展開図を平面図・断面図ロケーター付きで生成し、用紙サイズ・余白・紙厚補正スケーリング倍率を指定した 1:1 マルチページ PDF および DXF で出力できます。
+  \item \textbf{3Dビュー部品表示 ON/OFF \& 2D平面図強化}: 3Dビュー右側にカテゴリ別表示切替パネル（リブ・主桁・プランク・ジョイントスリーブ・外皮フィルム等）と 3点スタジオ照明を搭載。2D平面図には自動スケールグリッド・目盛り・実厚みリブ・ジョイントスリーブを描画します。
+  \item \textbf{Full Wing Mode 翼端フィン 3D インポート \& 左右翼自動補正}: \texttt{.step}/\texttt{.stp}（NURBS 直接テッセレーション）、\texttt{.stl}、\texttt{.obj}、\texttt{.glb} の翼端フィンをスケール・回転・オフセット指定で翼端へ配置可能。左右翼が混在した JSON 構成も対称配置時に自動補正します。
+  \item \textbf{G-code Nester（フライス／フォーム両対応）}: 長方形・任意多角形（CAD風頂点指定）の材料範囲内に複数Gコードを配置し、実軌道＋エンドミル径＋マージンで干渉判定を行います。Blender風 \texttt{R} キー回転・反転・角度/グリッドスナップ・\texttt{Ctrl+Z}・最短空中移動順自動最適化・3Dシミュレーション・出力Gコードの再読込編集に対応します。
 \end{itemize}
 
 % ============================================================

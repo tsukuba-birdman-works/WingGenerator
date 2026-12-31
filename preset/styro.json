@@ -1,0 +1,9 @@
+{
+  "cam_tool_dia": "2.0",
+  "cam_mat_thick": "7",
+  "cam_safe_z": "5.0",
+  "cam_feed_rate": "2000",
+  "cam_spindle_speed": "10000",
+  "cam_extra_depth": "0.5",
+  "cam_milling_dir": "Climb (Outer CCW)"
+}

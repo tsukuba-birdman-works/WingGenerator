@@ -21,6 +21,11 @@ temp_foam_*.dxf
 # Local scratch / debug
 scratch/
 
+# C++ build artifacts & release packages
+cpp/build/
+dist/
+imgui.ini
+
 # External solvers in tools/ (ignore binaries, keep README)
 tools/*.exe
 tools/*.dll
