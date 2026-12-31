@@ -4,9 +4,6 @@ on:
   push:
     branches: [ main, master ]
     tags: [ 'v*' ]
-    paths:
-      - 'cpp/**'
-      - '.github/workflows/build_cpp.yml'
   pull_request:
     paths:
       - 'cpp/**'
@@ -99,13 +96,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Ninja & FreeType
+      - name: Install Ninja
         run: |
-          brew install ninja freetype
+          brew install ninja
 
       - name: Configure & Build (Release)
         run: |
-          cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_DISABLE_FIND_PACKAGE_Freetype=ON
           cmake --build cpp/build
 
       - name: Run C++ Unit Tests
@@ -120,17 +117,67 @@ jobs:
           ./cpp/build/bin/test_aero_fea
           ./cpp/build/bin/test_pipe_cutline
 
-      - name: Package macOS Release Archive
+      - name: Package macOS .app Bundle Archive
         run: |
           PKG="WingGenerator-2.0.0-macos-arm64"
-          mkdir -p "dist/${PKG}/lib"
-          cp cpp/build/bin/winggen_app cpp/build/bin/winggen_viewer "dist/${PKG}/"
-          cp cpp/build/lib/libwinggen_core.dylib "dist/${PKG}/lib/"
-          [[ -d preset ]] && cp -r preset "dist/${PKG}/"
-          [[ -d airfoils ]] && cp -r airfoils "dist/${PKG}/"
-          [[ -f default_params.json ]] && cp default_params.json "dist/${PKG}/"
-          [[ -f default_fea_params.json ]] && cp default_fea_params.json "dist/${PKG}/"
-          [[ -f RELEASE_NOTES.md ]] && cp RELEASE_NOTES.md "dist/${PKG}/"
+          APP="dist/${PKG}/WingGenerator.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources"
+          cp cpp/build/bin/winggen_app cpp/build/bin/winggen_viewer "${APP}/Contents/MacOS/"
+          cp cpp/build/lib/libwinggen_core.dylib "${APP}/Contents/Frameworks/"
+          [[ -d preset ]] && cp -r preset "${APP}/Contents/Resources/"
+          [[ -d airfoils ]] && cp -r airfoils "${APP}/Contents/Resources/"
+          [[ -f default_params.json ]] && cp default_params.json "${APP}/Contents/Resources/"
+          [[ -f default_fea_params.json ]] && cp default_fea_params.json "${APP}/Contents/Resources/"
+          [[ -f RELEASE_NOTES.md ]] && cp RELEASE_NOTES.md "${APP}/Contents/Resources/"
+
+          # Generate macOS .icns app icon from ui/icon.png
+          if [[ -f ui/icon.png ]]; then
+            ICONSET="/tmp/AppIcon.iconset"
+            mkdir -p "${ICONSET}"
+            sips -z 16 16     ui/icon.png --out "${ICONSET}/icon_16x16.png" >/dev/null
+            sips -z 32 32     ui/icon.png --out "${ICONSET}/icon_16x16@2x.png" >/dev/null
+            sips -z 32 32     ui/icon.png --out "${ICONSET}/icon_32x32.png" >/dev/null
+            sips -z 64 64     ui/icon.png --out "${ICONSET}/icon_32x32@2x.png" >/dev/null
+            sips -z 128 128   ui/icon.png --out "${ICONSET}/icon_128x128.png" >/dev/null
+            sips -z 256 256   ui/icon.png --out "${ICONSET}/icon_128x128@2x.png" >/dev/null
+            sips -z 256 256   ui/icon.png --out "${ICONSET}/icon_256x256.png" >/dev/null
+            sips -z 512 512   ui/icon.png --out "${ICONSET}/icon_256x256@2x.png" >/dev/null
+            sips -z 512 512   ui/icon.png --out "${ICONSET}/icon_512x512.png" >/dev/null
+            cp ui/icon.png "${ICONSET}/icon_512x512@2x.png"
+            iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/AppIcon.icns"
+          fi
+
+          cat > "${APP}/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>WingGenerator</string>
+            <key>CFBundleDisplayName</key>
+            <string>WingGenerator 2.0</string>
+            <key>CFBundleIdentifier</key>
+            <string>jp.tsukuba-birdman-works.winggenerator</string>
+            <key>CFBundleVersion</key>
+            <string>2.0.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>2.0.0</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>winggen_app</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign the bundle so macOS Apple Silicon launches cleanly
+          codesign --force --deep --sign - "${APP}" || true
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
 
       - uses: actions/upload-artifact@v4

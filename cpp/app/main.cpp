@@ -16,6 +16,18 @@
 #include "winggen/project.h"
 #include "winggen/rib_engine.h"
 
+#ifdef _WIN32
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+#elif defined(__APPLE__)
+  #include <mach-o/dyld.h>
+#endif
+
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -25,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -34,6 +47,68 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+const char* g_last_stage = "startup";
+
+#ifdef _WIN32
+LONG WINAPI winggen_unhandled_exception(EXCEPTION_POINTERS* ep) {
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    char msg[512];
+    std::snprintf(msg, sizeof(msg),
+                  "WingGenerator 2.0 encountered a fatal error.\n"
+                  "Stage: %s\nException Code: 0x%08lX",
+                  g_last_stage, static_cast<unsigned long>(code));
+    {
+        std::ofstream ofs("winggen_crash.log", std::ios::app);
+        if (ofs) ofs << msg << "\n";
+    }
+    MessageBoxA(nullptr, msg, "WingGenerator 2.0 Error", MB_OK | MB_ICONERROR);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
+fs::path resolve_executable_path(const char* argv0) {
+    std::error_code ec;
+#ifdef _WIN32
+    wchar_t wbuf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, wbuf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return fs::path(wbuf);
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            fs::path p(buf.c_str());
+            auto canon = fs::weakly_canonical(p, ec);
+            return ec ? p : canon;
+        }
+    }
+#endif
+    if (argv0 && argv0[0]) {
+        auto p = fs::weakly_canonical(fs::path(argv0), ec);
+        return ec ? fs::path(argv0) : p;
+    }
+    return {};
+}
+
+void setup_working_directory(const fs::path& exe_path) {
+    std::error_code ec;
+    if (fs::exists("preset", ec) && fs::is_directory("preset", ec)) return;
+    if (exe_path.empty()) return;
+    fs::path exe_dir = exe_path.parent_path();
+#ifdef __APPLE__
+    // Inside WingGenerator.app/Contents/MacOS/winggen_app -> switch to Contents/Resources
+    fs::path bundle_res = exe_dir.parent_path() / "Resources";
+    if (fs::exists(bundle_res / "preset", ec)) {
+        fs::current_path(bundle_res, ec);
+        return;
+    }
+#endif
+    if (fs::exists(exe_dir / "preset", ec)) {
+        fs::current_path(exe_dir, ec);
+    }
+}
 
 struct LayerVisibility {
     bool grid = true;
@@ -407,8 +482,15 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::string exe_dir = fs::path(argv[0]).parent_path().string();
+    fs::path exe_path = resolve_executable_path(argv[0]);
+    std::string exe_dir = exe_path.parent_path().string();
+    setup_working_directory(exe_path);
 
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(winggen_unhandled_exception);
+#endif
+
+    g_last_stage = "glfwInit";
     if (!glfwInit()) {
         std::cerr << "Failed to initialize GLFW\n";
         return 1;
@@ -421,14 +503,41 @@ int main(int argc, char** argv) {
 #endif
     glfwWindowHint(GLFW_SAMPLES, 4);
 
+    g_last_stage = "load_solver_paths_json";
     winggen::load_solver_paths_json();
 
-    GLFWwindow* window = glfwCreateWindow(1440, 840, "WingGenerator 2.0", nullptr, nullptr);
+    // Fit initial window cleanly inside the primary monitor's usable workarea
+    // (critical on macOS 13"/14" Retina displays and compact laptop screens).
+    int init_w = 1440, init_h = 840;
+    int work_x = 0, work_y = 0, work_w = 0, work_h = 0;
+    bool has_workarea = false;
+    if (GLFWmonitor* mon = glfwGetPrimaryMonitor()) {
+        glfwGetMonitorWorkarea(mon, &work_x, &work_y, &work_w, &work_h);
+        if (work_w >= 800 && work_h >= 600) {
+            init_w = std::clamp(work_w - 40, 800, 1440);
+            init_h = std::clamp(work_h - 60, 600, 860);
+            has_workarea = true;
+        }
+    }
+
+    g_last_stage = "glfwCreateWindow";
+    GLFWwindow* window = glfwCreateWindow(init_w, init_h, "WingGenerator 2.0", nullptr, nullptr);
+    if (!window) {
+        // Fallback without 4x MSAA for older Windows/Intel GPU drivers
+        glfwWindowHint(GLFW_SAMPLES, 0);
+        window = glfwCreateWindow(init_w, init_h, "WingGenerator 2.0", nullptr, nullptr);
+    }
     if (!window) {
         std::cerr << "Failed to create GLFW window\n";
         glfwTerminate();
         return 1;
     }
+    if (has_workarea) {
+        int px = work_x + std::max(0, (work_w - init_w) / 2);
+        int py = work_y + std::max(0, (work_h - init_h) / 2);
+        glfwSetWindowPos(window, px, py);
+    }
+#ifndef __APPLE__
     {
         GLFWimage icon_img;
         icon_img.width = winggen::kAppIconWidth;
@@ -436,17 +545,21 @@ int main(int argc, char** argv) {
         icon_img.pixels = const_cast<unsigned char*>(winggen::kAppIconRGBA);
         glfwSetWindowIcon(window, 1, &icon_img);
     }
+#endif
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
 
+    g_last_stage = "imgui_init";
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImPlot::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    g_last_stage = "load_modern_fonts";
     winggen::load_modern_fonts(io);
     winggen::apply_ui_theme(init_theme);
 
+    g_last_stage = "imgui_gl3_init";
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
 
@@ -495,17 +608,26 @@ int main(int argc, char** argv) {
         }
     }
 
+    g_last_stage = "main_loop";
     int frame_count = 0;
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
         if (app.dirty) app.regenerate();
 
+        g_last_stage = "imgui_new_frame";
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
+        // Logical window size for ImGui layout (crucial for macOS Retina / HiDPI!)
+        // and physical framebuffer size for glViewport / screenshot capture.
         int win_w = 1440, win_h = 840;
-        glfwGetFramebufferSize(window, &win_w, &win_h);
+        glfwGetWindowSize(window, &win_w, &win_h);
+        if (win_w < 1) win_w = 1;
+        if (win_h < 1) win_h = 1;
+        int fb_w = win_w, fb_h = win_h;
+        glfwGetFramebufferSize(window, &fb_w, &fb_h);
+        g_last_stage = "draw_ui";
 
         // ============================================================
         // Top Main Menu Bar (モード / ファイル / 出力 / 表示)
@@ -1546,9 +1668,10 @@ int main(int argc, char** argv) {
         ImGui::End();
         }  // else (Batch mode)
 
+        g_last_stage = "imgui_render";
         ImGui::Render();
         const auto& pal = winggen::ui_palette();
-        glViewport(0, 0, win_w, win_h);
+        glViewport(0, 0, fb_w, fb_h);
         glClearColor(pal.bg.x, pal.bg.y, pal.bg.z, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -1556,9 +1679,9 @@ int main(int argc, char** argv) {
 
         ++frame_count;
         if (!screenshot_path.empty() && frame_count >= 3) {
-            if (save_framebuffer_ppm(screenshot_path, win_w, win_h)) {
+            if (save_framebuffer_ppm(screenshot_path, fb_w, fb_h)) {
                 std::cout << "APP_SCREENSHOT_SAVED: " << screenshot_path
-                          << " (" << win_w << "x" << win_h << ")\n";
+                          << " (" << fb_w << "x" << fb_h << ")\n";
             }
             break;
         }

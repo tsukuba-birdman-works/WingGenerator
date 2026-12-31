@@ -100,6 +100,8 @@ void load_modern_fonts(ImGuiIO& io) {
         "/Library/Fonts/Arial Unicode.ttf",
         "C:/Windows/Fonts/YuGothM.ttc",
         "C:/Windows/Fonts/meiryo.ttc",
+        "C:/Windows/Fonts/msgothic.ttc",
+        "C:/Windows/Fonts/BIZ-UDGothicR.ttc",
     });
     std::string bold_path = find_first_font({
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -109,6 +111,7 @@ void load_modern_fonts(ImGuiIO& io) {
         "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
         "C:/Windows/Fonts/YuGothB.ttc",
         "C:/Windows/Fonts/meiryob.ttc",
+        "C:/Windows/Fonts/BIZ-UDGothicB.ttc",
     });
     if (bold_path.empty()) bold_path = reg_path;
 
@@ -129,12 +132,17 @@ void load_modern_fonts(ImGuiIO& io) {
 
     auto make_cfg = []() {
         ImFontConfig cfg;
+#ifdef IMGUI_ENABLE_FREETYPE
         cfg.OversampleH = 2;
         cfg.OversampleV = 2;
-        cfg.PixelSnapH = true;
-#ifdef IMGUI_ENABLE_FREETYPE
         cfg.FontBuilderFlags = ImGuiFreeTypeBuilderFlags_LightHinting;
+#else
+        // Without FreeType (Windows/macOS stb_truetype), 1x1 oversampling keeps
+        // CJK Japanese font atlases well within 2048x2048 GPU texture limits.
+        cfg.OversampleH = 1;
+        cfg.OversampleV = 1;
 #endif
+        cfg.PixelSnapH = true;
         return cfg;
     };
 
@@ -143,15 +151,22 @@ void load_modern_fonts(ImGuiIO& io) {
         g_fonts.regular = io.Fonts->AddFontFromFileTTF(reg_path.c_str(), 15.5f, &c1, glyph_ranges.Data);
         if (g_fonts.regular) io.FontDefault = g_fonts.regular;
     }
-    if (!bold_path.empty()) {
+    if (!bold_path.empty() && bold_path != reg_path) {
         ImFontConfig c2 = make_cfg();
         g_fonts.bold = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), 15.5f, &c2, glyph_ranges.Data);
-
-        ImFontConfig c3 = make_cfg();
-        g_fonts.title = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), 26.0f, &c3, glyph_ranges.Data);
     }
+
+    // Build atlas now and verify; fall back cleanly to default ASCII font if any system font fails.
+    if (!io.Fonts->Build()) {
+        io.Fonts->Clear();
+        g_fonts.regular = io.Fonts->AddFontDefault();
+        g_fonts.bold = g_fonts.regular;
+        io.FontDefault = g_fonts.regular;
+        io.Fonts->Build();
+    }
+
     if (!g_fonts.bold) g_fonts.bold = g_fonts.regular;
-    if (!g_fonts.title) g_fonts.title = g_fonts.bold;
+    g_fonts.title = g_fonts.bold;
 }
 
 const UIFonts& get_ui_fonts() {

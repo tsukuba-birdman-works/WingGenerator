@@ -319,18 +319,18 @@ bool GLViewport3D::init() {
 
 void GLViewport3D::shutdown() {
     clear_scene();
-    if (depth_rbo_) { g_gl.DeleteRenderbuffers(1, &depth_rbo_); depth_rbo_ = 0; }
+    if (depth_rbo_ && g_gl.DeleteRenderbuffers) { g_gl.DeleteRenderbuffers(1, &depth_rbo_); depth_rbo_ = 0; }
     if (color_tex_) { glDeleteTextures(1, &color_tex_); color_tex_ = 0; }
-    if (fbo_)       { g_gl.DeleteFramebuffers(1, &fbo_); fbo_ = 0; }
-    if (program_)   { g_gl.DeleteProgram(program_); program_ = 0; }
+    if (fbo_ && g_gl.DeleteFramebuffers)        { g_gl.DeleteFramebuffers(1, &fbo_); fbo_ = 0; }
+    if (program_ && g_gl.DeleteProgram)         { g_gl.DeleteProgram(program_); program_ = 0; }
     fbo_w_ = fbo_h_ = 0;
     initialized_ = false;
 }
 
 void GLViewport3D::clear_scene() {
     for (auto& gp : gpu_parts_) {
-        if (gp.vbo) g_gl.DeleteBuffers(1, &gp.vbo);
-        if (gp.vao) g_gl.DeleteVertexArrays(1, &gp.vao);
+        if (gp.vbo && g_gl.DeleteBuffers) g_gl.DeleteBuffers(1, &gp.vbo);
+        if (gp.vao && g_gl.DeleteVertexArrays) g_gl.DeleteVertexArrays(1, &gp.vao);
     }
     gpu_parts_.clear();
     categories_.clear();
