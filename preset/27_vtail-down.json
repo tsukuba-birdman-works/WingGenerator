@@ -1,8 +1,8 @@
 {
     "Project Settings": {
         "Paths": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/tail_NACA0009.dat",
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/tail_NACA0009.dat",
+            "file1_path": "airfoils/tail_NACA0009.dat",
+            "file2_path": "airfoils/tail_NACA0009.dat",
             "export_dir": ""
         }
     },
@@ -18,13 +18,13 @@
             "airspeed": "7.7"
         },
         "翼根": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/tail_NACA0009.dat",
+            "file1_path": "airfoils/tail_NACA0009.dat",
             "chord_root": "790",
             "spar_pos_root": "35",
             "washout_root": "0.0"
         },
         "翼端": {
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/tail_NACA0009.dat",
+            "file2_path": "airfoils/tail_NACA0009.dat",
             "chord_tip": "540",
             "spar_pos_tip": "35",
             "washout_tip": "0"

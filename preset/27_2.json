@@ -1,8 +1,8 @@
 {
     "Project Settings": {
         "Paths": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/12_v1.dat",
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/23_v1.dat",
+            "file1_path": "airfoils/12_v1.dat",
+            "file2_path": "airfoils/23_v1.dat",
             "export_dir": ""
         }
     },
@@ -18,13 +18,13 @@
             "airspeed": "7.7"
         },
         "翼根": {
-            "file1_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/12_v1.dat",
+            "file1_path": "airfoils/12_v1.dat",
             "chord_root": "1030",
             "spar_pos_root": "40.39",
             "washout_root": "0.0"
         },
         "翼端": {
-            "file2_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/23_v1.dat",
+            "file2_path": "airfoils/23_v1.dat",
             "chord_tip": "930",
             "spar_pos_tip": "40.39",
             "washout_tip": "0.0"
