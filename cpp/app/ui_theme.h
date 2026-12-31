@@ -40,8 +40,8 @@ struct UIFonts {
     ImFont* title = nullptr;
 };
 
-// Load proportional Noto Sans CJK JP (Regular/Bold/Title) with FreeType hinting & arrows/symbols.
-void load_modern_fonts(ImGuiIO& io);
+// Load proportional Noto Sans CJK JP (Regular/Bold) with HiDPI scaling & arrows/symbols.
+void load_modern_fonts(ImGuiIO& io, float dpi_scale = 1.0f);
 const UIFonts& get_ui_fonts();
 
 // Apply PySide6-matched Tailwind Slate Dark or Light theme to both ImGui & ImPlot.

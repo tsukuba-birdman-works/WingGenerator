@@ -790,7 +790,10 @@ LauncherAction draw_full_wing_mode_v2(int win_w, int win_h, float menu_h,
             ImVec2 vp_sz = ImGui::GetContentRegionAvail();
             int rw = std::max(64, static_cast<int>(vp_sz.x));
             int rh = std::max(64, static_cast<int>(vp_sz.y));
-            vp3d.render(rw, rh);
+            ImGuiIO& io_fb = ImGui::GetIO();
+            int fbo_w = std::max(64, static_cast<int>(std::round(rw * io_fb.DisplayFramebufferScale.x)));
+            int fbo_h = std::max(64, static_cast<int>(std::round(rh * io_fb.DisplayFramebufferScale.y)));
+            vp3d.render(fbo_w, fbo_h);
             ImGui::Image(static_cast<ImTextureID>(static_cast<uintptr_t>(vp3d.color_texture_id())),
                          ImVec2(static_cast<float>(rw), static_cast<float>(rh)),
                          ImVec2(0, 1), ImVec2(1, 0));

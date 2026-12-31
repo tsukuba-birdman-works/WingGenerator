@@ -147,7 +147,7 @@ bool draw_kicad_tool_row(const char* id, LauncherIcon icon, const char* title,
     ImFont* f_bold = fonts.bold ? fonts.bold : ImGui::GetFont();
     ImU32 title_col = ImGui::ColorConvertFloat4ToU32(pal.text_strong);
     ImU32 desc_col  = ImGui::ColorConvertFloat4ToU32(is_light ? pal.muted : ImVec4(0.74f, 0.78f, 0.84f, 0.92f));
-    dl->AddText(f_bold, f_bold->FontSize * 1.12f, ImVec2(tx, p0.y + 11.0f), title_col, title);
+    dl->AddText(f_bold, ImGui::GetFontSize() * 1.12f, ImVec2(tx, p0.y + 11.0f), title_col, title);
     dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.94f, ImVec2(tx, p0.y + 34.0f), desc_col, desc);
 
     ImGui::PopID();
@@ -583,7 +583,10 @@ LauncherAction draw_full_wing_mode(int win_w, int win_h, float menu_h,
     int vw = std::max(64, static_cast<int>(avail.x));
     int vh = std::max(64, static_cast<int>(avail.y));
     if (state.built) {
-        vp3d.render(vw, vh);
+        ImGuiIO& io_fb = ImGui::GetIO();
+        int fbo_w = std::max(64, static_cast<int>(std::round(vw * io_fb.DisplayFramebufferScale.x)));
+        int fbo_h = std::max(64, static_cast<int>(std::round(vh * io_fb.DisplayFramebufferScale.y)));
+        vp3d.render(fbo_w, fbo_h);
         ImGui::Image(static_cast<ImTextureID>(vp3d.color_texture_id()),
                      ImVec2(static_cast<float>(vw), static_cast<float>(vh)),
                      ImVec2(0, 1), ImVec2(1, 0));

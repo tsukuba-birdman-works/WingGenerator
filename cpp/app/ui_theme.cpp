@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 
 namespace fs = std::filesystem;
@@ -82,37 +83,58 @@ UIThemePalette make_light_palette() {
 
 std::string find_first_font(const std::initializer_list<const char*>& candidates) {
     for (const char* path : candidates) {
-        if (fs::exists(path)) return path;
+        try {
+            std::error_code ec;
+            if (fs::exists(path, ec) && !ec) return path;
+        } catch (...) {
+        }
     }
     return {};
 }
 
 }  // namespace
 
-void load_modern_fonts(ImGuiIO& io) {
+void load_modern_fonts(ImGuiIO& io, float dpi_scale) {
+    dpi_scale = std::clamp(dpi_scale, 1.0f, 2.0f);
+    io.FontGlobalScale = 1.0f / dpi_scale;
+
+#ifdef _WIN32
+    // Windows: use ASCII-only paths (avoid UTF-8 Japanese literals in MSVC fs::path)
     std::string reg_path = find_first_font({
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
-        "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
-        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
-        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/Library/Fonts/Arial Unicode.ttf",
         "C:/Windows/Fonts/YuGothM.ttc",
         "C:/Windows/Fonts/meiryo.ttc",
         "C:/Windows/Fonts/msgothic.ttc",
         "C:/Windows/Fonts/BIZ-UDGothicR.ttc",
     });
     std::string bold_path = find_first_font({
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
-        "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
-        "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
-        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
         "C:/Windows/Fonts/YuGothB.ttc",
         "C:/Windows/Fonts/meiryob.ttc",
         "C:/Windows/Fonts/BIZ-UDGothicB.ttc",
     });
+#elif defined(__APPLE__)
+    std::string reg_path = find_first_font({
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+    });
+    std::string bold_path = find_first_font({
+        "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    });
+#else
+    std::string reg_path = find_first_font({
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+    });
+    std::string bold_path = find_first_font({
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
+    });
+#endif
     if (bold_path.empty()) bold_path = reg_path;
 
     static ImVector<ImWchar> glyph_ranges;
@@ -138,7 +160,7 @@ void load_modern_fonts(ImGuiIO& io) {
         cfg.FontBuilderFlags = ImGuiFreeTypeBuilderFlags_LightHinting;
 #else
         // Without FreeType (Windows/macOS stb_truetype), 1x1 oversampling keeps
-        // CJK Japanese font atlases well within 2048x2048 GPU texture limits.
+        // CJK Japanese font atlases compact even at 2x Retina raster size.
         cfg.OversampleH = 1;
         cfg.OversampleV = 1;
 #endif
@@ -146,19 +168,21 @@ void load_modern_fonts(ImGuiIO& io) {
         return cfg;
     };
 
+    const float px_size = std::round(15.5f * dpi_scale);
     if (!reg_path.empty()) {
         ImFontConfig c1 = make_cfg();
-        g_fonts.regular = io.Fonts->AddFontFromFileTTF(reg_path.c_str(), 15.5f, &c1, glyph_ranges.Data);
+        g_fonts.regular = io.Fonts->AddFontFromFileTTF(reg_path.c_str(), px_size, &c1, glyph_ranges.Data);
         if (g_fonts.regular) io.FontDefault = g_fonts.regular;
     }
     if (!bold_path.empty() && bold_path != reg_path) {
         ImFontConfig c2 = make_cfg();
-        g_fonts.bold = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), 15.5f, &c2, glyph_ranges.Data);
+        g_fonts.bold = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), px_size, &c2, glyph_ranges.Data);
     }
 
     // Build atlas now and verify; fall back cleanly to default ASCII font if any system font fails.
     if (!io.Fonts->Build()) {
         io.Fonts->Clear();
+        io.FontGlobalScale = 1.0f;
         g_fonts.regular = io.Fonts->AddFontDefault();
         g_fonts.bold = g_fonts.regular;
         io.FontDefault = g_fonts.regular;

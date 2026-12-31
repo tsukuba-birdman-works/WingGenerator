@@ -555,8 +555,17 @@ int main(int argc, char** argv) {
     ImPlot::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    float dpi_scale = 1.0f;
+    {
+        int ww = 1, wh = 1, fw = 1, fh = 1;
+        glfwGetWindowSize(window, &ww, &wh);
+        glfwGetFramebufferSize(window, &fw, &fh);
+        if (ww > 0 && fw > ww) {
+            dpi_scale = std::clamp(static_cast<float>(fw) / static_cast<float>(ww), 1.0f, 2.0f);
+        }
+    }
     g_last_stage = "load_modern_fonts";
-    winggen::load_modern_fonts(io);
+    winggen::load_modern_fonts(io, dpi_scale);
     winggen::apply_ui_theme(init_theme);
 
     g_last_stage = "imgui_gl3_init";
@@ -1556,7 +1565,9 @@ int main(int argc, char** argv) {
                 int rh = std::max(64, static_cast<int>(avail_3d.y));
 
                 ImVec2 vp_pos = ImGui::GetCursorScreenPos();
-                app.vp3d.render(rw, rh);
+                int fbo_w = std::max(64, static_cast<int>(std::round(rw * io.DisplayFramebufferScale.x)));
+                int fbo_h = std::max(64, static_cast<int>(std::round(rh * io.DisplayFramebufferScale.y)));
+                app.vp3d.render(fbo_w, fbo_h);
                 ImGui::Image(static_cast<ImTextureID>(static_cast<uintptr_t>(app.vp3d.color_texture_id())),
                              ImVec2(static_cast<float>(rw), static_cast<float>(rh)),
                              ImVec2(0, 1), ImVec2(1, 0));

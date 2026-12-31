@@ -104,11 +104,12 @@ else()
     target_compile_options(winggen_core PRIVATE -O3 -Wall -Wextra)
 endif()
 
-# Portable RPATH for Linux ($ORIGIN) and macOS (@loader_path + .app Frameworks)
+# Portable RPATH for Linux ($ORIGIN) and macOS (@executable_path/@loader_path + .app Frameworks)
+# Note: CMake RPATH lists MUST be semicolon-separated (not colon-separated!).
 if(APPLE)
-    set(WG_PORTABLE_RPATH "@loader_path/../Frameworks:@loader_path/../lib:@loader_path/lib:${CMAKE_BINARY_DIR}/lib")
+    set(WG_PORTABLE_RPATH "@executable_path/../Frameworks;@loader_path/../Frameworks;@loader_path/../lib;@loader_path/lib;${CMAKE_BINARY_DIR}/lib")
 else()
-    set(WG_PORTABLE_RPATH "\$ORIGIN/../lib:\$ORIGIN/lib:${CMAKE_BINARY_DIR}/lib")
+    set(WG_PORTABLE_RPATH "\$ORIGIN/../lib;\$ORIGIN/lib;${CMAKE_BINARY_DIR}/lib")
 endif()
 
 # C++ standalone unit tests
