@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -36,6 +37,10 @@ class AeroCpResult:
     warning: str
     elapsed_s: float
     airfoil_coords: np.ndarray
+    cdp: float = 0.0
+    xtr_top: Optional[float] = None
+    xtr_bot: Optional[float] = None
+    bl_data: Optional[Dict[str, np.ndarray]] = None
 
 
 def _cosine_x_grid(n_pts: int = 201) -> np.ndarray:
@@ -134,7 +139,9 @@ def build_blended_airfoil_coords(
             c_loc, _, w_loc, b_loc, _, _ = eng.get_local_params(p, y_local)
             chord_mm = c_loc if chord_mm is None else float(chord_mm)
             washout_deg = w_loc if washout_deg is None else float(washout_deg)
-            blend_ratio = b_loc if blend_ratio is None else float(blend_ratio)
+            c_tip_v = float(p.get("chord_tip", c_loc) or c_loc)
+            w_foil_loc = (b_loc * c_tip_v) / max(c_loc, 1.0)
+            blend_ratio = w_foil_loc if blend_ratio is None else float(blend_ratio)
 
     if chord_mm is None and rib_result is not None:
         ref = getattr(rib_result, "final_rib_orig", None)
@@ -246,6 +253,7 @@ def solve_xfoil_cp(
         foil_path = os.path.join(tmpdir, "foil.dat")
         cp_path = os.path.join(tmpdir, "cp.dat")
         polar_path = os.path.join(tmpdir, "polar.dat")
+        dump_path = os.path.join(tmpdir, "bl_dump.dat")
 
         with open(foil_path, "w", encoding="utf-8") as f:
             f.write("RIBGEN_AIRFOIL\n")
@@ -269,6 +277,7 @@ def solve_xfoil_cp(
         cmd_lines.extend([
             f"ALFA {aoa_val:.3f}",
             "CPWR cp.dat",
+            "DUMP bl_dump.dat",
             "PACC",
             "",
             "QUIT",
@@ -316,10 +325,13 @@ def solve_xfoil_cp(
             raise RuntimeError("XFOIL produced non-finite or diverging Cp values.")
         x_grid, cp_u, cp_l = _split_upper_lower_cp(cp_arr[:, 0], cp_arr[:, 1])
 
-        # Parse polar for aerodynamic coefficients
+        # Parse polar for aerodynamic coefficients + transition points (Top_Xtr, Bot_Xtr)
         cl_val = float(np.trapezoid(cp_l - cp_u, x_grid))
         cd_val = 0.0
+        cdp_val = 0.0
         cm_val = float(np.trapezoid((cp_u - cp_l) * (x_grid - 0.25), x_grid))
+        xtr_top: Optional[float] = None
+        xtr_bot: Optional[float] = None
         polar_hit = False
         if os.path.exists(polar_path):
             with open(polar_path, "r", encoding="utf-8", errors="ignore") as pf:
@@ -331,10 +343,48 @@ def solve_xfoil_cp(
                             if abs(a_p - aoa_val) <= 0.05:
                                 cl_val = float(parts[1])
                                 cd_val = float(parts[2])
+                                cdp_val = float(parts[3])
                                 cm_val = float(parts[4])
+                                if len(parts) >= 7:
+                                    xtr_top = float(parts[5])
+                                    xtr_bot = float(parts[6])
                                 polar_hit = True
                         except ValueError:
                             continue
+
+        # Parse XFOIL boundary-layer DUMP (s, x, y, Ue/Vinf, Dstar, Theta, Cf, H)
+        bl_data: Optional[Dict[str, np.ndarray]] = None
+        if os.path.exists(dump_path):
+            rows = []
+            with open(dump_path, "r", encoding="utf-8", errors="ignore") as df:
+                for ln in df:
+                    s_ln = ln.strip()
+                    if not s_ln or s_ln.startswith("#"):
+                        continue
+                    parts = s_ln.split()
+                    if len(parts) >= 8:
+                        try:
+                            rows.append([float(parts[k]) for k in range(8)])
+                        except ValueError:
+                            continue
+            if len(rows) >= 10:
+                arr = np.asarray(rows, dtype=float)
+                wake_start = len(arr)
+                for idx_r in range(len(arr) // 2, len(arr)):
+                    if arr[idx_r, 1] > 1.0005:
+                        wake_start = idx_r
+                        break
+                foil_bl = arr[:wake_start]
+                if len(foil_bl) >= 10:
+                    i_le = int(np.argmin(foil_bl[:, 1]))
+                    up_bl = foil_bl[:i_le + 1][::-1]   # LE -> TE
+                    lo_bl = foil_bl[i_le:]             # LE -> TE
+                    bl_data = {
+                        "x_u": up_bl[:, 1], "y_u": up_bl[:, 2], "ue_u": up_bl[:, 3],
+                        "dstar_u": up_bl[:, 4], "theta_u": up_bl[:, 5], "cf_u": up_bl[:, 6], "h_u": up_bl[:, 7],
+                        "x_l": lo_bl[:, 1], "y_l": lo_bl[:, 2], "ue_l": lo_bl[:, 3],
+                        "dstar_l": lo_bl[:, 4], "theta_l": lo_bl[:, 5], "cf_l": lo_bl[:, 6], "h_l": lo_bl[:, 7],
+                    }
 
         # Check convergence only on the final ALFA solve block
         last_block = proc.stdout.split("Side")[-1] if "Side" in proc.stdout else proc.stdout[-400:]
@@ -354,6 +404,10 @@ def solve_xfoil_cp(
             warning=warn,
             elapsed_s=elapsed,
             airfoil_coords=coords,
+            cdp=cdp_val,
+            xtr_top=xtr_top,
+            xtr_bot=xtr_bot,
+            bl_data=bl_data,
         )
 
 
@@ -616,7 +670,11 @@ def generate_aero_pressure_distribution(
         "scale_to_rib_spacing": bool(scale_to_rib_spacing),
         "cl": cp_res.cl,
         "cd": cp_res.cd,
+        "cdp": cp_res.cdp,
         "cm": cp_res.cm,
+        "xtr_top": cp_res.xtr_top,
+        "xtr_bot": cp_res.xtr_bot,
+        "l_over_d": (cp_res.cl / cp_res.cd) if cp_res.cd > 1e-6 else None,
         "solver": cp_res.solver,
         "converged": cp_res.converged,
         "warning": cp_res.warning,
@@ -625,6 +683,7 @@ def generate_aero_pressure_distribution(
     return {
         "lift_dist": lift_dist,
         "cp_result": cp_res,
+        "bl_data": cp_res.bl_data,
         "meta": meta,
     }
 

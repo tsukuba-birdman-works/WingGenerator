@@ -99,7 +99,7 @@
             "plank_end": "65",
             "plank_thick": "3.0",
             "jig_cam_stepdown": "2.0",
-            "jig_cam_marking_act": true,
+            "jig_cam_marking_act": false,
             "jig_cam_marking_depth": "0.5",
             "jig_cam_marking_feed": "1500.0"
         }
@@ -141,12 +141,12 @@
             "truss_rear_n": "3",
             "truss_scale_front": "0.9",
             "truss_scale_rear": "",
-            "truss_fillet": "5",
+            "truss_fillet": "6",
             "safe_margin_var": true
         },
         "翼根カーボンリブ": {
-            "cr_root_in_act": false,
             "cr_root_out_act": false,
+            "cr_root_in_act": false,
             "cr_root_out_te": false
         },
         "翼端カーボンリブ": {
@@ -235,17 +235,17 @@
     },
     "Foam": {
         "フォームカッター": {
-            "foam_cut_kerf": "1.5",
-            "foam_wire_dist": "1000.0",
+            "foam_cut_kerf": "0.8",
+            "foam_wire_dist": "1400",
             "foam_offset_x": "0.0",
             "foam_offset_y": "0.0",
             "foam_entry_x": "0.0",
             "foam_entry_y": "0.0",
-            "foam_feedrate": "100.0",
-            "foam_start_move_cmd": "G0",
-            "foam_start_feedrate": "100.0",
-            "foam_s_val": "1000.0",
-            "foam_target": "Plank",
+            "foam_feedrate": "150",
+            "foam_start_move_cmd": "G1",
+            "foam_start_feedrate": "150",
+            "foam_s_val": "3000",
+            "foam_target": "TE Part",
             "foam_custom_plank_path": true,
             "plank_part_end": "65",
             "plank_part_start": "-10",
@@ -304,7 +304,7 @@
             "jig_extrude_align": "中心に合わせる",
             "jig_base_height": "130.0",
             "jig_base_thickness": "25.0",
-            "jig_base_chord_offset": "-120",
+            "jig_base_chord_offset": "-36.770",
             "jig_wall_thickness": "10.0",
             "jig_pillar_angle": "75",
             "jig_main_spar_depth_pct": "60.0",
@@ -325,17 +325,18 @@
             "dxf_layer_te_part": true,
             "dxf_layer_te_balsa": true,
             "dxf_layer_spar_balsa": true,
-            "dxf_layer_jig_outline": true
+            "dxf_layer_jig_outline": true,
+            "dxf_layer_chord_line": true
         },
         "Options": {
-            "dxf_all_in_one": false,
-            "dxf_output_target": "リブのみ"
+            "dxf_all_in_one": true,
+            "dxf_output_target": "すべて"
         }
     },
     "Extras": {
         "Custom Features": {
             "str_A_active": true,
-            "str_A_plank_int": false,
+            "str_A_plank_int": true,
             "str_A_pos": "-10",
             "str_A_w": "3",
             "str_A_d": "5",
@@ -483,12 +484,12 @@
             "tab_angle_deg": "45.0",
             "tab_exclusion_stringer": "10.0",
             "tab_exclusion_le_te": "30.0",
-            "main_spar_support_w": "2.0",
+            "main_spar_support_w": "0",
             "main_spar_support_h": "5.0",
             "main_spar_support_thick": "2.0",
             "tab_thickness": "3.0",
-            "spar_bridge_padding": "10.0",
-            "spar_bridge_thickness": "2.0",
+            "spar_bridge_padding": "4.5",
+            "spar_bridge_thickness": "6",
             "cam_tool_dia": "2.0",
             "cam_mat_thick": "9",
             "cam_safe_z": "5.0",

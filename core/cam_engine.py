@@ -650,9 +650,17 @@ class SpindleCAMEngine:
         d_f2 = float(params.get('front_spar2_dia', '0.0') or '0.0')
         d_r = float(params.get('rear_spar_dia', '0.0') or '0.0')
 
-        d_b1 = float(params.get('bolt1_dia', '0.0'))
-        d_b2 = float(params.get('bolt2_dia', '0.0'))
-        d_xb = float(params.get('xbrace_dia', '0.0'))
+        d_b1 = float(params.get('bolt1_dia', '0.0') or '0.0')
+        d_b2 = float(params.get('bolt2_dia', '0.0') or '0.0')
+        # Batchモードでは params['bolt1_dia'] が単体リブ初期値(3.0mm等)のままになるため、
+        # 実生成済みの hole_b1 / hole_b2 ジオメトリから正確な穴径を算出する
+        if hasattr(rib_res, 'hole_b1') and rib_res.hole_b1 is not None and len(rib_res.hole_b1) >= 3 and len(rib_res.c_b1) >= 2:
+            pts_b1 = np.asarray(rib_res.hole_b1, dtype=float)
+            d_b1 = float(2.0 * np.mean(np.hypot(pts_b1[:, 0] - float(rib_res.c_b1[0]), pts_b1[:, 1] - float(rib_res.c_b1[1]))))
+        if hasattr(rib_res, 'hole_b2') and rib_res.hole_b2 is not None and len(rib_res.hole_b2) >= 3 and len(rib_res.c_b2) >= 2:
+            pts_b2 = np.asarray(rib_res.hole_b2, dtype=float)
+            d_b2 = float(2.0 * np.mean(np.hypot(pts_b2[:, 0] - float(rib_res.c_b2[0]), pts_b2[:, 1] - float(rib_res.c_b2[1]))))
+        d_xb = float(params.get('xbrace_dia', '0.0') or '0.0')
 
         raw_tab_centers = rib_res[24] if len(rib_res) > 24 else []
         shifted_tab_centers = [(float(pt[0] - origin_pt[0]), float(pt[1] - origin_pt[1])) for pt in raw_tab_centers]
@@ -1491,18 +1499,10 @@ class SpindleCAMEngine:
 
     @staticmethod
     def _match_split_jig_target_polys(raw_polys: List[Dict[str, Any]], target_part: str) -> Tuple[List[Dict[str, Any]], str]:
-        """Filter split-jig layout polygons for `target_part`, supporting merged `+` support names."""
-        def _has_family(poly_name: str, fam: str) -> bool:
+        """Filter split-jig layout polygons for `target_part` without mixing distinct parts (e.g. R vs R')."""
+        def _has_exact_token(poly_name: str, token: str) -> bool:
             tokens = SpindleCAMEngine._support_tokens(poly_name)
-            if fam == 'F':
-                return any(t.startswith('F') for t in tokens)
-            if fam == 'M':
-                return any(t == 'M' for t in tokens)
-            if fam == 'R':
-                return any(t.startswith('R') for t in tokens)
-            if fam == 'TE':
-                return any(t == 'TE' for t in tokens)
-            return False
+            return token.upper() in tokens
 
         def _fmt_display(polys: List[Dict[str, Any]], default_name: str) -> str:
             if not polys:
@@ -1511,7 +1511,8 @@ class SpindleCAMEngine:
                 return str(polys[0].get('name', default_name)).replace('_', ' ')
             return " / ".join(str(p.get('name', '')).replace('_', ' ') for p in polys)
 
-        tp_norm = str(target_part or '').strip().lower()
+        tp_raw = str(target_part or '').strip()
+        tp_norm = tp_raw.lower()
         if (
             tp_norm in ['all', 'all layout', '全パーツ一括', '全パーツ一括 (all layout)', '']
             or 'all layout' in tp_norm
@@ -1519,50 +1520,55 @@ class SpindleCAMEngine:
         ):
             return list(raw_polys), "All Layout"
 
+        # 1. Exact polygon name match (e.g. "Support_R", "Support_R'", "Support_R'+TE", "Base_Plate", "Jig_Foot_1")
         exact = [p for p in raw_polys if str(p.get('name', '')).strip().lower() == tp_norm]
         if exact:
-            return exact, _fmt_display(exact, str(target_part))
+            return exact, _fmt_display(exact, tp_raw)
 
-        if 'r+te' in tp_norm or 'r_te' in tp_norm or "r'+te" in tp_norm:
+        # 2. Explicit merged support specs (e.g. "R'+TE", "R+TE")
+        if "r'+te" in tp_norm or "rp+te" in tp_norm:
             selected_polys = [
                 p for p in raw_polys
-                if _has_family(p.get('name', ''), 'R') and _has_family(p.get('name', ''), 'TE')
+                if _has_exact_token(p.get('name', ''), "R'") and _has_exact_token(p.get('name', ''), 'TE')
             ]
-            if not selected_polys:
-                selected_polys = [
-                    p for p in raw_polys
-                    if _has_family(p.get('name', ''), 'R') or _has_family(p.get('name', ''), 'TE')
-                ]
+            return selected_polys, _fmt_display(selected_polys, "Support R'+TE")
+
+        if 'r+te' in tp_norm or 'r_te' in tp_norm:
+            selected_polys = [
+                p for p in raw_polys
+                if _has_exact_token(p.get('name', ''), 'R') and _has_exact_token(p.get('name', ''), 'TE')
+            ]
             return selected_polys, _fmt_display(selected_polys, "Support R+TE")
 
-        if 'support_f' in tp_norm or '支持部 f' in tp_norm or '前縁' in tp_norm or tp_norm == 'f':
-            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'F')]
-            return selected_polys, _fmt_display(selected_polys, "Support F")
+        # 3. Support token matching (check prime / numbered variants BEFORE base letters)
+        token_matchers = [
+            ("F'", ("support_f'", "support_fp", "支持部 f'", "f'", "fp"), "Support F'"),
+            ("F",  ("support_f", "支持部 f", "前縁", "f"), "Support F"),
+            ("M",  ("support_m", "支持部 m", "中央", "m"), "Support M"),
+            ("R'2", ("support_r'2", "support_rp2", "支持部 r'2", "r'2", "rp2"), "Support R'2"),
+            ("R'", ("support_r'", "support_rp", "支持部 r'", "r'", "rp"), "Support R'"),
+            ("R2", ("support_r2", "支持部 r2", "r2"), "Support R2"),
+            ("R",  ("support_r", "支持部 r", "後桁", "r"), "Support R"),
+            ("TE", ("support_te", "支持部 te", "後縁", "te"), "Support TE"),
+        ]
+        for tok, aliases, default_label in token_matchers:
+            if tp_norm in aliases:
+                selected_polys = [p for p in raw_polys if _has_exact_token(p.get('name', ''), tok)]
+                return selected_polys, _fmt_display(selected_polys, default_label)
 
-        if 'support_m' in tp_norm or '支持部 m' in tp_norm or '中央' in tp_norm or tp_norm == 'm':
-            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'M')]
-            return selected_polys, _fmt_display(selected_polys, "Support M")
-
-        if 'support_r' in tp_norm or '支持部 r' in tp_norm or '後桁' in tp_norm or tp_norm == 'r':
-            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'R')]
-            return selected_polys, _fmt_display(selected_polys, "Support R")
-
-        if 'support_te' in tp_norm or '支持部 te' in tp_norm or '後縁' in tp_norm or tp_norm == 'te':
-            selected_polys = [p for p in raw_polys if _has_family(p.get('name', ''), 'TE')]
-            return selected_polys, _fmt_display(selected_polys, "Support TE")
-
-        if 'base_plate' in tp_norm or 'ベースプレート' in tp_norm or 'base' in tp_norm:
+        # 4. Base plate
+        if 'base_plate' in tp_norm or 'ベースプレート' in tp_norm or tp_norm == 'base':
             selected_polys = [p for p in raw_polys if 'base_plate' in p['name'].lower() or 'base' in p['name'].lower()]
             return selected_polys, "Base Plate"
 
+        # 5. Jig foot: output only a single foot (not a pair of two)
         if 'foot' in tp_norm or 'feet' in tp_norm or 'ジグ足' in tp_norm or '足' in tp_norm:
-            selected_polys = [p for p in raw_polys if 'foot' in p['name'].lower() or 'feet' in p['name'].lower()]
-            return selected_polys, "Jig Feet"
+            foot_polys = [p for p in raw_polys if 'foot' in p['name'].lower() or 'feet' in p['name'].lower()]
+            selected_polys = foot_polys[:1]
+            return selected_polys, "Jig Foot"
 
-        matching = [p for p in raw_polys if tp_norm in p['name'].lower()]
-        if matching:
-            return matching, str(matching[0]['name'])
-        return list(raw_polys), "All Layout"
+        # 6. No match -> return empty rather than dumping the entire layout
+        return [], tp_raw
 
     def compute_split_jig_cam_data(self, split_res: Dict[str, Any], params: Dict[str, Any], target_part: str = "All Layout") -> Dict[str, Any]:
         """
@@ -1676,8 +1682,16 @@ class SpindleCAMEngine:
                 contained_holes.append((float(h[0] - origin_x), float(h[1] - origin_y), float(h[2])))
 
         # Find contained texts
+        selected_poly_names = {str(p.get('name', '')).strip().lower() for p in selected_polys}
         contained_strokes = []
         for t in all_texts:
+            t_part = t.get('part')
+            if t_part:
+                part_poly_name = f"support_{str(t_part).strip()}".lower()
+                if part_poly_name in selected_poly_names:
+                    for st in t.get('strokes', []):
+                        contained_strokes.append(to_wcs(st))
+                continue
             pt = Point(t['pos'][0], t['pos'][1])
             if any(op.contains(pt) or op.distance(pt) < 1e-3 for op in orig_shapely_polys):
                 for st in t.get('strokes', []):

@@ -137,16 +137,16 @@
             "margin_spar": "15",
             "margin_bolt": "20",
             "min_hole_dia": "3",
-            "truss_front_n": "3",
-            "truss_rear_n": "3",
-            "truss_scale_front": "0.5,0.8,0.8",
+            "truss_front_n": "4",
+            "truss_rear_n": "4",
+            "truss_scale_front": "0.5,0.7,0.8,0.8",
             "truss_scale_rear": "",
-            "truss_fillet": "5",
+            "truss_fillet": "6",
             "safe_margin_var": true
         },
         "翼根カーボンリブ": {
-            "cr_root_in_act": true,
             "cr_root_out_act": true,
+            "cr_root_in_act": true,
             "cr_root_out_te": false
         },
         "翼端カーボンリブ": {
@@ -187,12 +187,12 @@
             "xbrace_dia": "10",
             "xbrace_wire_dia": "1",
             "xbrace_offset": "0.0",
-            "xb_start_a": "100.0",
-            "xb_start_b": "1100.0",
-            "xb_start_c": "2300.0",
-            "xb_end_a": "1100.0",
-            "xb_end_b": "2300.0",
-            "xb_end_c": "3300.0"
+            "xb_start_a": "92.8",
+            "xb_start_b": "1086.1",
+            "xb_start_c": "2286.1",
+            "xb_end_a": "1113.9",
+            "xb_end_b": "2313.9",
+            "xb_end_c": "3307.2"
         },
         "接合部1": {
             "js1_act": true,
@@ -302,9 +302,9 @@
             "jig_y_positions": "-150,300,1300,2100,3100",
             "jig_thickness": "9",
             "jig_extrude_align": "中心に合わせる",
-            "jig_base_height": "148.0",
+            "jig_base_height": "146",
             "jig_base_thickness": "25.0",
-            "jig_base_chord_offset": "-40.0",
+            "jig_base_chord_offset": "0",
             "jig_wall_thickness": "10.0",
             "jig_pillar_angle": "75",
             "jig_main_spar_depth_pct": "60.0",
@@ -325,7 +325,8 @@
             "dxf_layer_te_part": true,
             "dxf_layer_te_balsa": true,
             "dxf_layer_spar_balsa": true,
-            "dxf_layer_jig_outline": true
+            "dxf_layer_jig_outline": true,
+            "dxf_layer_chord_line": true
         },
         "Options": {
             "dxf_all_in_one": false,
@@ -335,7 +336,7 @@
     "Extras": {
         "Custom Features": {
             "str_A_active": true,
-            "str_A_plank_int": false,
+            "str_A_plank_int": true,
             "str_A_pos": "-10",
             "str_A_w": "3",
             "str_A_d": "5",

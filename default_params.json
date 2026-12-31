@@ -229,6 +229,7 @@
     "dxf_layer_te_balsa": true,
     "dxf_layer_spar_balsa": true,
     "dxf_layer_jig_outline": true,
+    "dxf_layer_chord_line": true,
     "dxf_all_in_one": false,
     "dxf_output_target": "すべて",
     "safe_margin_var": true,

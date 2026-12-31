@@ -160,36 +160,64 @@ class RibFEAEngine:
 
         def build_surface(poly):
             cl_outer, outer_lines = add_ring(poly.exterior)
-            if cl_outer is None: return None, [], []
+            if cl_outer is None:
+                return [], [], []
+            s_outer = gmsh.model.occ.addPlaneSurface([cl_outer])
             holes_lines = []
-            cl_holes = []
+            hole_surfs = []
             for interior in poly.interiors:
                 cl, lines = add_ring(interior)
                 if cl is not None:
-                    cl_holes.append(cl)
+                    hole_surfs.append((2, gmsh.model.occ.addPlaneSurface([cl])))
                     holes_lines.extend(lines)
-            surf = gmsh.model.occ.addPlaneSurface([cl_outer] + cl_holes)
-            return surf, outer_lines, holes_lines
+            if hole_surfs:
+                cut_out, _ = gmsh.model.occ.cut([(2, s_outer)], hole_surfs, removeObject=True, removeTool=True)
+                surfs = [dt for dt in cut_out if dt[0] == 2]
+            else:
+                surfs = [(2, s_outer)]
+            return surfs, outer_lines, holes_lines
 
-        surf_rib, outer_lines_rib, holes_lines = build_surface(polygon)
-        surfs_to_frag = [(2, surf_rib)] if surf_rib is not None else []
-        
+        rib_dimtags, outer_lines_rib, holes_lines = build_surface(polygon)
+        plank_dimtags = []
         if plank_poly is not None and not plank_poly.is_empty:
-            surf_plank, _, _ = build_surface(plank_poly)
-            if surf_plank is not None:
-                surfs_to_frag.append((2, surf_plank))
-                
-        if len(surfs_to_frag) > 1:
-            out, out_map = gmsh.model.occ.fragment([surfs_to_frag[0]], surfs_to_frag[1:])
-            
-            plank_surfs_set = set(tag for dim, tag in out_map[1])
-            rib_surfs = [tag for dim, tag in out_map[0] if tag not in plank_surfs_set]
-            plank_surfs = list(plank_surfs_set)
+            p_geoms = list(plank_poly.geoms) if getattr(plank_poly, 'geom_type', '') == 'MultiPolygon' else [plank_poly]
+            for pg in p_geoms:
+                if getattr(pg, 'geom_type', '') == 'Polygon' and pg.area > 0.1:
+                    ps, _, _ = build_surface(pg)
+                    plank_dimtags.extend(ps)
+
+        if rib_dimtags and plank_dimtags:
+            out, out_map = gmsh.model.occ.fragment(rib_dimtags, plank_dimtags)
+            n_rib_in = len(rib_dimtags)
+            plank_surfs_set = set()
+            for m_list in out_map[n_rib_in:]:
+                for dim, tag in m_list:
+                    if dim == 2:
+                        plank_surfs_set.add(tag)
+            rib_surfs = []
+            for m_list in out_map[:n_rib_in]:
+                for dim, tag in m_list:
+                    if dim == 2 and tag not in plank_surfs_set and tag not in rib_surfs:
+                        rib_surfs.append(tag)
+            plank_surfs = sorted(plank_surfs_set)
         else:
-            rib_surfs = [surf_rib] if surf_rib is not None else []
-            plank_surfs = []
+            rib_surfs = [tag for dim, tag in rib_dimtags if dim == 2]
+            plank_surfs = [tag for dim, tag in plank_dimtags if dim == 2]
 
         gmsh.model.occ.synchronize()
+
+        # Verify each surface actually lies inside the rib/plank domain (reject any accidental hole discs)
+        if rib_surfs:
+            verified_rib = []
+            for t in rib_surfs:
+                try:
+                    cx, cy, _ = gmsh.model.occ.getCenterOfMass(2, t)
+                    if polygon.buffer(1e-2).contains(Point(cx, cy)):
+                        verified_rib.append(t)
+                except Exception:
+                    verified_rib.append(t)
+            if verified_rib:
+                rib_surfs = verified_rib
 
         if rib_surfs:
             gmsh.model.addPhysicalGroup(2, rib_surfs, 1, name="RIB_SOLID")
@@ -197,8 +225,7 @@ class RibFEAEngine:
             gmsh.model.addPhysicalGroup(2, plank_surfs, 2, name="PLANK_SOLID")
             
         # Physical groups for boundaries (simplified, just grab all boundaries of rib)
-        if surf_rib is not None:
-            # We can just add all lines of rib_surfs to physical groups
+        if rib_surfs:
             bnd = gmsh.model.getBoundary([(2, t) for t in rib_surfs])
             bnd_tags = [t[1] for t in bnd]
             if bnd_tags:
@@ -206,10 +233,20 @@ class RibFEAEngine:
             
         gmsh.model.mesh.generate(2)
 
+        # リブ/プランク界面の一致節点を結合して適合メッシュ化する。
+        # (fragment で界面曲線が統合されない場合、同一座標の二重節点が残り、プランクがリブに
+        #  数点でしか接続されず点荷重的な応力特異点が発生するため)
+        try:
+            gmsh.model.mesh.removeDuplicateNodes()
+        except Exception:
+            pass
+
         nodeTags, nodeCoords, _ = gmsh.model.mesh.getNodes()
         coords = np.array(nodeCoords).reshape(-1, 3)
+        # Round to 6 decimals to match the .inp writer (:.6f) so rounded-zero slivers are caught
+        tag_to_xy = {int(t): (round(float(c[0]), 6), round(float(c[1]), 6)) for t, c in zip(nodeTags, coords)}
         
-        # Collect elements by physical group
+        # Collect elements by physical group (filter zero-area slivers & enforce CCW positive Jacobian)
         tri_tags_rib, tri_nodes_rib = [], []
         tri_tags_plank, tri_nodes_plank = [], []
         
@@ -223,8 +260,24 @@ class RibFEAEngine:
                 elemTypes, elemTags, elemNodeTags = gmsh.model.mesh.getElements(2, e)
                 for etype, etags, enodes in zip(elemTypes, elemTags, elemNodeTags):
                     if etype == 2:
-                        t_tags.extend(etags)
-                        t_nodes.extend(np.array(enodes).reshape(-1, 3))
+                        tris_arr = np.array(enodes, dtype=np.int64).reshape(-1, 3)
+                        for etag, tri in zip(etags, tris_arr):
+                            n0, n1, n2 = int(tri[0]), int(tri[1]), int(tri[2])
+                            if n0 == n1 or n1 == n2 or n2 == n0:
+                                continue
+                            p0 = tag_to_xy.get(n0)
+                            p1 = tag_to_xy.get(n1)
+                            p2 = tag_to_xy.get(n2)
+                            if p0 is None or p1 is None or p2 is None:
+                                continue
+                            det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])
+                            if abs(det) < 1e-4:
+                                continue
+                            # Gmsh outputs CW (det < 0); generate_fea_model flips (n0, n2, n1) to CCW for CalculiX.
+                            if det > 0.0:
+                                tri = np.array([n0, n2, n1], dtype=np.int64)
+                            t_tags.append(etag)
+                            t_nodes.append(tri)
             return t_tags, t_nodes
 
         tri_tags_rib, tri_nodes_rib = get_elems(1)
@@ -430,6 +483,9 @@ class RibFEAEngine:
         self.mesh_data['ribCapTags'] = []
         self.mesh_data['ribCapNodePairs'] = []
         self.mesh_data['sparAdhesiveSprings'] = {}
+        self.mesh_data['aeroNodalLoads'] = {}
+        self.mesh_data['aeroLoadMode'] = None
+        plank_sec_thick = float(thickness)
 
         inp_path = os.path.join(self.work_dir, "rib_fea.inp")
         
@@ -802,7 +858,6 @@ class RibFEAEngine:
                 }
                 outer_coords = [tag_to_xy[tag] for tag in outer_nodes_set if tag in tag_to_xy]
                 if outer_coords:
-                    f.write("*CLOAD\n")
                     x_min_idx = np.argmin([c[0] for c in outer_coords])
                     x_max_idx = np.argmax([c[0] for c in outer_coords])
                     x_le, y_le = outer_coords[x_min_idx][:2]
@@ -869,23 +924,36 @@ class RibFEAEngine:
                         best_idx = int(np.argmin(dists))
                         return (float(N_seg[best_idx, 0]), float(N_seg[best_idx, 1]))
 
-                    # Collect exterior boundary edges of (polygon U plank_poly) along with opposite interior vertex
+                    # Collect exterior boundary edges of (polygon U plank_poly) along with opposite interior vertex,
+                    # owning element tag and CalculiX edge face label (written corner order is (a, c, b)).
                     edge_opp = defaultdict(list)
-                    for tri in self.mesh_data['triNodes']:
+                    for e_tag, tri in zip(self.mesh_data['triTags'], self.mesh_data['triNodes']):
                         a, b, c_n = int(tri[0]), int(tri[1]), int(tri[2])
-                        for u, v, opp in ((a, b, c_n), (b, c_n, a), (c_n, a, b)):
-                            edge_opp[(min(u, v), max(u, v))].append(opp)
+                        # written: w1=a, w2=c, w3=b
+                        # CalculiX 2D (CPS3/CPS6) edge faces: P1: w1-w2 (a-c), P2: w2-w3 (c-b), P3: w3-w1 (b-a)
+                        for u, v, opp, face in ((a, c_n, b, 1), (c_n, b, a, 2), (b, a, c_n, 3)):
+                            edge_opp[(min(u, v), max(u, v))].append((opp, int(e_tag), face))
 
                     outer_edges = [
-                        (u, v, opps[0]) for (u, v), opps in edge_opp.items()
-                        if len(opps) == 1 and u in outer_nodes_set and v in outer_nodes_set
+                        (u, v, info[0][0], info[0][1], info[0][2]) for (u, v), info in edge_opp.items()
+                        if len(info) == 1 and u in outer_nodes_set and v in outer_nodes_set
                     ]
 
+                    plank_tag_set = set(int(t) for t in self.mesh_data.get('triTagsPlank', []))
+                    plank_t_sec = float(plank_sec_thick or thickness)
+
+                    # 辺圧力 (*DLOAD Pn) を使うか: 平面応力要素 (CPS3/CPS6) では分布荷重として要素内で整合積分され、
+                    # 節点集中荷重による応力特異点 (特に 2次要素の角節点) を防ぐ。シェル座屈は整合節点荷重。
+                    use_edge_pressure = bool(
+                        getattr(self, 'use_edge_pressure', True) and not is_shell and outer_edges
+                    )
+                    edge_dloads = []  # (elem_tag, face, P_ccx)
+                    edge_force_list = []  # (u, v, f_vec) 辺合力
                     nodal_forces = defaultdict(lambda: [0.0, 0.0])
                     if outer_edges:
                         # Edge-wise integration projected onto airfoil-normal direction:
                         # avoids sideways loads and 2*depth force overcounting on stringer/step sidewalls.
-                        for u, v, opp in outer_edges:
+                        for u, v, opp, e_tag, face in outer_edges:
                             pu = tag_to_xy.get(u)
                             pv = tag_to_xy.get(v)
                             po = tag_to_xy.get(opp)
@@ -914,12 +982,21 @@ class RibFEAEngine:
                             is_upper = (nx * chord_up[0] + ny * chord_up[1]) >= 0.0
                             p_val = self.interpolate_pressure(x_c, is_upper)
                             force_mag = (p_val if is_upper else -p_val) * eff_len * thickness
-                            fx_half = 0.5 * force_mag * nx
-                            fy_half = 0.5 * force_mag * ny
-                            nodal_forces[u][0] += fx_half
-                            nodal_forces[u][1] += fy_half
-                            nodal_forces[v][0] += fx_half
-                            nodal_forces[v][1] += fy_half
+
+                            if use_edge_pressure:
+                                # CalculiX 辺圧力: 正値 = 要素内向き。力 = P * len * t_sec を辺法線方向に作用。
+                                t_sec = plank_t_sec if e_tag in plank_tag_set else float(thickness)
+                                p_ccx = -force_mag / max(len_e * t_sec, 1e-12)
+                                if abs(p_ccx) > 1e-12:
+                                    edge_dloads.append((e_tag, face, p_ccx))
+                                f_vec = force_mag * n_edge  # 表示用等価節点力 (辺法線方向)
+                            else:
+                                f_vec = force_mag * np.array([nx, ny], dtype=float)
+                            edge_force_list.append((u, v, f_vec))
+                            nodal_forces[u][0] += 0.5 * f_vec[0]
+                            nodal_forces[u][1] += 0.5 * f_vec[1]
+                            nodal_forces[v][0] += 0.5 * f_vec[0]
+                            nodal_forces[v][1] += 0.5 * f_vec[1]
                     else:
                         outer_coords_arr = np.array(outer_coords)
                         for tag, c in zip(self.mesh_data['nodeTags'], self.mesh_data['nodeCoords']):
@@ -939,12 +1016,40 @@ class RibFEAEngine:
                                 nodal_forces[t_int][0] = force_mag * nx
                                 nodal_forces[t_int][1] = force_mag * ny
 
-                    for tag_int in sorted(nodal_forces.keys()):
-                        force_x, force_y = nodal_forces[tag_int]
-                        if abs(force_x) > 1e-6:
-                            f.write(f"{tag_int}, 1, {force_x:.6f}\n")
-                        if abs(force_y) > 1e-6:
-                            f.write(f"{tag_int}, 2, {force_y:.6f}\n")
+                    # 表示用 (荷重矢印) の等価節点力を保持
+                    self.mesh_data['aeroNodalLoads'] = {
+                        int(k): [float(fv[0]), float(fv[1])] for k, fv in nodal_forces.items()
+                    }
+                    self.mesh_data['aeroLoadMode'] = 'edge_pressure' if use_edge_pressure else 'nodal'
+
+                    if use_edge_pressure:
+                        f.write("** Aero pressure as distributed edge loads (avoids nodal-force stress singularities)\n")
+                        f.write("*DLOAD\n")
+                        for e_tag, face, p_ccx in edge_dloads:
+                            f.write(f"{e_tag}, P{face}, {p_ccx:.8e}\n")
+                    else:
+                        cload_forces = defaultdict(lambda: [0.0, 0.0])
+                        if use_order2 and edge_mid_map and edge_force_list:
+                            # 2次要素の整合節点力: 角 1/6, 中間 2/3 (角節点への集中を回避)
+                            for u, v, f_vec in edge_force_list:
+                                mid = edge_mid_map.get((min(u, v), max(u, v)))
+                                if mid is None:
+                                    for k in (u, v):
+                                        cload_forces[k][0] += 0.5 * f_vec[0]
+                                        cload_forces[k][1] += 0.5 * f_vec[1]
+                                    continue
+                                for k, w in ((u, 1.0 / 6.0), (v, 1.0 / 6.0), (mid, 2.0 / 3.0)):
+                                    cload_forces[k][0] += w * f_vec[0]
+                                    cload_forces[k][1] += w * f_vec[1]
+                        else:
+                            cload_forces = nodal_forces
+                        f.write("*CLOAD\n")
+                        for tag_int in sorted(cload_forces.keys()):
+                            force_x, force_y = cload_forces[tag_int]
+                            if abs(force_x) > 1e-6:
+                                f.write(f"{tag_int}, 1, {force_x:.6f}\n")
+                            if abs(force_y) > 1e-6:
+                                f.write(f"{tag_int}, 2, {force_y:.6f}\n")
                             
             if fixed_nodes_inp and not spar_adhesive_springs:
                 f.write("*NODE PRINT, NSET=FIXED\nRF\n")
@@ -980,6 +1085,9 @@ class RibFEAEngine:
                             loads[tag] = [0.0, 0.0]
                         if dof == 1: loads[tag][0] += val
                         elif dof == 2: loads[tag][1] += val
+        if not loads and self.mesh_data.get('aeroNodalLoads'):
+            # 辺圧力 (*DLOAD) モード: 表示用の等価節点力を返す
+            loads = {int(k): [float(v[0]), float(v[1])] for k, v in self.mesh_data['aeroNodalLoads'].items()}
         return loads
 
     def parse_dat_results(self, filepath):

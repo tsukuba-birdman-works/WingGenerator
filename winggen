@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_BIN="${ROOT_DIR}/cpp/build/bin/winggen_app"
+
+if [[ ! -x "${APP_BIN}" ]]; then
+    echo "winggen_app not found at ${APP_BIN}." >&2
+    echo "Build it first with:" >&2
+    echo "  cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build" >&2
+    exit 1
+fi
+
+cd "${ROOT_DIR}"
+exec "${APP_BIN}" "$@"

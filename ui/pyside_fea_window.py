@@ -457,8 +457,19 @@ class PySideFEAWindow(QDialog):
         self.last_aero_result = None
 
         root_lay = QVBoxLayout(self)
-        root_lay.setContentsMargins(10, 10, 10, 10)
-        root_lay.setSpacing(8)
+        root_lay.setContentsMargins(8, 8, 8, 8)
+        root_lay.setSpacing(6)
+
+        from PySide6.QtWidgets import QFrame, QScrollArea, QSplitter, QTabWidget
+        from ui.aero_xfoil_tab import AeroXfoilTabWidget
+
+        self.main_splitter = QSplitter(Qt.Vertical)
+        self.main_splitter.setChildrenCollapsible(True)
+
+        top_container = QWidget()
+        top_lay = QVBoxLayout(top_container)
+        top_lay.setContentsMargins(0, 0, 0, 0)
+        top_lay.setSpacing(6)
 
         # 1. コントロールパネル
         grp_ctrl = QGroupBox("FEA Configuration && Parameters")
@@ -496,6 +507,12 @@ class PySideFEAWindow(QDialog):
         btn_save_preset.setToolTip("現在のFEA物性値・空力設定をプリセット (*.json) として保存")
         btn_save_preset.clicked.connect(self.save_preset)
         lay_top.addWidget(btn_save_preset)
+
+        btn_save_default = QPushButton("初期値として保存")
+        btn_save_default.setProperty("compact", "true")
+        btn_save_default.setToolTip("現在のFEAパラメータを次回起動時の初期値 (default_fea_params.json) として保存")
+        btn_save_default.clicked.connect(self.save_as_default)
+        lay_top.addWidget(btn_save_default)
 
         grid.addWidget(h_top, 0, 0, 1, 5)
 
@@ -791,6 +808,13 @@ class PySideFEAWindow(QDialog):
         self.btn_run.clicked.connect(self._run_analysis)
         lay_act.addWidget(self.btn_run)
 
+        self.btn_ml_opt = QPushButton("ML トラス最適化...")
+        set_button_cta(self.btn_ml_opt, "green")
+        self.btn_ml_opt.setMinimumHeight(28)
+        self.btn_ml_opt.setToolTip("現在の FEA / 空力条件を使ってトラス開けをベイズ最適化し、設定 JSON を書き出します")
+        self.btn_ml_opt.clicked.connect(self._open_truss_optimizer)
+        lay_act.addWidget(self.btn_ml_opt)
+
         self.chk_rf = QCheckBox("Show RF Arrows")
         self.chk_rf.setChecked(True)
         self.chk_rf.toggled.connect(self._replot)
@@ -838,7 +862,7 @@ class PySideFEAWindow(QDialog):
         lay_act.addWidget(btn_fit)
 
         grid.addWidget(h_act, 11, 0, 1, 5)
-        root_lay.addWidget(grp_ctrl)
+        top_lay.addWidget(grp_ctrl)
 
         for w in [self.txt_aero_v, self.txt_aero_aoa, self.txt_aero_nz, self.txt_aero_rho, self.txt_plank_w, self.txt_thick]:
             w.textChanged.connect(self._update_aero_hint)
@@ -873,11 +897,31 @@ class PySideFEAWindow(QDialog):
         self.buckle_result_bar.setVisible(False)
         lay_rf.addWidget(self.buckle_result_bar, 1, 0, 1, 3)
 
-        root_lay.addWidget(self.grp_rf)
+        top_lay.addWidget(self.grp_rf)
 
-        # 3. PySide6 ネイティブ QPainter FEA ビューポート
+        top_scroll = QScrollArea()
+        top_scroll.setFrameShape(QFrame.NoFrame)
+        top_scroll.setWidgetResizable(True)
+        top_scroll.setWidget(top_container)
+        top_scroll.setMinimumHeight(140)
+        self.main_splitter.addWidget(top_scroll)
+
+        # 3. タブ切替ビューポート (構造解析 FEA / 空力・XFOIL データ)
+        self.view_tabs = QTabWidget()
         self.canvas = FEACanvasWidget()
-        root_lay.addWidget(self.canvas, stretch=1)
+        self.aero_tab = AeroXfoilTabWidget(on_recompute=self._recompute_aero_tab, parent=self)
+        self.view_tabs.addTab(self.canvas, "構造解析 (FEA)")
+        self.view_tabs.addTab(self.aero_tab, "空力・XFOIL データ (Cp / 層流遷移 / 境界層)")
+        self.view_tabs.setMinimumHeight(340)
+        self.main_splitter.addWidget(self.view_tabs)
+
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setSizes([310, 560])
+        root_lay.addWidget(self.main_splitter, stretch=1)
+
+        # 保存済みの FEA 初期値 (default_fea_params.json) があれば自動適用
+        self._load_default_params_if_exists()
 
     def _on_analysis_type_changed(self, idx: int):
         is_buckle = (idx == 1)
@@ -963,15 +1007,29 @@ class PySideFEAWindow(QDialog):
         )
         self.last_aero_result = aero_out
         self._format_aero_summary(aero_out)
+        if hasattr(self, 'aero_tab'):
+            self.aero_tab.set_aero_data(aero_out)
         return aero_out
+
+    def _recompute_aero_tab(self):
+        try:
+            self.lbl_status.setText("Computing XFOIL / Aero boundary-layer data...")
+            self._compute_aero_now()
+            self.lbl_status.setText("XFOIL / Aero data ready.")
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid Parameter", str(e))
+            self.lbl_status.setText("Ready.")
+        except Exception as e:
+            QMessageBox.critical(self, "Aero Calculation Error", f"Failed to compute aerodynamic data:\n{e}")
+            self.lbl_status.setText("Aero failed.")
 
     def _preview_aero_cp(self):
         try:
             self.lbl_status.setText("Computing Cp preview...")
-            aero_out = self._compute_aero_now()
-            self.lbl_status.setText("Cp Preview Ready.")
-            dlg = AeroCpPreviewDialog(aero_out, self)
-            dlg.exec()
+            self._compute_aero_now()
+            self.lbl_status.setText("Cp & XFOIL Data Ready.")
+            if hasattr(self, 'view_tabs'):
+                self.view_tabs.setCurrentIndex(1)
         except ValueError as e:
             QMessageBox.warning(self, "Invalid Parameter", str(e))
             self.lbl_status.setText("Ready.")
@@ -1100,6 +1158,11 @@ class PySideFEAWindow(QDialog):
         self._worker_thread = threading.Thread(target=self.worker.run, daemon=True)
         self._worker_thread.start()
 
+    def _open_truss_optimizer(self):
+        from ui.truss_opt_dialog import TrussOptimizeDialog
+        dlg = TrussOptimizeDialog(self, parent=self)
+        dlg.exec()
+
     def _on_worker_error(self, err_msg):
         self.btn_run.setEnabled(True)
         self.lbl_status.setText("Analysis failed.")
@@ -1114,6 +1177,8 @@ class PySideFEAWindow(QDialog):
         if aero_out is not None:
             self.last_aero_result = aero_out
             self._format_aero_summary(aero_out)
+            if hasattr(self, 'aero_tab'):
+                self.aero_tab.set_aero_data(aero_out)
 
         if self.last_analysis_type == 'buckle':
             self._plot_buckling_results(
@@ -1238,6 +1303,36 @@ class PySideFEAWindow(QDialog):
         if 'buckle_z_proj' in data:
             self.chk_buckle_z_proj.setChecked(bool(data['buckle_z_proj']))
         self._update_aero_hint()
+
+    @staticmethod
+    def _get_fea_default_path() -> str:
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "default_fea_params.json")
+
+    def _load_default_params_if_exists(self):
+        path = self._get_fea_default_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.apply_preset_data(data)
+            self.lbl_status.setText("Loaded default FEA parameters.")
+        except Exception:
+            pass
+
+    def save_as_default(self):
+        path = self._get_fea_default_path()
+        try:
+            data = self.get_preset_data()
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=4)
+            self.lbl_status.setText("Saved as default FEA parameters.")
+            QMessageBox.information(
+                self, "初期値保存完了",
+                f"現在のFEAパラメータを初期値として保存しました。\n次回FEAウインドウ起動時から自動適用されます。\n\n{path}"
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "保存エラー", f"初期値の保存に失敗しました:\n{e}")
 
     def save_preset(self):
         preset_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "preset")

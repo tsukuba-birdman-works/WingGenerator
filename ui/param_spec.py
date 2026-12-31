@@ -107,7 +107,7 @@ def apply_defaults_to_spec(schema_list, defaults_dict):
         widget = item.get('widget', 'entry')
         if has_defaults and pid in defaults_dict:
             item['default'] = defaults_dict[pid]
-        else:
+        elif 'default' not in item:
             item['default'] = get_empty_default(p_type, widget)
         result.append(item)
     return result
@@ -247,12 +247,12 @@ BATCH_PARAMS_SCHEMA = [
     {'id': 'truss_scale_front', 'type': 'str', 'tab': 'リブ', 'group': 'Truss & Margins', 'label': '前縁トラス個別縮小(カンマ区切り)', 'widget': 'entry'},
     {'id': 'truss_scale_rear', 'type': 'str', 'tab': 'リブ', 'group': 'Truss & Margins', 'label': '後縁トラス個別縮小(カンマ区切り)', 'widget': 'entry'},
     {'id': 'truss_fillet', 'type': 'float', 'tab': 'リブ', 'group': 'Truss & Margins', 'label': 'フィレット半径', 'widget': 'entry'},
-    {'id': 'cr_root_in_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼根カーボンリブ', 'label': 'Inner Active', 'widget': 'checkbutton'},
-    {'id': 'cr_root_out_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼根カーボンリブ', 'label': 'Outer Active', 'widget': 'checkbutton'},
-    {'id': 'cr_root_out_te', 'type': 'bool', 'tab': 'リブ', 'group': '翼根カーボンリブ', 'label': '外側後縁カット', 'widget': 'checkbutton'},
-    {'id': 'cr_tip_in_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼端カーボンリブ', 'label': 'Inner Active', 'widget': 'checkbutton'},
-    {'id': 'cr_tip_out_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼端カーボンリブ', 'label': 'Outer Active', 'widget': 'checkbutton'},
-    {'id': 'cr_tip_out_te', 'type': 'bool', 'tab': 'リブ', 'group': '翼端カーボンリブ', 'label': '外側後縁カット', 'widget': 'checkbutton'},
+    {'id': 'cr_root_out_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼根カーボンリブ', 'label': 'RootSide Active', 'widget': 'checkbutton'},
+    {'id': 'cr_root_in_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼根カーボンリブ', 'label': 'TipSide Active', 'widget': 'checkbutton'},
+    {'id': 'cr_root_out_te', 'type': 'bool', 'tab': 'リブ', 'group': '翼根カーボンリブ', 'label': 'RootSide 後縁カット', 'widget': 'checkbutton'},
+    {'id': 'cr_tip_in_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼端カーボンリブ', 'label': 'RootSide Active', 'widget': 'checkbutton'},
+    {'id': 'cr_tip_out_act', 'type': 'bool', 'tab': 'リブ', 'group': '翼端カーボンリブ', 'label': 'TipSide Active', 'widget': 'checkbutton'},
+    {'id': 'cr_tip_out_te', 'type': 'bool', 'tab': 'リブ', 'group': '翼端カーボンリブ', 'label': 'TipSide 後縁カット', 'widget': 'checkbutton'},
     {'id': 'cr_thick', 'type': 'float', 'tab': 'リブ', 'group': 'カーボンリブ', 'label': '厚み (mm)', 'widget': 'entry'},
     {'id': 'cr_end', 'type': 'float', 'tab': 'リブ', 'group': 'カーボンリブ', 'label': '終了位置 (%)', 'widget': 'hidden'},
     {'id': 'cr_start', 'type': 'str', 'tab': 'リブ', 'group': 'カーボンリブ', 'label': '範囲 (%)', 'widget': 'range_pair', 'linked_id': 'cr_end'},
@@ -408,6 +408,7 @@ BATCH_PARAMS_SCHEMA = [
     {'id': 'dxf_layer_te_balsa', 'type': 'bool', 'tab': 'DXF', 'group': 'レイヤー', 'label': '後縁バルサ', 'widget': 'checkbutton'},
     {'id': 'dxf_layer_spar_balsa', 'type': 'bool', 'tab': 'DXF', 'group': 'レイヤー', 'label': '桁穴バルサ', 'widget': 'checkbutton'},
     {'id': 'dxf_layer_jig_outline', 'type': 'bool', 'tab': 'DXF', 'group': 'レイヤー', 'label': 'ジグ (on Rib)', 'widget': 'checkbutton'},
+    {'id': 'dxf_layer_chord_line', 'type': 'bool', 'tab': 'DXF', 'group': 'レイヤー', 'label': 'コード線', 'widget': 'checkbutton', 'default': True},
     {'id': 'dxf_all_in_one', 'type': 'bool', 'tab': 'DXF', 'group': 'Options', 'label': 'All in one DXF', 'widget': 'checkbutton'},
     {'id': 'dxf_output_target', 'type': 'str', 'tab': 'DXF', 'group': 'Options', 'label': '出力対象', 'widget': 'combobox', 'values': ['すべて', 'リブのみ', 'リブ全種', 'ジグのみ', 'カーボンのみ', '後縁バルサのみ', '桁穴バルサのみ']},
     {'id': 'safe_margin_var', 'type': 'bool', 'tab': 'リブ', 'group': 'Truss & Margins', 'label': 'Safe Margin', 'widget': 'checkbutton'},

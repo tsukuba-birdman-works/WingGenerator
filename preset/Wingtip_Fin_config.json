@@ -1,0 +1,32 @@
+{
+  "airfoil_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/5WL_v1.dat",
+  "span": 250.0,
+  "cant_angle": 75.0,
+  "sweep_angle": 50.0,
+  "taper_ratio": 0.05,
+  "twist_deg": 0.0,
+  "thickness_scale": 1.0,
+  "chord_root": 400.0,
+  "spar_pct": 40.0,
+  "style": "Winglet",
+  "color_rgba": [
+    220,
+    20,
+    60,
+    255
+  ],
+  "hoerner_power": 2.0,
+  "curve_power": 1.9,
+  "y_slices": 22,
+  "wing_side": "Right",
+  "winglet_w_flat": 50.0,
+  "winglet_r_bend": 50.0,
+  "winglet_h_up": 150.0,
+  "main_span": 1600.0,
+  "main_chord_root": 600.0,
+  "main_sweep": 0.0,
+  "main_airfoil_path": "/home/akihito-kasai/Desktop/tbw/wing27/airfoils/45_v1.dat",
+  "main_spar_pct_root": 38.59,
+  "main_spar_pct_tip": 37.74,
+  "color_name": "Racing Red"
+}
